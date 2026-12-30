@@ -1196,8 +1196,11 @@ function UserTimelineRow({
             : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
           !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
           folded && expanded && "w-full",
+          ctx.highlightedMessageId === row.message.id &&
+            "ring-2 ring-primary/70 ring-offset-2 ring-offset-background transition-shadow duration-300",
         )}
         data-user-message-bubble=""
+        data-message-highlighted={ctx.highlightedMessageId === row.message.id ? "true" : undefined}
       >
         {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
         {mediaAboveText || filesAboveText ? null : (

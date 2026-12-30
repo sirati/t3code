@@ -13,7 +13,7 @@ import {
   resolveOlderSettledScopes,
   type ThreadListProjectFolders,
 } from "@t3tools/client-runtime/state/thread-list";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, T3WorkspaceProfileId } from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { useLocale, useMessages } from "gt-react-native";
 import { useMemo, useState, useSyncExternalStore } from "react";
@@ -154,8 +154,12 @@ function visibleReorderEnvironmentIdsForMask(
 function observeInbox(
   threads: Parameters<typeof threadListInboxReturns.observe>[0],
   _expiredGraceVersion: number,
+  exitGraceMs?: number,
 ) {
-  return threadListInboxReturns.observe(threads);
+  return threadListInboxReturns.observe(
+    threads,
+    exitGraceMs === undefined ? undefined : { exitGraceMs },
+  );
 }
 
 /**
@@ -183,6 +187,25 @@ export function useThreadList(input: {
   readonly toggledGroupKeys?: ReadonlySet<string>;
   readonly workingShelfEnabled: boolean;
   readonly workingShelfExpanded: boolean;
+  readonly hideWorkingShelf?: boolean;
+  readonly mailboxMode?: boolean;
+  readonly hiddenThreadKeys?: ReadonlySet<string> | null;
+  readonly activeWorkspaceId?: T3WorkspaceProfileId;
+  readonly otherWorkspaceThreadKeys?: ReadonlySet<string> | null;
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null;
+  readonly mailboxQueueDeferrals?: LayoutInput["mailboxQueueDeferrals"];
+  readonly mailboxSnoozes?: LayoutInput["mailboxSnoozes"];
+  readonly pinnedBehavior?: LayoutInput["pinnedBehavior"];
+  readonly pinMode?: LayoutInput["pinMode"];
+  readonly pinnedThreadKeys?: LayoutInput["pinnedThreadKeys"];
+  readonly unpinnedThreadKeys?: LayoutInput["unpinnedThreadKeys"];
+  readonly pinnedThreadOrder?: LayoutInput["pinnedThreadOrder"];
+  readonly groupMode?: LayoutInput["groupMode"];
+  readonly viewThreadGroups?: LayoutInput["viewThreadGroups"];
+  readonly ungroupedThreadKeys?: LayoutInput["ungroupedThreadKeys"];
+  readonly notSettledShelfExpanded?: boolean;
+  readonly hiddenShelfExpanded?: boolean;
+  readonly otherWorkspacesShelfExpanded?: boolean;
   readonly projectFolders?: ThreadListProjectFolders | null;
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
@@ -193,18 +216,29 @@ export function useThreadList(input: {
   const { threads, workingShelfEnabled, projectFolders = null } = input;
   const activeReorderDisabled = workingShelfEnabled || projectFolders !== null;
   const layoutTime = useMemo(
-    () => threadListLayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
-    [threads, input.now, input.searchQuery],
+    () =>
+      threadListLayoutTime({
+        threads,
+        mailboxSnoozes: input.mailboxMode ? input.mailboxSnoozes : undefined,
+        now: input.now,
+        searchQuery: input.searchQuery,
+      }),
+    [threads, input.mailboxMode, input.mailboxSnoozes, input.now, input.searchQuery],
   );
   // A thread can stop working when the threads change, or when its exit grace expires.
   const inboxVersion = useSyncExternalStore(
     threadListInboxReturns.subscribe,
     threadListInboxReturns.getSnapshot,
   );
+  const inboxExitGraceMs = input.mailboxMode === true ? 0 : undefined;
   const inbox = useMemo(
     () =>
-      observeInbox(workingShelfEnabled && projectFolders === null ? threads : null, inboxVersion),
-    [threads, workingShelfEnabled, projectFolders, inboxVersion],
+      observeInbox(
+        workingShelfEnabled && projectFolders === null ? threads : null,
+        inboxVersion,
+        inboxExitGraceMs,
+      ),
+    [threads, workingShelfEnabled, projectFolders, inboxVersion, inboxExitGraceMs],
   );
   // Section order does not depend on reorder permissions, so host readiness updates skip re-sorting.
   const orderedReorderSections = useMemo(
@@ -215,6 +249,13 @@ export function useThreadList(input: {
         pendingOrder: input.pendingOrder,
         now: layoutTime,
         queuedThreadKeys: input.queuedThreadKeys,
+        pinMode: input.pinMode,
+        pinnedThreadKeys: input.pinnedThreadKeys,
+        unpinnedThreadKeys: input.unpinnedThreadKeys,
+        pinnedThreadOrder: input.pinnedThreadOrder,
+        groupMode: input.groupMode,
+        viewThreadGroups: input.viewThreadGroups,
+        ungroupedThreadKeys: input.ungroupedThreadKeys,
       }),
       active: activeReorderDisabled
         ? []
@@ -224,9 +265,29 @@ export function useThreadList(input: {
             pendingOrder: input.pendingOrder,
             now: layoutTime,
             queuedThreadKeys: input.queuedThreadKeys,
+            pinMode: input.pinMode,
+            pinnedThreadKeys: input.pinnedThreadKeys,
+            unpinnedThreadKeys: input.unpinnedThreadKeys,
+            pinnedThreadOrder: input.pinnedThreadOrder,
+            groupMode: input.groupMode,
+            viewThreadGroups: input.viewThreadGroups,
+            ungroupedThreadKeys: input.ungroupedThreadKeys,
           }),
     }),
-    [threads, input.pendingOrder, layoutTime, input.queuedThreadKeys, activeReorderDisabled],
+    [
+      threads,
+      input.pendingOrder,
+      layoutTime,
+      input.queuedThreadKeys,
+      input.pinMode,
+      input.pinnedThreadKeys,
+      input.unpinnedThreadKeys,
+      input.pinnedThreadOrder,
+      input.groupMode,
+      input.viewThreadGroups,
+      input.ungroupedThreadKeys,
+      activeReorderDisabled,
+    ],
   );
   const pinnedReorderMask =
     input.pendingOrder != null
@@ -275,8 +336,14 @@ export function useThreadList(input: {
             ? [...input.settlementEnvironmentIds]
             : [input.environmentId],
         projectRefs: input.projectRefs,
+        ...(input.activeWorkspaceId !== undefined ? { workspaceId: input.activeWorkspaceId } : {}),
       }),
-    [input.environmentId, input.projectRefs, input.settlementEnvironmentIds],
+    [
+      input.activeWorkspaceId,
+      input.environmentId,
+      input.projectRefs,
+      input.settlementEnvironmentIds,
+    ],
   );
   const olderSettledShelf = useOlderSettledShelf({
     scopes,
@@ -305,6 +372,24 @@ export function useThreadList(input: {
         now: layoutTime,
         workingShelfEnabled,
         workingShelfExpanded: input.workingShelfExpanded,
+        hideWorkingShelf: input.hideWorkingShelf,
+        mailboxMode: input.mailboxMode,
+        hiddenThreadKeys: input.hiddenThreadKeys,
+        otherWorkspaceThreadKeys: input.otherWorkspaceThreadKeys,
+        sentFromThreadKeys: input.sentFromThreadKeys,
+        mailboxQueueDeferrals: input.mailboxQueueDeferrals,
+        mailboxSnoozes: input.mailboxSnoozes,
+        pinnedBehavior: input.pinnedBehavior,
+        pinMode: input.pinMode,
+        pinnedThreadKeys: input.pinnedThreadKeys,
+        unpinnedThreadKeys: input.unpinnedThreadKeys,
+        pinnedThreadOrder: input.pinnedThreadOrder,
+        groupMode: input.groupMode,
+        viewThreadGroups: input.viewThreadGroups,
+        ungroupedThreadKeys: input.ungroupedThreadKeys,
+        notSettledShelfExpanded: input.notSettledShelfExpanded,
+        hiddenShelfExpanded: input.hiddenShelfExpanded,
+        otherWorkspacesShelfExpanded: input.otherWorkspacesShelfExpanded,
         projectFolders,
         inboxReturnAt: inbox.returnedAt,
         isWorking: inbox.isWorking,
@@ -317,6 +402,11 @@ export function useThreadList(input: {
           threads.filter(
             (thread) =>
               thread.archivedAt === null &&
+              !(
+                input.otherWorkspaceThreadKeys?.has(
+                  scopedThreadKey(thread.environmentId, thread.id),
+                ) ?? false
+              ) &&
               scopes.some(
                 (scope) =>
                   scope.environmentId === thread.environmentId &&
@@ -339,6 +429,24 @@ export function useThreadList(input: {
       layoutTime,
       workingShelfEnabled,
       input.workingShelfExpanded,
+      input.hideWorkingShelf,
+      input.mailboxMode,
+      input.hiddenThreadKeys,
+      input.otherWorkspaceThreadKeys,
+      input.sentFromThreadKeys,
+      input.mailboxQueueDeferrals,
+      input.mailboxSnoozes,
+      input.pinnedBehavior,
+      input.pinMode,
+      input.pinnedThreadKeys,
+      input.unpinnedThreadKeys,
+      input.pinnedThreadOrder,
+      input.groupMode,
+      input.viewThreadGroups,
+      input.ungroupedThreadKeys,
+      input.notSettledShelfExpanded,
+      input.hiddenShelfExpanded,
+      input.otherWorkspacesShelfExpanded,
       projectFolders,
       inbox.returnedAt,
       inbox.isWorking,
@@ -390,14 +498,24 @@ export function useThreadList(input: {
       pendingTasks,
       projectFolders: layout.projectFolders,
       workingCount: layout.workingCount,
-      workingShelfExpanded: input.workingShelfExpanded,
+      workingShelfExpanded: input.hideWorkingShelf ? false : input.workingShelfExpanded,
+      workingShelfDisabled: input.hideWorkingShelf === true,
       workingShelfHeaderIndex: layout.workingShelfHeaderIndex,
+      notSettledCount: layout.notSettledCount,
+      notSettledShelfExpanded: input.notSettledShelfExpanded,
+      notSettledShelfHeaderIndex: layout.notSettledShelfHeaderIndex,
       snoozedCount: layout.snoozedCount,
       snoozedShelfExpanded: input.snoozedShelfExpanded,
       snoozedShelfHeaderIndex: layout.snoozedShelfHeaderIndex,
       settledCount: layout.settledCount,
       settledShelfExpanded: input.settledShelfExpanded,
       settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
+      otherWorkspacesCount: layout.otherWorkspacesCount,
+      otherWorkspacesShelfExpanded: input.otherWorkspacesShelfExpanded,
+      otherWorkspacesShelfHeaderIndex: layout.otherWorkspacesShelfHeaderIndex,
+      hiddenCount: layout.hiddenCount,
+      hiddenShelfExpanded: input.hiddenShelfExpanded,
+      hiddenShelfHeaderIndex: layout.hiddenShelfHeaderIndex,
       snoozeLabelNow: threadListMinute(input.now),
       pinReorderEnvironmentIds: visibleReorderEnvironmentIds.pinReorderEnvironmentIds,
       activeReorderEnvironmentIds: visibleReorderEnvironmentIds.activeReorderEnvironmentIds,
@@ -412,8 +530,12 @@ export function useThreadList(input: {
     layout,
     pendingTasks,
     input.workingShelfExpanded,
+    input.hideWorkingShelf,
+    input.notSettledShelfExpanded,
     input.snoozedShelfExpanded,
     input.settledShelfExpanded,
+    input.otherWorkspacesShelfExpanded,
+    input.hiddenShelfExpanded,
     input.now,
     visibleReorderMask,
     activeReorderDisabled,

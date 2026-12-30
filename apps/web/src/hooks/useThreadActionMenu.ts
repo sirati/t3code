@@ -5,7 +5,13 @@ import {
   useSetThreadGroups,
 } from "../components/ThreadGroupDialog";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import {
+  isThreadPinnedInView,
+  isViewPinningEnabled,
+  resolveThreadGroupInView,
+  usesDefaultViewPins,
+} from "@t3tools/client-runtime/state/thread-list";
 import { requestCustomSnooze } from "../components/customSnoozeDialogStore";
 import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
 import {
@@ -17,6 +23,7 @@ import {
 import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
   AuthOrchestrationOperateScope,
+  T3WorkspaceProfileId,
   type ScopedThreadRef,
   type ThreadId,
   type ContextMenuSource,
@@ -54,6 +61,17 @@ import {
 } from "../state/entities";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
+import { readActiveThreadView, setThreadPinnedInViewImperative } from "../state/threadViews";
+import {
+  isSubthreadWithoutWorkspaceAffinity,
+  resolveExplicitSendSourceWorkspaceId,
+} from "@t3tools/client-runtime/state/workspace-profiles";
+import {
+  readActiveWorkspaceForEnvironment,
+  readShouldLabelArchiveEverywhere,
+  readThreadWorkspaceMenuEntries,
+  setThreadWorkspaceVisibilityImperative,
+} from "../state/workspaceProfiles";
 import { settleAndAdvance, snoozeAndAdvance } from "../settleAndAdvance";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import {
@@ -136,17 +154,29 @@ export function useThreadActionMenu(input: {
     const thread = readThreadShell(threadRef);
     if (!thread) return null;
     const now = new Date();
+    const activeView = readActiveThreadView();
+    const threadKey = scopedThreadKey(threadRef);
+    const pinningEnabled = isViewPinningEnabled(activeView);
+    const usesDefaultPins = usesDefaultViewPins(activeView);
     const configLoaded = readEnvironmentServerConfigLoaded(threadRef.environmentId);
     const supports = {
       settlement: configLoaded,
       autoSettleOptOut: readEnvironmentSupportsAutoSettleOptOut(threadRef.environmentId),
       snooze: configLoaded,
-      pinning: configLoaded,
+      pinning: pinningEnabled && (usesDefaultPins ? configLoaded : true),
       titleRegeneration: configLoaded,
     };
     const isRegeneratingTitle = thread.titleRegeneration != null;
     const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId, m);
+    const effectiveGroup = resolveThreadGroupInView(activeView, threadKey, thread.group);
     const groups = joinableGroups([thread]);
+    const isSubthread = isSubthreadWithoutWorkspaceAffinity(thread);
+    const workspaces = isSubthread
+      ? []
+      : readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt);
+    const archiveEverywhere = isSubthread
+      ? false
+      : readShouldLabelArchiveEverywhere(threadRef, thread.archivedAt, thread.settledOverride);
     // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
     const wasPoppedOut = isThreadPoppedOut(threadRef);
     const items = buildThreadActionMenuItems(
@@ -158,9 +188,11 @@ export function useThreadActionMenu(input: {
         canPopout: threadPopoutsSupported && (threadPopoutWindowsEnabled || wasPoppedOut),
         isPoppedOut: wasPoppedOut,
         canRename: onStartRename !== undefined,
-        ...(groups ? { grouped: !!thread.group, groups } : {}),
+        ...(groups ? { grouped: effectiveGroup !== null, groups } : {}),
+        ...(workspaces.length > 1 ? { workspaces } : {}),
+        archiveEverywhere,
         branch: thread.branch ?? null,
-        isPinned: thread.pinnedAt != null,
+        isPinned: isThreadPinnedInView(activeView, threadKey, thread.pinnedAt),
         isSettled: supports.settlement && thread.settledOverride === "settled",
         autoSettleEnabled: thread.autoSettleDisabledAt == null,
         isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
@@ -217,6 +249,34 @@ export function useThreadActionMenu(input: {
         // Read again: a group can be renamed or removed while the menu is open.
         const group = joinableGroups([thread])?.find((g) => g.id === action.slice("group:".length));
         if (group) void setThreadGroups([{ thread, group }]);
+        return;
+      }
+      if (action.startsWith("workspace:")) {
+        if (isSubthread) return;
+        const workspaceId = T3WorkspaceProfileId.make(action.slice("workspace:".length));
+        const currentEntry = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt).find(
+          (entry) => entry.id === workspaceId,
+        );
+        if (!currentEntry) return;
+        const nextVisible = !currentEntry.visible;
+        const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+          activeWorkspaceId: readActiveWorkspaceForEnvironment(threadRef.environmentId).id,
+          targetWorkspaceId: workspaceId,
+          visible: nextVisible,
+        });
+        const result = await setThreadWorkspaceVisibilityImperative(
+          threadRef,
+          workspaceId,
+          nextVisible,
+          ...(sentFromWorkspaceId !== null ? [{ sentFromWorkspaceId }] : []),
+        );
+        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+          failureToast(
+            m(msg("Failed to update workspace visibility")),
+            squashAtomCommandFailure(result),
+            m,
+          );
+        }
         return;
       }
       const reportFailure = async (
@@ -298,10 +358,30 @@ export function useThreadActionMenu(input: {
         case "unsnooze":
           await reportFailure(m(msg("Failed to wake thread")), () => unsnoozeThread(threadRef));
           return;
-        case "pin":
+        case "pin": {
+          const currentView = readActiveThreadView();
+          if (!isViewPinningEnabled(currentView)) return;
+          if (!usesDefaultViewPins(currentView)) {
+            if (thread.settledOverride === "settled") {
+              await reportFailure(m(msg("Failed to un-settle thread")), () =>
+                unsettleThread(threadRef),
+              );
+            } else if (effectiveSnoozed(thread, { now: new Date().toISOString() })) {
+              await reportFailure(m(msg("Failed to wake thread")), () => unsnoozeThread(threadRef));
+            }
+            setThreadPinnedInViewImperative(currentView.id, threadKey, true);
+            return;
+          }
           await reportFailure(m(msg("Failed to pin thread")), () => pinThread(threadRef));
           return;
+        }
         case "unpin": {
+          const currentView = readActiveThreadView();
+          if (!isViewPinningEnabled(currentView)) return;
+          if (!usesDefaultViewPins(currentView)) {
+            setThreadPinnedInViewImperative(currentView.id, threadKey, false);
+            return;
+          }
           await reportFailure(m(msg("Failed to unpin thread")), () =>
             confirmAndUnpinThread(threadRef),
           );

@@ -1,13 +1,17 @@
 import { RegistryContext } from "@effect/atom-react";
 import {
+  AuthSessionId,
   AuthStandardClientScopes,
   EnvironmentId,
+  IsoDateTime,
+  T3WorkspaceProfileId,
   managedCapabilityDenial,
   type ManagedPolicySummary,
+  type T3WorkspaceProfile,
 } from "@t3tools/contracts";
 import type { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -188,5 +192,87 @@ describe("PairingClientsList", () => {
 
     await expect.element(screen.getByRole("button", { name: "Copied" })).toBeVisible();
     expect(execCommand).toHaveBeenCalledWith("copy");
+  });
+
+  it("renders workspace selectors on both This device and other sessions and invokes onSetClientSessionWorkspace", async () => {
+    const personalId = T3WorkspaceProfileId.make("personal");
+    const workId = T3WorkspaceProfileId.make("work");
+    const workspaces: ReadonlyArray<T3WorkspaceProfile> = [
+      {
+        id: personalId,
+        name: "Personal",
+        createdAt: IsoDateTime.make("2026-01-01T00:00:00.000Z"),
+        threadViews: [],
+        mailboxQueueDeferrals: [],
+      },
+      {
+        id: workId,
+        name: "Work",
+        createdAt: IsoDateTime.make("2026-01-02T00:00:00.000Z"),
+        threadViews: [],
+        mailboxQueueDeferrals: [],
+      },
+    ];
+    const onSetClientSessionWorkspace = vi.fn();
+
+    await using screen = await render(
+      <PairingClientsList
+        servedByEnvironment={false}
+        endpointUrl={null}
+        endpoints={[]}
+        defaultEndpointKey={null}
+        isLoading={false}
+        pairingLinks={[]}
+        createdPairingCredentials={new Map()}
+        sharedPairingLinkId={null}
+        clientSessions={[
+          {
+            sessionId: AuthSessionId.make("sess-current"),
+            subject: "owner",
+            method: "browser-session-cookie",
+            scopes: [...AuthStandardClientScopes],
+            issuedAt: "2026-01-01T00:00:00.000Z",
+            expiresAt: "2999-01-01T00:00:00.000Z",
+            lastConnectedAt: "2026-01-01T01:00:00.000Z",
+            current: true,
+            connected: true,
+            client: { label: "Laptop", deviceType: "desktop" },
+            workspaceProfileId: null,
+          },
+          {
+            sessionId: AuthSessionId.make("sess-other"),
+            subject: "tablet",
+            method: "bearer-access-token",
+            scopes: [...AuthStandardClientScopes],
+            issuedAt: "2026-01-01T00:00:00.000Z",
+            expiresAt: "2999-01-01T00:00:00.000Z",
+            lastConnectedAt: "2026-01-01T02:00:00.000Z",
+            current: false,
+            connected: false,
+            client: { label: "Living room iPad", deviceType: "tablet" },
+            workspaceProfileId: workId,
+          },
+        ]}
+        revokingPairingLinkId={null}
+        revokingClientSessionId={null}
+        onRevokePairingLink={() => {}}
+        onRevokeClientSession={() => {}}
+        canRevoke
+        workspaces={workspaces}
+        defaultWorkspaceId={personalId}
+        onSetClientSessionWorkspace={onSetClientSessionWorkspace}
+      />,
+    );
+
+    const currentSelect = screen.getByRole("combobox", { name: "Workspace for Laptop" });
+    const otherSelect = screen.getByRole("combobox", { name: "Workspace for Living room iPad" });
+    await expect.element(currentSelect).toBeVisible();
+    await expect.element(otherSelect).toBeVisible();
+    // Revoke button appears only for the non-current session
+    await expect.element(screen.getByRole("button", { name: "Revoke" })).toBeVisible();
+
+    await userEvent.click(currentSelect);
+    await userEvent.click(page.getByRole("option", { name: "Work" }));
+    expect(onSetClientSessionWorkspace).toHaveBeenCalledWith("sess-current", workId);
   });
 });

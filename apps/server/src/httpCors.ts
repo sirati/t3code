@@ -1,4 +1,4 @@
-import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
+import { CLIENT_CAPABILITIES_HEADER, ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
 
 export const browserApiCorsAllowedMethods = ["GET", "POST", "OPTIONS"] as const;
 export const browserApiCorsAllowedHeaders = [
@@ -13,6 +13,7 @@ export const browserApiCorsAllowedHeaders = [
   // Disk-image previews probe with a suffix range (`bytes=-512`), which is not CORS-safelisted.
   "range",
   ORCHESTRATION_PROTOCOL_HEADER,
+  CLIENT_CAPABILITIES_HEADER,
 ] as const;
 export const browserApiCorsExposedHeaders = ["etag", "content-range", "content-encoding"] as const;
 

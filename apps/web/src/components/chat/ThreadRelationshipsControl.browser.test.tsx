@@ -2,8 +2,14 @@ import "~/index.css";
 import {
   EnvironmentId,
   NodeId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
   ThreadId,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadFamily,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -441,4 +447,178 @@ it("formats subagent tooltip previews as plain text and hides completion placeho
   await screen.getByRole("button", { name: /Placeholder child/ }).hover();
   const placeholderTooltip = await waitForTooltip("Placeholder child");
   expect(placeholderTooltip).not.toContain("Child task ended with status completed");
+});
+
+it("renders reparented subagent moving from Main to Handler B in ThreadRelationshipsPanel and opens intact child thread", async () => {
+  setup();
+
+  const mainThreadId = ThreadId.make("thread-main-reparent");
+  const handlerBThreadId = ThreadId.make("thread-handler-b-reparent");
+  const noisyAThreadId = ThreadId.make("thread-noisy-a-reparent");
+  const taskBId = NodeId.make("node-task-b-reparent");
+  const movedTaskAId = NodeId.make("node-task-a-moved-reparent");
+  const runMainId = RunId.make("run-main-reparent");
+  const runBId = RunId.make("run-b-reparent");
+  const runAId = RunId.make("run-a-reparent");
+  const base = makeThreadProjectionFixture();
+
+  const makeSubagentRecord = (input: {
+    readonly id: NodeId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly childThreadId: ThreadId;
+    readonly title: string;
+  }): OrchestrationV2Subagent => ({
+    id: input.id,
+    threadId: input.threadId,
+    runId: input.runId,
+    parentNodeId: NodeId.make("node-parent"),
+    origin: "app_owned",
+    createdBy: "agent",
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerThreadId: null,
+    childThreadId: input.childThreadId,
+    nativeTaskRef: null,
+    prompt: input.title,
+    title: input.title,
+    model: "gpt-5.4",
+    status: "running",
+    result: null,
+    startedAt: base.thread.updatedAt,
+    completedAt: null,
+    updatedAt: base.thread.updatedAt,
+  });
+
+  const makeShell = (projection: OrchestrationV2ThreadProjection): OrchestrationV2ThreadShell =>
+    ({
+      ...projection.thread,
+      activityRunStatus: "running",
+      status: "running",
+      latestRunId: projection.runs[0]?.id ?? null,
+      latestRunStatus: projection.runs[0]?.status ?? null,
+      latestRunCompletedAt: null,
+      latestTurnStartedAt: projection.thread.createdAt,
+      pendingRuntimeRequestCount: 0,
+      pendingApprovalCount: 0,
+      pendingUserInputCount: 0,
+      activeSubagentCount: projection.subagents.filter((s) => s.status === "running").length,
+      subagentCount: projection.subagents.length,
+      messageCount: projection.messages.length,
+    }) as unknown as OrchestrationV2ThreadShell;
+
+  const mainProjectionAfter: OrchestrationV2ThreadProjection = {
+    ...base,
+    thread: {
+      ...base.thread,
+      id: mainThreadId,
+      title: "Main thread",
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: mainThreadId,
+      },
+      forkedFrom: null,
+    },
+    runs: [{ ...base.runs[0]!, id: runMainId, threadId: mainThreadId }],
+    subagents: [
+      makeSubagentRecord({
+        id: taskBId,
+        threadId: mainThreadId,
+        runId: runMainId,
+        childThreadId: handlerBThreadId,
+        title: "Handler B",
+      }),
+    ],
+  };
+  const bProjectionAfter: OrchestrationV2ThreadProjection = {
+    ...base,
+    thread: {
+      ...base.thread,
+      id: handlerBThreadId,
+      title: "Handler B",
+      lineage: {
+        parentThreadId: mainThreadId,
+        relationshipToParent: "subagent",
+        rootThreadId: mainThreadId,
+      },
+      forkedFrom: { type: "node", nodeId: taskBId },
+    },
+    runs: [{ ...base.runs[0]!, id: runBId, threadId: handlerBThreadId }],
+    subagents: [
+      makeSubagentRecord({
+        id: movedTaskAId,
+        threadId: handlerBThreadId,
+        runId: runBId,
+        childThreadId: noisyAThreadId,
+        title: "Noisy worker A",
+      }),
+    ],
+  };
+  const aProjectionAfter: OrchestrationV2ThreadProjection = {
+    ...base,
+    thread: {
+      ...base.thread,
+      id: noisyAThreadId,
+      title: "Noisy worker A",
+      lineage: {
+        parentThreadId: handlerBThreadId,
+        relationshipToParent: "subagent",
+        rootThreadId: mainThreadId,
+      },
+      forkedFrom: { type: "node", nodeId: movedTaskAId },
+    },
+    runs: [{ ...base.runs[0]!, id: runAId, threadId: noisyAThreadId }],
+    subagents: [],
+  };
+
+  state.relatedShells = [
+    makeShell(mainProjectionAfter),
+    makeShell(bProjectionAfter),
+    makeShell(aProjectionAfter),
+  ];
+  state.threadTitles = {
+    [mainThreadId]: "Main thread",
+    [handlerBThreadId]: "Handler B",
+    [noisyAThreadId]: "Noisy worker A",
+  };
+
+  // 1. Handler B's panel shows Noisy worker A as an active child and clicking opens childThreadId intact.
+  state.projection = bProjectionAfter;
+  {
+    await using screenB = await render(
+      <ThreadRelationshipsPanel
+        environmentId={environmentId}
+        threadId={handlerBThreadId}
+        showLineage
+        showSideChats
+      />,
+    );
+    const movedChildButton = screenB.getByRole("button", { name: /^Noisy worker A/ });
+    await expect.element(movedChildButton).toBeVisible();
+    await movedChildButton.click();
+    const panel = selectThreadRightPanelState(
+      useRightPanelStore.getState().byThreadKey,
+      scopeThreadRef(environmentId, handlerBThreadId),
+    );
+    expect(panel).toMatchObject({
+      isOpen: true,
+      activeSurfaceId: `thread:${noisyAThreadId}`,
+      surfaces: [{ kind: "thread", threadId: noisyAThreadId }],
+    });
+  }
+
+  // 2. Child A's panel now points to Handler B as its parent (not Main thread).
+  state.projection = aProjectionAfter;
+  {
+    await using screenA = await render(
+      <ThreadRelationshipsPanel
+        environmentId={environmentId}
+        threadId={noisyAThreadId}
+        showLineage
+        showSideChats
+      />,
+    );
+    await expect.element(screenA.getByText("Handler B")).toBeVisible();
+  }
 });

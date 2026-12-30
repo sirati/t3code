@@ -35,7 +35,13 @@ import {
   type BackgroundWorkStopRequest,
   isBackgroundWorkStopPending,
 } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  isThreadPinnedInView,
+  isViewPinningEnabled,
+  usesDefaultViewPins,
+} from "@t3tools/client-runtime/state/thread-list";
 import { useMarkThreadVisited, useThreadActions } from "../../hooks/useThreadActions";
+import { useThreadViews } from "../../hooks/useThreadViews";
 import { settleAndAdvance } from "../../settleAndAdvance";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
 import { TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR } from "./composerFocusRedirect";
@@ -118,6 +124,7 @@ interface ThreadLifecycleInput {
   readonly threadDetailRef: ScopedThreadRef | null;
   readonly activeThreadKey: string | null;
   readonly activeThreadShell: EnvironmentThreadShell | null;
+  readonly suppressLifecycleStatusLine?: boolean | undefined;
   /** The driver of the started thread's provider, which decides its goal controls. */
   readonly threadDriver: ProviderDriverKind | null;
   /** The usage-limit recovery banner shows this snooze and its Wake now. */
@@ -205,7 +212,15 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const navigate = useNavigate();
   const view = useOwnerWindow();
   const router = useRouter();
-  const { settleThread, pinThread, confirmAndUnpinThread, markThreadUnread } = useThreadActions();
+  const {
+    settleThread,
+    unsettleThread,
+    unsnoozeThread,
+    pinThread,
+    confirmAndUnpinThread,
+    markThreadUnread,
+  } = useThreadActions();
+  const { activeView: activeThreadView, setThreadPinned } = useThreadViews();
   const returnToMainWindow = useReturnToMainWindow();
   const canWriteSourceControl = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
   const canTriageThread = !useEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope);
@@ -224,7 +239,14 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   });
 
   const serverConfigLoaded = serverConfig !== null;
-  const activeThreadPinned = serverConfigLoaded && activeThreadShell?.pinnedAt != null;
+  const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
+  const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
+  const activeThreadPinned =
+    activeViewPinningEnabled &&
+    activeThreadKey !== null &&
+    (activeViewUsesDefaultPins
+      ? serverConfigLoaded && activeThreadShell?.pinnedAt != null
+      : isThreadPinnedInView(activeThreadView, activeThreadKey, activeThreadShell?.pinnedAt));
   // A clock read in render would stay frozen in the compiler's cache, so the
   // snooze checks read a snapshot that moves when the wake time changes or passes.
   const snoozeClock = new Date(
@@ -678,7 +700,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     : null;
   const snoozedUntil = activeThreadShell?.snoozedUntil ?? null;
   const settledAt = activeThreadShell?.settledAt ?? null;
-  const threadStatusLine = activeThreadSnoozed ? (
+  const threadStatusLine = input.suppressLifecycleStatusLine ? null : activeThreadSnoozed ? (
     limitRecoveryHoldsSnooze ? null : (
       <SnoozedThreadStatusLine
         snoozedUntil={snoozedUntil}
@@ -771,6 +793,20 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
         event.target.closest('[role="combobox"][aria-expanded="true"]') !== null
       ) {
         return false;
+      }
+      if (!activeViewPinningEnabled) return false;
+      if (!activeViewUsesDefaultPins) {
+        if (event.repeat || !activeThreadShell || !activeThreadRef || activeThreadKey === null)
+          return;
+        if (!activeThreadPinned) {
+          if (activeThreadShell.settledOverride === "settled") {
+            void unsettleThread(activeThreadRef);
+          } else if (activeThreadSnoozed) {
+            void unsnoozeThread(activeThreadRef);
+          }
+        }
+        setThreadPinned(activeThreadView.id, activeThreadKey, !activeThreadPinned);
+        return;
       }
       if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return false;
       if (event.repeat || !activeThreadShell || !activeThreadRef || !serverConfigLoaded) return;

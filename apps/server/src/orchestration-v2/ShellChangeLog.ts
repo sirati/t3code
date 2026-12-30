@@ -77,6 +77,11 @@ export function makeShellChangeLog(maxChanges = MAX_CHANGED_AGGREGATES) {
           if (stored.sequence <= head) continue;
         }
         head = stored.sequence;
+        if (!("aggregateKind" in stored) && stored.event.type === "subagent.reparented") {
+          // Force resuming shell clients below this sequence to reload an authoritative snapshot
+          // so stale threadFamilies and parent-child graphs refresh cleanly.
+          coveredAfter = Math.max(coveredAfter, stored.sequence);
+        }
         const key =
           "aggregateKind" in stored
             ? `project:${stored.aggregateId}`

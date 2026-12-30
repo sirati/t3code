@@ -117,6 +117,7 @@ import { useSelectedThreadRequests } from "../../state/use-selected-thread-reque
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
 import { useMissingWorkspace } from "./useThreadWorkspace";
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
+import { resolveThreadSpawner } from "@t3tools/client-runtime/state/thread-spawner";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveProjectDisplayTitle } from "@t3tools/client-runtime/state/project-grouping";
 import { scratchProjectDefaultLabel } from "@t3tools/client-runtime/state/scratch-project-title";
@@ -130,6 +131,7 @@ import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/s
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { useProjects, useSideChats } from "../../state/entities";
 import { useMobileProjectGroupingSettings } from "../../state/project-grouping";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import {
   projectThreadContentPresentation,
   THREAD_CONTENT_READY,
@@ -739,6 +741,16 @@ function ThreadRouteContent(
     selectedThreadProject,
     selectedEnvironmentConnection,
   } = useThreadSelection();
+  const {
+    activeWorkspace: activeMobileWorkspace,
+    resolveAffinityThreadRef,
+    isThreadInOtherWorkspaces,
+    projectThreadForActiveWorkspace,
+    setThreadVisibility,
+  } = useMobileWorkspaces();
+  const [activatingWorkspaceThreadKey, setActivatingWorkspaceThreadKey] = useState<string | null>(
+    null,
+  );
   useRememberThreadProject(selectedThreadProject);
   const canOperateThread = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
@@ -916,14 +928,51 @@ function ThreadRouteContent(
   const routeConnectionError = routeEnvironmentRuntime
     ? runtimeConnectionErrorText(routeEnvironmentRuntime, m)
     : null;
-  const selectedThreadWithDraftSettings = selectedThread
+  const selectedWorkspaceAffinityRef =
+    selectedThread !== null ? resolveAffinityThreadRef(selectedThread) : null;
+  const selectedWorkspaceInheritedOwnerRef =
+    selectedWorkspaceAffinityRef !== null &&
+    selectedThread !== null &&
+    (selectedWorkspaceAffinityRef.environmentId !== selectedThread.environmentId ||
+      selectedWorkspaceAffinityRef.threadId !== selectedThread.id)
+      ? selectedWorkspaceAffinityRef
+      : null;
+  // Keep workspace placement reactive while viewing a subthread if its owning parent changes.
+  useQuietThreadShell(selectedWorkspaceInheritedOwnerRef);
+  const projectedSelectedThread =
+    selectedThread && selectedThreadListed
+      ? projectThreadForActiveWorkspace(selectedThread)
+      : selectedThread;
+  const selectedThreadWithDraftSettings = projectedSelectedThread
     ? {
-        ...selectedThread,
-        modelSelection: composer.modelSelection ?? selectedThread.modelSelection,
-        runtimeMode: composer.runtimeMode ?? selectedThread.runtimeMode,
-        interactionMode: composer.interactionMode ?? selectedThread.interactionMode,
+        ...projectedSelectedThread,
+        modelSelection: composer.modelSelection ?? projectedSelectedThread.modelSelection,
+        runtimeMode: composer.runtimeMode ?? projectedSelectedThread.runtimeMode,
+        interactionMode: composer.interactionMode ?? projectedSelectedThread.interactionMode,
       }
     : null;
+  const selectedThreadInOtherWorkspaces = Boolean(
+    selectedThread && selectedThreadCreation === null && isThreadInOtherWorkspaces(selectedThread),
+  );
+  const handleActivateInActiveWorkspace = useStableCallback(async () => {
+    if (!selectedThread) return;
+    const key = scopedThreadKey(selectedThread.environmentId, selectedThread.id);
+    if (activatingWorkspaceThreadKey === key) return;
+    setActivatingWorkspaceThreadKey(key);
+    const targetRef = selectedWorkspaceInheritedOwnerRef ?? {
+      environmentId: selectedThread.environmentId,
+      threadId: selectedThread.id,
+    };
+    const succeeded = await setThreadVisibility({
+      threadRef: targetRef,
+      workspaceId: activeMobileWorkspace.id,
+      visible: true,
+    });
+    setActivatingWorkspaceThreadKey((current) => (current === key ? null : current));
+    if (!succeeded) {
+      Dialog.alert(gt`Could not activate thread in workspace`, gt`Try again.`);
+    }
+  });
 
   const usesNativeHeaderGlass = NATIVE_LIQUID_GLASS_SUPPORTED;
   const delegatedFrom = selectedThread?.delegatedFrom ?? null;
@@ -933,6 +982,41 @@ function ThreadRouteContent(
       : scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
   // The title it had at delegation, until this client sees the parent itself.
   const delegatedFromThread = useQuietThreadShell(delegatedFromRef);
+  const threadSpawner = resolveThreadSpawner(
+    selectedThreadDetail?.thread ?? selectedThread,
+    selectedThreadDetail?.messages,
+  );
+  const threadSpawnerRef =
+    threadSpawner === null || selectedThread === null
+      ? null
+      : scopeThreadRef(
+          threadSpawner.environmentId ?? selectedThread.environmentId,
+          threadSpawner.threadId,
+        );
+  const threadSpawnerThread = useQuietThreadShell(threadSpawnerRef);
+  const threadSpawnerLinkedEnv = useEnvironmentPresentation(threadSpawner?.environmentId ?? null);
+  const spawnerLink =
+    threadSpawner === null || threadSpawnerRef === null
+      ? null
+      : {
+          title: threadSpawnerThread?.title ?? threadSpawner.fallbackTitle ?? gt`Parent thread`,
+          ...(threadSpawner.environmentId !== null
+            ? {
+                environmentLabel:
+                  threadSpawnerLinkedEnv.presentation?.entry.target.label ??
+                  selectedThread?.linkOrigin?.label ??
+                  "",
+              }
+            : {}),
+          targetEnvironmentId:
+            threadSpawner.environmentId === null || threadSpawnerLinkedEnv.presentation !== null
+              ? threadSpawnerRef.environmentId
+              : null,
+          targetThreadId:
+            threadSpawner.environmentId === null || threadSpawnerLinkedEnv.presentation !== null
+              ? threadSpawnerRef.threadId
+              : null,
+        };
   // A linked environment's delegated task names its parent; other linked work its origin.
   const headerOriginLabel =
     delegatedFrom !== null
@@ -1648,6 +1732,19 @@ function ThreadRouteContent(
         }
         canOperateThread={canOperateThread}
         selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
+        otherWorkspaceGate={
+          selectedThreadInOtherWorkspaces
+            ? {
+                workspaceName: activeMobileWorkspace.name,
+                activating:
+                  activatingWorkspaceThreadKey ===
+                  scopedThreadKey(selectedThread.environmentId, selectedThread.id),
+              }
+            : null
+        }
+        onActivateOtherWorkspace={
+          selectedThreadInOtherWorkspaces ? () => void handleActivateInActiveWorkspace() : undefined
+        }
         selectedThreadDetailRef={selectedThreadDetailRef}
         sideChats={activity?.kind === "side-chats" ? sideChats : pendingSideChats}
         onCloseSideChats={activity?.kind === "side-chats" ? hideActivity : undefined}
@@ -1698,6 +1795,7 @@ function ThreadRouteContent(
         respondingUserInputId={requests.respondingUserInputId}
         connectionStateLabel={routeConnectionState}
         historyControls={historyControls}
+        spawnerLink={spawnerLink}
         activeThreadBusy={composer.activeThreadBusy}
         canStopThread={stopTarget !== null}
         queuedRunEdit={composer.queuedRunEdit}

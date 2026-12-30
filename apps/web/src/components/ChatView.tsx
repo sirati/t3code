@@ -4,7 +4,10 @@ import {
 } from "@t3tools/client-runtime/composer-shortcut-context";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { msg, useGT, useMessages, plural, part as gtPart } from "gt-react";
+import { resolveThreadSpawner } from "@t3tools/client-runtime/state/thread-spawner";
+import { msg, T, useGT, useMessages, plural, part as gtPart } from "gt-react";
+import { Button } from "./ui/button";
+import { useWorkspaceProfiles } from "../hooks/useWorkspaceProfiles";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import {
   draftRuntimeModeLimitsInstance,
@@ -106,7 +109,7 @@ import {
   type ResponseContextRecord,
   type ChatFileAttachment,
   type EnvironmentId,
-  type MessageId,
+  MessageId,
   type ModelSelection,
   type PreviewAnnotationPayload,
   ProviderInstanceId,
@@ -428,6 +431,12 @@ import { useProactivePanels } from "../hooks/useProactivePanels";
 import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEntries";
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
+import {
+  findLastUserMessageAnchor,
+  mailboxWorkingRequeueBannerItem,
+} from "./chat/MailboxWorkingReminderBanner";
+import { findMailboxWorkingRequeueReminder } from "@t3tools/client-runtime/state/thread-list";
+import { useThreadViews } from "../hooks/useThreadViews";
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
@@ -808,6 +817,7 @@ export default function ChatView(props: ChatViewProps) {
     return ids;
   })();
   const settings = useEnvironmentSettings(environmentId);
+  const { mailboxQueueDeferrals } = useThreadViews();
   const clientSettingsHydrated = useClientSettingsHydrated();
   const timestampFormat = settings.timestampFormat;
   const navigate = useNavigate();
@@ -1172,6 +1182,13 @@ export default function ChatView(props: ChatViewProps) {
   const sideChatParentRef =
     contextThreadId === null ? null : scopeThreadRef(environmentId, contextThreadId);
   const sideChatParentTitle = useQuietThreadShellSelector(sideChatParentRef, selectShellTitle);
+  const threadSpawner = resolveThreadSpawner(activeThread, serverProjection?.messages);
+  const threadSpawnerEnvLabel = useEnvironmentLabel(threadSpawner?.environmentId ?? null);
+  const threadSpawnerRef =
+    threadSpawner === null
+      ? null
+      : scopeThreadRef(threadSpawner.environmentId ?? environmentId, threadSpawner.threadId);
+  const threadSpawnerTitle = useQuietThreadShellSelector(threadSpawnerRef, selectShellTitle);
   const parentThreadLink = (() => {
     if (sideChatParentRef !== null) {
       const title = sideChatParentTitle ?? gt`Parent thread`;
@@ -1227,22 +1244,57 @@ export default function ChatView(props: ChatViewProps) {
         },
       };
     }
-    if (delegatedFrom === null || delegatedFromRef === null) return null;
-    const parentRef = delegatedFromRef;
+    if (delegatedFrom !== null && delegatedFromRef !== null) {
+      const parentRef = delegatedFromRef;
+      return {
+        title: delegatedFromTitle ?? delegatedFrom.title,
+        environmentLabel: delegatedFromLabel ?? activeThread?.linkOrigin?.label ?? "",
+        // Only an environment this client is connected to can open the parent.
+        ...(delegatedFromLabel === null
+          ? {}
+          : {
+              open: (): void => {
+                void navigate({
+                  to: "/$environmentId/$threadId",
+                  params: buildThreadRouteParams(parentRef),
+                });
+              },
+            }),
+      };
+    }
+    if (threadSpawner === null || threadSpawnerRef === null) return null;
+    const spawnerRef = threadSpawnerRef;
+    const isCrossEnvironment = threadSpawner.environmentId !== null;
+    const canOpen = !isCrossEnvironment || threadSpawnerEnvLabel !== null;
     return {
-      title: delegatedFromTitle ?? delegatedFrom.title,
-      environmentLabel: delegatedFromLabel ?? activeThread?.linkOrigin?.label ?? "",
-      // Only an environment this client is connected to can open the parent.
-      ...(delegatedFromLabel === null
-        ? {}
-        : {
+      title: threadSpawnerTitle ?? threadSpawner.fallbackTitle ?? gt`Parent thread`,
+      relation: {
+        label: gt({
+          context: "divider label; the spawning thread title follows as a link",
+        })`Spawned by`,
+        actionLabel: gt`Open spawning thread`,
+      },
+      ...(isCrossEnvironment
+        ? { environmentLabel: threadSpawnerEnvLabel ?? activeThread?.linkOrigin?.label ?? "" }
+        : {}),
+      ...(canOpen
+        ? {
             open: (): void => {
               void navigate({
                 to: "/$environmentId/$threadId",
-                params: buildThreadRouteParams(parentRef),
+                params: buildThreadRouteParams(
+                  isCrossEnvironment
+                    ? spawnerRef
+                    : resolveThreadOpenRoute(
+                        spawnerRef,
+                        readThreadShell(spawnerRef),
+                        view !== window,
+                      ),
+                ),
               });
             },
-          }),
+          }
+        : {}),
     };
   })();
   // The header's breadcrumb opens a parent in this environment only.
@@ -2217,9 +2269,61 @@ export default function ChatView(props: ChatViewProps) {
     isGitRepo ||
     (activeProject?.trackedFolders?.length ?? 0) > 0 ||
     turnDiffSummaries.some((summary) => summary.repositories !== undefined);
+  const {
+    activeWorkspace,
+    resolveAffinityThreadRef,
+    isThreadInOtherWorkspaces,
+    projectThreadForActiveWorkspace,
+    setThreadVisibility,
+  } = useWorkspaceProfiles(environmentId);
+  const activeWorkspaceAffinityRef =
+    activeThreadShell !== null ? resolveAffinityThreadRef(activeThreadShell) : null;
+  const activeWorkspaceInheritedOwnerRef =
+    activeWorkspaceAffinityRef !== null &&
+    activeThreadShell !== null &&
+    (activeWorkspaceAffinityRef.environmentId !== activeThreadShell.environmentId ||
+      activeWorkspaceAffinityRef.threadId !== activeThreadShell.id)
+      ? activeWorkspaceAffinityRef
+      : null;
+  // Subscribe to the owning top-level thread's quiet shell while viewing a subthread so workspace
+  // placement stays reactive if the parent's archived/settled state changes.
+  useQuietThreadShell(activeWorkspaceInheritedOwnerRef);
+  const projectedActiveThreadShell =
+    activeThreadShell !== null ? projectThreadForActiveWorkspace(activeThreadShell) : null;
+  const activeWorkingRequeueReminder =
+    isServerThread &&
+    serverThread.settledOverride !== "settled" &&
+    projectedActiveThreadShell?.settledOverride !== "settled"
+      ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, routeThreadKey)
+      : null;
+  const activeThreadInOtherWorkspaces =
+    isServerThread && activeThreadShell !== null && isThreadInOtherWorkspaces(activeThreadShell);
+  const [activatingWorkspaceThreadKey, setActivatingWorkspaceThreadKey] = useState<string | null>(
+    null,
+  );
+  const isActivatingInWorkspace =
+    activatingWorkspaceThreadKey !== null && activatingWorkspaceThreadKey === activeThreadKey;
+  const handleActivateInActiveWorkspace = async () => {
+    if (!activeThreadRef || !activeThreadKey || isActivatingInWorkspace) return;
+    setActivatingWorkspaceThreadKey(activeThreadKey);
+    const succeeded = await setThreadVisibility({
+      threadRef: activeWorkspaceInheritedOwnerRef ?? activeThreadRef,
+      workspaceId: activeWorkspace.id,
+      visible: true,
+    });
+    setActivatingWorkspaceThreadKey((current) => (current === activeThreadKey ? null : current));
+    if (!succeeded) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not activate thread in workspace`,
+        description: gt`Try again.`,
+      });
+    }
+  };
   // Provider-native subagents cannot take messages; approvals and questions go to the top-level parent.
   const showProviderSubagentBar = isProviderSubagent;
-  const composerMounted = !showProviderSubagentBar;
+  const showOtherWorkspaceGate = !showProviderSubagentBar && activeThreadInOtherWorkspaces;
+  const composerMounted = !showProviderSubagentBar && !showOtherWorkspaceGate;
   const providerSubagentModels = selectedProviderEntry?.models ?? EMPTY_PROVIDER_MODELS;
   // Providers can report dated model ids or aliases.
   const providerSubagentModelSlug = selectedProviderEntry
@@ -3022,7 +3126,8 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadRef,
     threadDetailRef: routeThreadDetailRef,
     activeThreadKey,
-    activeThreadShell,
+    activeThreadShell: projectedActiveThreadShell,
+    suppressLifecycleStatusLine: showOtherWorkspaceGate,
     threadDriver: lockedProvider,
     activeLatestRun,
     limitRecoveryHoldsSnooze,
@@ -3197,6 +3302,14 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+  const handleJumpToMailboxWorkingReminderStable = useStableCallback(() => {
+    if (activeWorkingRequeueReminder === null) return;
+    turnNavigationRef.current?.scrollToMessage?.(
+      activeWorkingRequeueReminder.anchorMessageId
+        ? MessageId.make(activeWorkingRequeueReminder.anchorMessageId)
+        : null,
+    );
+  });
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
     const fallbackSelection = draftFallback?.selection;
@@ -3267,9 +3380,20 @@ export default function ChatView(props: ChatViewProps) {
           ),
         ]
       : [];
+    const mailboxWorkingReminderItems: ComposerBannerStackItem[] =
+      activeWorkingRequeueReminder !== null
+        ? [
+            mailboxWorkingRequeueBannerItem({
+              reminder: activeWorkingRequeueReminder,
+              onJumpToMessage: handleJumpToMailboxWorkingReminderStable,
+              m: messages,
+            }),
+          ]
+        : [];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
+        ...mailboxWorkingReminderItems,
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
@@ -3283,6 +3407,7 @@ export default function ChatView(props: ChatViewProps) {
     }
     return [
       ...feedbackBannerItems,
+      ...mailboxWorkingReminderItems,
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
@@ -4501,6 +4626,27 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
+                            {showOtherWorkspaceGate && activeThreadRef !== null ? (
+                              <div
+                                data-testid="other-workspace-composer-gate"
+                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm"
+                              >
+                                <span className="min-w-0 text-xs text-muted-foreground">
+                                  <T>This thread is in another workspace.</T>
+                                </span>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={!canOperateThread || isActivatingInWorkspace}
+                                  onClick={() => void handleActivateInActiveWorkspace()}
+                                  data-testid="activate-in-workspace-button"
+                                >
+                                  {isActivatingInWorkspace
+                                    ? gt`Activating…`
+                                    : gt`Activate in workspace ${{ name: activeWorkspace.name }}`}
+                                </Button>
+                              </div>
+                            ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
@@ -4526,6 +4672,13 @@ export default function ChatView(props: ChatViewProps) {
                                 activeThread={activeThread}
                                 activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}
                                 readPromptHistory={readPromptHistoryStable}
+                                readLastUserMessageForMailbox={() =>
+                                  findLastUserMessageAnchor({
+                                    optimisticUserMessages,
+                                    visibleTurnItems: serverVisibleTurnItems,
+                                    projectionMessages: serverProjection?.messages,
+                                  })
+                                }
                                 forceExpandedOnMobile={
                                   forceExpandedMobileComposer && isDraftHeroState
                                 }

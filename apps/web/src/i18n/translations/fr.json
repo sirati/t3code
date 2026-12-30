@@ -3891,6 +3891,8 @@
       }
     ]
   ],
+  "67ce83f0ee22696e": "View name is required.",
+  "b3b880a0389e532e": ["A view named \"", ["name"], "\" already exists."],
   "7ac271fd763812bc": "Message en file d’attente",
   "45fefda8ed839d5d": "Impossible de synchroniser le fil.",
   "da591440b6b0d949": "Impossible de charger l’activité antérieure.",
@@ -6701,8 +6703,11 @@
   "8199deb7ae65312b": "Fil parent",
   "0e6e50ef4a7327bf": "Étape de l’exécution du workflow",
   "dbd3febb5f3e109a": "Ouvrir l’exécution",
+  "5c24409716ccc60f": "Lancé par",
+  "937287dc8d664646": "Ouvrir le fil d'origine",
   "687716a9a272fdbc": ["Impossible de télécharger ", ["name"]],
   "42c2b330d1501e1d": "La pièce jointe est indisponible.",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "e4213495c52a2956": "Échec de l’interruption du tour en cours.",
   "5a396eeba2174be7": "Impossible d’ajouter à la discussion",
   "730483f0d07d3c11": "La zone de saisie est occupée ; réessayez quand elle sera prête.",
@@ -6727,6 +6732,8 @@
       }
     ]
   ],
+  "f0069d727b1ab87a": "Activating…",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "e45dcf348dd8213e": "Cette connexion ne peut pas modifier les fils.",
   "4cf9f622f256004d": "Dossier de travail introuvable",
   "4a57287a5c4bd4c6": "Préparation de la machine",
@@ -6734,6 +6741,7 @@
   "5fe8a6634a3529f6": "Envoi des commentaires",
   "67a503b54c93e830": "Chargement des messages",
   "1d71de619ed453a1": "Préparation du worktree",
+  "4d00bfb609d8175e": "This thread is in another workspace.",
   "14e47f82040ceff1": "L’API Presse-papiers n’est pas disponible pour copier la commande.",
   "fe23c9028563a843": "Impossible de copier la commande dans le presse-papiers.",
   "53aa3165c34a2082": "Copier la commande",
@@ -7954,7 +7962,10 @@
   "048a22fa4de22f96": "Mettez à jour l’app desktop sur cette machine pour mettre à jour ce serveur.",
   "8df5e79b235d946a": ["Régénération… (", ["count"], ")"],
   "d5c00487eb087c4c": ["Régénérer les titres (", ["count"], ")"],
+  "cf2eb95127c7b368": ["Pin (", ["count"], ")"],
   "b94750dcbef2bb4d": ["Désépingler (", ["count"], ")"],
+  "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
+  "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Approbation en attente",
   "1fa6718f54a57470": "Réponse attendue",
   "058666c8064ee0d4": "Demande d’invité",
@@ -7984,6 +7995,7 @@
   "bc5ec5a92e253965": "Personnalisé…",
   "0dd9c50df357f591": ["Marquer comme non lu (", ["count"], ")"],
   "fc5b2a4b55f5fcc0": ["Supprimer (", ["count"], ")"],
+  "bf9fff20a569201f": "Impossible de mettre à jour la visibilité de l’espace de travail",
   "0deb66c028bd202e": [
     [
       "count",
@@ -8023,9 +8035,14 @@
   "2713f967f437f01d": "Échec de la suppression du fil",
   "2a75a0477e58f02c": ["Projets : ", ["projects"]],
   "055d31a92a3431ab": [["projects"], " · ", ["environments"]],
+  "122ff9b295125b5f": "Views and projects",
+  "ef0c74fa6738d23c": "Search views and projects",
+  "a0a56642a99b89fa": "Search views and projects...",
+  "d6e9661293f4c484": ["Edit view ", ["view"]],
   "985e9f1dac7c604e": "Rechercher des projets",
   "c5411f9b4e5753a8": "Rechercher des projets...",
   "a39800db88f2d5c6": ["Paramètres du projet ", ["project"]],
+  "12113b54e5133401": "No matching views or projects.",
   "67869bdb794465ef": "Résultats de la recherche de fils",
   "234faf7d865dd9e7": "Impossible de rechercher dans les messages des fils",
   "783b07af89f80cc1": "Aucun fil trouvé",
@@ -8047,10 +8064,13 @@
   "1c8202dc72ed807c": "Épinglés",
   "3b9253caa570fffe": "Actifs",
   "abfca5724188e907": "En cours",
+  "e32d28feb09481e9": "Not Settled",
   "738ac7479292dfc6": "Reportés",
   "663f4b255cfd45d7": "Clos",
+  "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "Chargement",
   "b655b62eded46c1a": "Impossible de charger les fils plus anciens. Réessayer",
+  "0b8749c2d0d1621f": "Other Workspaces",
   "08ff4b5e32bc46b8": "Aucun projet correspondant.",
   "6392f9e0f61ae70c": "Pas encore de projet",
   "19df05d390e2c3ae": "Afficher tous les projets",
@@ -8476,7 +8496,11 @@
           [
             "term",
             "select",
-            { "cr": "demande de modification", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "demande de modification",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8485,7 +8509,11 @@
           [
             "term",
             "select",
-            { "cr": "demandes de modification", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "demandes de modification",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -8743,6 +8771,8 @@
   "3c857a9759c68dc6": "Régénération…",
   "a63790d180d14271": "Régénérer le titre",
   "9d28d58651b90271": "Marquer comme non lu",
+  "8425c287b1df9471": "Unhide from view",
+  "d8ed5b80fa889283": "Hide from view",
   "37217296b2d03faf": "Déplacer vers un projet…",
   "73b1134b02efda15": "Continuer sur une autre machine…",
   "be9c6f9e4e9bd781": "Transformer en projet",
@@ -8750,6 +8780,7 @@
   "b342eb56e62beedd": "Suivre les paramètres",
   "8f769eaef1b7d7e8": "Jamais",
   "53f81ff92ff07943": "ID du fil",
+  "e8039218c169cb10": "Afficher dans l’espace de travail",
   "875235e18aff9e7e": "Archiver le fil",
   "22cdd22bba830acc": "Supprimer",
   "6ac6617c5cc58099": "Échec de la génération du titre.",
@@ -10983,6 +11014,10 @@
       "v": "v"
     }
   ],
+  "3a5baa23c2462401": "Requeued while working",
+  "8c537b18e725c397": ["Last sent: “", ["snippet"], "”"],
+  "13f87288ec17865c": "Jump back to the last message you sent",
+  "ed2667474af1fa4a": "Last message",
   "3237699bd13dd4bb": "Arrêter le sous-agent",
   "075398ac562d74b0": "Déconnecter la session de l’agent",
   "dc702d4d869058ac": ["Impossible d’ajouter ", ["name"]],
@@ -13750,7 +13785,17 @@
   "ec4bf0bce12d6b9c": "Association...",
   "3e42814d5a07cf27": "Associer",
   "2fa87a620c5db1e0": "Associer une pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " veut fusionner dans ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " veut fusionner dans ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Impossible d’enregistrer l’accès des mainteneurs",
   "0132728080519974": [
     "Impossible de copier le lien de la ",
@@ -15419,7 +15464,14 @@
   "90084d8fffa782d8": "Associée par vous",
   "d7ed527e069220cf": "Créée depuis ce fil",
   "8f6d43742110dd63": "Associée par l’agent",
-  "a3d03da7c8b9912e": ["associée", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "associée",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Trouvée dans la pile",
   "edd5611a96a67013": "Écartée",
   "3d6039f3e56f6448": "En attente de l’état de l’hôte",
@@ -15452,10 +15504,24 @@
   "5f029a6440de2840": "Éléments associés indisponibles",
   "f4c3f09d10b451b3": "L’environnement du fil n’est pas disponible.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " associée"], "other": [["count"], " associées"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " associée"],
+        "other": [["count"], " associées"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " ouverte"], "other": [["count"], " ouvertes"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " ouverte"],
+        "other": [["count"], " ouvertes"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Surveillance : l’agent se réveille quand les checks se terminent, que quelqu’un commente ou que la branche entre en conflit",
   "15a560968264b0ed": "Ouvrir",
@@ -15543,6 +15609,7 @@
   "90affb45e8855742": ["Ouvrir sur ", ["host"]],
   "3e8600bbd366d3b6": "Copier le lien",
   "dbffeb94bb6f66bb": "Copier autre chose",
+  "0dd90bba2559ad88": "Archive everywhere",
   "6a3ad942ccef649c": "Impossible de copier le lien",
   "aa33f1bf18961089": "Revue demandée",
   "01ae2533bad86ff9": "Créées par moi",
@@ -16072,6 +16139,7 @@
   "c3634a39f8c033a6": "Révoquer",
   "09ba343962484e0f": "Point de terminaison utilisé par le QR code et l’URL d’appairage",
   "dd89d1ad1667ec1e": ["Connecté depuis ", ["duration"]],
+  "25c11c0cd12a626c": ["Default (", ["name"], ")"],
   "4c036a30f07c7caf": ["Dernière connexion à ", ["time"]],
   "3590f38baae16865": "Pas encore connecté.",
   "6926af8ef81aa40a": "Ordinateur de bureau",
@@ -16079,6 +16147,7 @@
   "b496347fa0c25ab7": "Tablette",
   "cf351d5d12aa11e4": "Bot",
   "3d9febf0b185622d": "Portées du client",
+  "41b041672312844e": ["Workspace for ", ["client"]],
   "c01765f188188dcf": "Échec de la création de l’URL d’appairage.",
   "78664316c3e044ca": "Impossible de créer l’URL d’appairage",
   "dd875ef79956ae6a": "Révoquer les autres",
@@ -16151,7 +16220,16 @@
   "e05df18a60c4310e": "Politique partagée",
   "1a242d5421628927": "Détermine si le travail en arrière-plan peut s’exécuter après le déclenchement d’un intervalle abonné.",
   "77fdf9a4e5c0285d": "Actualiser l’état des branches distantes en arrière-plan.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "seconde", "other": "secondes" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "seconde",
+        "other": "secondes"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalle de santé des fournisseurs",
   "bae66b38e31db722": "Actualise la disponibilité, les versions et l’état d’authentification des fournisseurs. Les mises à jour du catalogue de modèles suivent les vérifications de mise à jour des fournisseurs.",
   "4105164e21ea3baf": "Moniteur d’alimentation de l’hôte",
@@ -16588,6 +16666,8 @@
   "d356add77d113720": "Déconnecter",
   "ad6392ce4488c5dc": "Utiliser la CLI existante",
   "a7c971fa72a5be93": "Appareils T3 Connect",
+  "8e18d41fe2b4b1b6": ["Workspace for ", ["device"]],
+  "1e3cdbab6a455746": "Could not update device workspace",
   "9cadf972da80c2d7": ["Révoquer ", ["name"], " ?"],
   "495adccdce09ec07": "Impossible de révoquer l’appareil",
   "485d8d60c22f0aaa": [
@@ -16676,6 +16756,9 @@
   "318e47cb88f2b022": "Clients sur cette machine",
   "4e8cd5d0917d4178": "cet appareil",
   "3285a72e3c54dfb1": "Appareil inconnu",
+  "87b7feb44cc55716": ["Envoyé depuis ", ["name"]],
+  "67d0907134fb03e5": "Le nom de l’espace de travail est requis.",
+  "d3c0caff8aefa143": "Un espace de travail portant ce nom existe déjà.",
   "b09a0f4fc8e2dfd5": "Échec de la mise à jour de l’exposition réseau.",
   "423906ca882e2e7a": "Impossible de mettre à jour l’accès réseau",
   "b676c03278242d7b": "Échec de la configuration de Tailscale HTTPS.",
@@ -16686,6 +16769,8 @@
   "dff23614ef9faa84": "Impossible de révoquer le lien d’appairage",
   "c0141018210d6de2": "Échec de la révocation de l’accès du client.",
   "b7015c38581f686e": "Impossible de révoquer l’accès du client",
+  "fea31b2a948dcb75": "Failed to update client workspace.",
+  "96627adc95a12e64": "Impossible de mettre à jour l’espace de travail du client",
   "3e4b562f883d33b8": "1 autre client révoqué",
   "9c0c2b3c20e3c78b": [
     [
@@ -18524,8 +18609,8 @@
   "e466d65f3252de93": ["Impossible de mettre à jour ", ["provider"]],
   "f3d22b20bb1626fd": "La commande de mise à jour du fournisseur n’a pas pu démarrer.",
   "bf8dc75bfb03ff52": "Impossible de mettre à jour l’instance du fournisseur",
-  "16cd2351d95d9dbc": "Ce paramètre n'existe plus dans la version de T3 Code de cet environnement.",
   "1e152e52e1854268": "Cet environnement ne prend pas en charge ce paramètre. Mettez-y T3 Code à jour.",
+  "16cd2351d95d9dbc": "Ce paramètre n'existe plus dans la version de T3 Code de cet environnement.",
   "169deb753849aaea": ["Supprimer l’instance du fournisseur ", ["provider"], " ?"],
   "c7cbf68c5346e288": "Impossible de supprimer l’instance du fournisseur",
   "e2b388715f77b641": "Fournisseur supprimé, mais des fichiers gérés restent",
@@ -19345,6 +19430,7 @@
   "dc07aa37cbf0c321": "Regroupement des projets",
   "2d56fec612cd7754": "Réinitialiser l’ordre des projets à la valeur par défaut",
   "a5169b903d6a9126": "Réinitialiser la section En cours à la valeur par défaut",
+  "327681699b706e04": "Espaces de travail",
   "3ab816eed991790d": "Confirmations",
   "4eb6ec087020ac5a": "Réinitialiser la confirmation avant de désépingler à la valeur par défaut",
   "9bbc5272ef9e9c14": "Confirmer avant de désépingler un fil",
@@ -21223,6 +21309,66 @@
   ],
   "625f25278bc683ba": "Environnement choisi (indisponible)",
   "e69e34d4f44d4136": "Intégrées",
+  "04975d298a6af508": "Impossible de créer l’espace de travail.",
+  "953a39483d2b1317": "Créer un espace de travail",
+  "3619518d439b259d": "ex. Travail, Personnel",
+  "a9b1d067ab7aafb8": "Impossible de renommer l’espace de travail.",
+  "a42b4f7f552c4c1c": "Renommer l’espace de travail",
+  "99e1c0775746204a": "Delete workspace",
+  "18a220a22e572e76": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled thread. Choose what to do with it before deleting."
+        ],
+        "other": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled threads. Choose what to do with them before deleting."
+        ]
+      }
+    ]
+  ],
+  "d5bd7df51307f66c": "Target workspace",
+  "3f3a1288705d982b": ["Espace de travail par défaut pour ", ["client"]],
+  "276733fc555906a9": "Chaque espace de travail possède ses propres vues de fils, épingles, groupes et visibilité de boîte de réception sur cet environnement.",
+  "abaca0971371a217": "Tous les fils existants doivent-ils être visibles dans cet espace de travail ?",
+  "89c3f791395ae0ac": "Oui, inclure les fils existants",
+  "2d96788320d4758a": "Copy existing threads, views, pins, and groups from the current workspace.",
+  "2cc715aa9006bb4e": "Non, démarrer avec une boîte de réception vide",
+  "980c6674c62ef522": "Démarrer vide avec uniquement les nouveaux fils créés dans cet espace de travail. Les fils plus anciens restent consultables.",
+  "135f0709b8df3c56": "Nom de l’espace de travail",
+  "5bd3f8983b016d1e": "Créer un espace de travail",
+  "5b1b93d00c0cf2c5": [
+    "Move all unsettled threads to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "863a0e664ed6a9a7": "Keeps them active in the default workspace.",
+  "fd7795b0a8e2d7d8": "Move to a different workspace",
+  "a94d6744747cd43a": "Choose another workspace to keep these threads active in.",
+  "93aacb7f7be6b2da": "Settle everything",
+  "2bad814b51bb4ab8": "Settles them for this workspace and only settles globally if no other workspace has them active.",
+  "6beb48a78b5c1680": "Delete workspace",
+  "81375cc4b05555d6": "Changez d’espace de travail, gérez les profils et attribuez un espace de travail par défaut à chaque client connecté.",
+  "2543655df54b5176": "Actif",
+  "6e0328852ea6fc38": "Par défaut de repli",
+  "4941e2f0833d151b": "Changer",
+  "369bd612f0dcb8fc": "Définir comme repli",
+  "c51128b598cd46d4": "Espaces de travail par défaut des clients",
+  "2a94e49a6766055a": "Choisissez l’espace de travail que chaque client connecté ouvre par défaut. Les clients non assignés utilisent l’espace par défaut de repli.",
+  "29fdaef6fab379c5": "Chargement des clients connectés…",
+  "c163118e6eff0a04": "Aucun client connecté trouvé.",
   "cddc988a3dec56bf": "Utilise le dernier commit de la branche distante suivie par la branche de base, même si son nom diffère. Sinon, utilise la branche du même nom sur origin. Utilise votre branche locale si cette branche distante n’existe pas.",
   "16c4d5f3c37666d0": "Réinitialiser le démarrage des nouveaux worktrees depuis le remote à la valeur par défaut",
   "d013fecdabd3c75f": "Faire partir les nouveaux worktrees du distant par défaut",
@@ -21424,6 +21570,7 @@
   "f1057208d1899124": "reporter préréglages heures plus tard ce soir demain semaine prochaine rappel",
   "79cc709a153be9b7": "utilisation quota limite de débit réinitialisation réveil récupérer continuer",
   "97159b8f9c3349a4": "utilisation quota limite de débit réinitialisation récupérer continuer",
+  "a00de2792c315b13": "workspace workspaces profiles default switch workspace create workspace views inbox",
   "cac7d70a0cd22347": "masquer regrouper en cours surveillance fils boîte de réception barre latérale étagère",
   "743dda5e37bdd614": "bêta dossiers arborescence de projets barre latérale classique",
   "43eeee8c6cc810b8": "bêta barre latérale classique lignes de dossier multiligne branche détails pull request",
@@ -21649,6 +21796,8 @@
   "5d79960ab601b701": "Choisir un raccourci",
   "2fbd421139ce3c29": "Revenir en arrière",
   "c4828c33d09ed09c": "Avancer",
+  "887eb41272354673": "Default",
+  "81491c1cb1dd3afc": "Gérer les espaces de travail…",
   "18600b36873c0a35": "Accueil T3 Code",
   "aba2fe3ecdb4e1ed": [
     [
@@ -21905,6 +22054,37 @@
       "v": "v"
     }
   ],
+  "4b0fafe07373b407": "Edit view",
+  "7378c92b0b068105": "New view",
+  "255665ea0ebf8470": "e.g. Inbox, Reviews, Backend",
+  "4f1c7c845f25d813": "Mode boîte de réception",
+  "01b7b4768d977681": "Separate",
+  "5562b0ce6bd24a2b": "Inherit from default",
+  "05283673f2b137f4": "Same as default",
+  "2d57a611a507cd8f": "Inherit setting",
+  "770c850eff75fc3e": "Working shelf",
+  "157ddcc1e44051c7": "Inline",
+  "7929f030d5ef0bef": "Hidden",
+  "9d8eba12feca7618": "Always at top",
+  "c359183f84c78645": "Drop to Working",
+  "f6f84be3efda754b": "Ignore pins",
+  "831b60bbb6f75109": "Untitled view",
+  "f755c7f20d37e3cd": "Save view",
+  "80b1d7500d3ac915": "Create view",
+  "cde774115d2907de": "Organize threads with custom project filters, mailbox triage, and shelf rules.",
+  "1e0661dab20da804": "Mailbox mode",
+  "bb750a65c2615cc3": "Queue threads waiting on you, auto-advance on send, and collapse read threads into Not Settled.",
+  "3a16e63273d7d383": "Projects",
+  "9eda62107551fc6d": "All projects",
+  "61ffd7ea8fcd93ff": "All projects (default)",
+  "8ed8255597c7c6d9": "No projects available yet.",
+  "d95ae29d42007dcd": "Leave unselected to include new threads from all projects automatically.",
+  "f68dcb9719f7540b": "Pins",
+  "051c299faaea96d1": "Groups",
+  "0e664591e303e30b": "Working threads",
+  "86994e44d6b6624f": "Pinned threads",
+  "da5243a4572bb4e9": "Icon & color",
+  "aba29e77e52bca46": "Delete",
   "bd552766bcbbe3b3": "App de bureau",
   "d34613bf880c6c24": "Rien à mettre à jour",
   "9f1635a2f4fa4dad": [
@@ -23560,6 +23740,11 @@
   "d1f5354a78226035": "Ce fil est dans sa propre fenêtre",
   "8f854df0cff4fba4": "Ramener ici",
   "42b160509203f90d": "Afficher la fenêtre",
+  "8991e5ac0e418396": "Mailbox view",
+  "355ae3c13dbc137e": "Thread view",
+  "fc754b1d66a7271c": "Current view",
+  "8a3b77f5ea3eb3f7": "Views",
+  "512c0fd8ae5f4b68": "Archived",
   "4e4aef4304d3d46b": "Revenir à la fenêtre principale",
   "fdce7a834dd0dc4e": "Détacher dans une fenêtre",
   "1fc9a5b50f2757e7": "Impossible d’ouvrir la fenêtre du fil",
@@ -23904,18 +24089,31 @@
   "a0a40e4f3b7652dd": ["Entrées du ", ["label"]],
   "6bfbb7478e35f0f6": "dictionnaire",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" via ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " via ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Impossible d'insérer les instructions de la compétence. Choisissez un fichier de compétence local complet et lisible.",
   "c626556267b04869": "La dictée n’a pas été envoyée. Sécurisez ou retirez les clés du brouillon d’origine, puis renvoyez-le.",
   "215ec8bfe5df602c": "Insertion des instructions de la compétence dans ce message en cours.",
   "3f03e263cdc77407": "Renvoyez quand elles apparaissent dans le brouillon.",
-  "1774ab1bf4f8947d": "Largeur de panneau partagée",
-  "0a29678f5952bd2d": "droite latéral panneau diff modifications navigateur redimensionner taille chaque tous fils",
   "b782e83d7a9d58a7": "Utilise la même largeur de panneau de droite dans chaque fil. Si désactivé, chaque fil conserve sa propre largeur.",
   "73002d07c97d5cdf": "Réinitialiser la largeur de panneau partagée à la valeur par défaut",
   "7617d40445b3d64c": "Utiliser la même largeur de panneau de droite dans chaque fil",
+  "1774ab1bf4f8947d": "Largeur de panneau partagée",
+  "0a29678f5952bd2d": "droite latéral panneau diff modifications navigateur redimensionner taille chaque tous fils",
   "ecc1823f3b7b99dc": ["Compte ", ["label"], " pour ", ["owner"], " sur ", ["host"]],
   "371d90deafc56de4": ["Compte ", ["label"], " pour ", ["repository"], " sur ", ["host"]],
   "54603e12d94d2b7d": ["Compte ", ["label"], " · ", ["environment"]],
@@ -23929,11 +24127,21 @@
     " dans les réglages de Gestion de versions."
   ],
   "a21254b9f28477f8": ["Compte ", ["label"], " pour ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Par défaut (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Par défaut (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Par défaut",
   "9074ac3bf0bf490a": [
     "Cet identifiant n’est plus connecté, ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " utilise donc le compte par défaut."
   ],
   "4e1b110c75783939": "Supprimer le remplacement",

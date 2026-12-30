@@ -1,13 +1,20 @@
 import { groupDraft, threadGroupEdits } from "@t3tools/client-runtime/thread-group-editor";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  listedThreadGroups,
   threadGroupEditTargets,
   threadGroupName,
 } from "@t3tools/client-runtime/state/thread-groups";
 import {
+  filterVisibleThreadListThreads,
+  isThreadPinnedInView,
+  isViewGroupingEnabled,
+  projectThreadsForViewGroups,
   resolveThreadGroupHeadingAction,
+  usesDefaultViewGroups,
   type ThreadGroupHeadingAction,
   type ThreadListGroupHeading,
 } from "@t3tools/client-runtime/state/thread-list";
@@ -19,6 +26,11 @@ import * as Dialog from "../../components/ui/Dialog";
 import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { readEnvironmentScope } from "../../state/session";
+import {
+  editMobileThreadGroupImperative,
+  readActiveMobileThreadView,
+  setMobileThreadGroupsImperative,
+} from "../../state/threadViews";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import type { BulkThreadListHandlers } from "./ThreadListSelectionBar";
 
@@ -27,8 +39,28 @@ import type { BulkThreadListHandlers } from "./ThreadListSelectionBar";
 type Thread = EnvironmentThreadShell;
 type GroupChange = { readonly thread: Thread; readonly group: ThreadGroup | null };
 
-function liveThreads(): ReadonlyArray<Thread> {
+function liveRawThreads(): ReadonlyArray<Thread> {
   return appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
+}
+
+function liveThreads(): ReadonlyArray<Thread> {
+  const activeView = readActiveMobileThreadView();
+  return projectThreadsForViewGroups(liveRawThreads(), activeView);
+}
+
+function liveListedGroups(): ReadonlyArray<ThreadGroup> {
+  const activeView = readActiveMobileThreadView();
+  if (!isViewGroupingEnabled(activeView)) return [];
+  if (usesDefaultViewGroups(activeView)) {
+    return appAtomRegistry.get(environmentThreadShells.listedThreadGroupsAtom);
+  }
+  const visibleProjected = projectThreadsForViewGroups(
+    filterVisibleThreadListThreads(liveRawThreads(), {
+      delegatedUnderParent: appAtomRegistry.get(environmentThreadShells.delegatedUnderParentAtom),
+    }),
+    activeView,
+  );
+  return listedThreadGroups(visibleProjected);
 }
 
 function liveThread(thread: Thread): Thread {
@@ -40,6 +72,9 @@ function liveThread(thread: Thread): Thread {
 }
 
 function canChange(threads: ReadonlyArray<Thread>, m: M): boolean {
+  const activeView = readActiveMobileThreadView();
+  if (!isViewGroupingEnabled(activeView)) return false;
+  if (!usesDefaultViewGroups(activeView)) return true;
   if (
     threads.every((thread) =>
       readEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope),
@@ -51,10 +86,23 @@ function canChange(threads: ReadonlyArray<Thread>, m: M): boolean {
 }
 
 /**
- * Moves threads into or out of groups, each on its own machine. A thread that changed group
- * since it was read keeps its newer group.
+ * Moves threads into or out of groups, each on its own machine (or view-locally for custom views
+ * with `separate` / `inherit` groupMode). A thread that changed group since it was read keeps its
+ * newer group.
  */
 async function setThreadGroups(changes: ReadonlyArray<GroupChange>) {
+  const activeView = readActiveMobileThreadView();
+  if (!isViewGroupingEnabled(activeView)) return;
+  if (!usesDefaultViewGroups(activeView)) {
+    setMobileThreadGroupsImperative(
+      activeView.id,
+      changes.map(({ thread, group }) => ({
+        threadKey: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        group,
+      })),
+    );
+    return;
+  }
   const results = await Promise.all(
     changes.map(({ thread, group }) =>
       runAtomCommand(
@@ -91,9 +139,7 @@ async function setThreadGroups(changes: ReadonlyArray<GroupChange>) {
 }
 
 export function joinThreadGroup(input: Thread, groupId: string, m: M) {
-  const group = appAtomRegistry
-    .get(environmentThreadShells.listedThreadGroupsAtom)
-    .find((candidate) => candidate.id === groupId);
+  const group = liveListedGroups().find((candidate) => candidate.id === groupId);
   if (!group) return;
   const thread = liveThread(input);
   if (thread.group?.id === group.id || !canChange([thread], m)) return;
@@ -121,9 +167,9 @@ export function addThreadToNewGroup(input: Thread, m: M) {
       const name = threadGroupName(value);
       if (name === null) return;
       // Match only offered groups so typing a name cannot silently reopen a settled group.
-      const group = appAtomRegistry
-        .get(environmentThreadShells.listedThreadGroupsAtom)
-        .find((listed) => listed.name.toLowerCase() === name.toLowerCase()) ?? {
+      const group = liveListedGroups().find(
+        (listed) => listed.name.toLowerCase() === name.toLowerCase(),
+      ) ?? {
         id: uuidv4(),
         name,
       };
@@ -138,19 +184,32 @@ export function threadGroupDraft(group: ThreadGroup) {
 }
 
 export function editThreadGroup(draft: ReturnType<typeof threadGroupDraft>, m: M) {
+  const activeView = readActiveMobileThreadView();
+  if (!isViewGroupingEnabled(activeView)) return;
   const changes = threadGroupEdits(draft, liveThreads());
   const targets = changes.map(({ thread }) => thread);
   if (targets.length === 0 || !canChange(targets, m)) return;
+  if (!usesDefaultViewGroups(activeView)) {
+    const nextGroup = changes[0]?.group ?? null;
+    editMobileThreadGroupImperative(activeView.id, draft.id, nextGroup, liveRawThreads());
+    return;
+  }
   void setThreadGroups(changes);
 }
 
 export function ungroupThreadGroup(group: ThreadGroup, m: M) {
+  const activeView = readActiveMobileThreadView();
+  if (!isViewGroupingEnabled(activeView)) return;
   if (!canChange(threadGroupEditTargets(liveThreads(), group.id), m)) return;
   Dialog.confirm({
     title: m(msg`Ungroup ${{ name: group.name }}?`),
     message: m(msg("Threads stay in their current lists.")),
     confirmText: m(msg("Ungroup threads")),
     onConfirm: () => {
+      if (!usesDefaultViewGroups(activeView)) {
+        editMobileThreadGroupImperative(activeView.id, group.id, null, liveRawThreads());
+        return;
+      }
       const targets = threadGroupEditTargets(liveThreads(), group.id);
       void setThreadGroups(targets.map((thread) => ({ thread, group: null })));
     },
@@ -176,11 +235,18 @@ export function runThreadGroupHeadingAction(
   >,
   m: M,
 ) {
+  const activeView = readActiveMobileThreadView();
   const plan = resolveThreadGroupHeadingAction({
     heading,
     action: typeof choice === "string" ? choice : "snooze",
     threads: liveThreads(),
     now: new Date().toISOString(),
+    isPinned: (thread) =>
+      isThreadPinnedInView(
+        activeView,
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        thread.pinnedAt,
+      ),
   });
   switch (plan.kind) {
     case "pin":

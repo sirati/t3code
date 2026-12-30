@@ -9,6 +9,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
+import { T3WorkspaceProfileId } from "./workspaceProfileId.ts";
 
 export const ServerAuthPolicy = Schema.Literals([
   "desktop-managed-local",
@@ -385,6 +386,8 @@ export const AuthConnectDevice = Schema.Struct({
   verificationCode: TrimmedNonEmptyString,
   client: Schema.optionalKey(AuthClientMetadata),
   approvedAt: Schema.DateTimeUtc,
+  /** Optional assigned workspace profile; null or absent uses the environment's default workspace. */
+  workspaceProfileId: Schema.optionalKey(Schema.NullOr(T3WorkspaceProfileId)),
 });
 export type AuthConnectDevice = typeof AuthConnectDevice.Type;
 
@@ -399,6 +402,10 @@ export const AuthClientSession = Schema.Struct({
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtc),
   connected: Schema.Boolean,
   current: Schema.Boolean,
+  /** Optional JWK thumbprint of a DPoP-bound client key; older servers omit it. */
+  proofKeyThumbprint: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Optional assigned workspace profile; null or absent uses the environment's default workspace. */
+  workspaceProfileId: Schema.optionalKey(Schema.NullOr(T3WorkspaceProfileId)),
 });
 export type AuthClientSession = typeof AuthClientSession.Type;
 
@@ -511,6 +518,40 @@ export const AuthRevokeConnectDeviceResult = Schema.Struct({
 });
 export type AuthRevokeConnectDeviceResult = typeof AuthRevokeConnectDeviceResult.Type;
 
+export const AuthSetClientSessionWorkspaceParams = Schema.Struct({
+  sessionId: AuthSessionId,
+});
+export type AuthSetClientSessionWorkspaceParams = typeof AuthSetClientSessionWorkspaceParams.Type;
+
+export const AuthSetClientSessionWorkspacePayload = Schema.Struct({
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+});
+export type AuthSetClientSessionWorkspacePayload = typeof AuthSetClientSessionWorkspacePayload.Type;
+
+export const AuthSetClientSessionWorkspaceInput = Schema.Struct({
+  sessionId: AuthSessionId,
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+});
+export type AuthSetClientSessionWorkspaceInput = typeof AuthSetClientSessionWorkspaceInput.Type;
+
+export const AuthSetClientSessionWorkspaceResult = Schema.Struct({
+  updated: Schema.Boolean,
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+});
+export type AuthSetClientSessionWorkspaceResult = typeof AuthSetClientSessionWorkspaceResult.Type;
+
+export const AuthSetConnectDeviceWorkspaceInput = Schema.Struct({
+  proofKeyThumbprint: TrimmedNonEmptyString,
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+});
+export type AuthSetConnectDeviceWorkspaceInput = typeof AuthSetConnectDeviceWorkspaceInput.Type;
+
+export const AuthSetConnectDeviceWorkspaceResult = Schema.Struct({
+  updated: Schema.Boolean,
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+});
+export type AuthSetConnectDeviceWorkspaceResult = typeof AuthSetConnectDeviceWorkspaceResult.Type;
+
 const pairingCredentialFields = {
   label: Schema.optionalKey(TrimmedNonEmptyString),
   scopes: Schema.optionalKey(AuthGrantScopes),
@@ -544,6 +585,8 @@ export const AuthSessionState = Schema.Struct({
   /** This client's own session, so it can tell what it did from what another client did. */
   sessionId: Schema.optionalKey(AuthSessionId),
   expiresAt: Schema.optionalKey(Schema.DateTimeUtc),
+  /** Assigned workspace profile for this session, or null to use the environment default. */
+  workspaceProfileId: Schema.optionalKey(Schema.NullOr(T3WorkspaceProfileId)),
 });
 export type AuthSessionState = typeof AuthSessionState.Type;
 

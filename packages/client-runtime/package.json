@@ -532,6 +532,18 @@
       "types": "./src/state/sharedSettings.ts",
       "default": "./src/state/sharedSettings.ts"
     },
+    "./state/synced-setting-convergence": {
+      "types": "./src/state/syncedSettingConvergence.ts",
+      "default": "./src/state/syncedSettingConvergence.ts"
+    },
+    "./state/optimistic-synced-settings": {
+      "types": "./src/state/optimisticSyncedSettings.ts",
+      "default": "./src/state/optimisticSyncedSettings.ts"
+    },
+    "./state/thread-views-sync": {
+      "types": "./src/state/threadViewsSync.ts",
+      "default": "./src/state/threadViewsSync.ts"
+    },
     "./state/shell": {
       "types": "./src/state/shell.ts",
       "default": "./src/state/shell.ts"
@@ -596,6 +608,10 @@
       "types": "./src/state/threadList.ts",
       "default": "./src/state/threadList.ts"
     },
+    "./state/workspace-profiles": {
+      "types": "./src/state/workspaceProfiles.ts",
+      "default": "./src/state/workspaceProfiles.ts"
+    },
     "./state/thread-selection": {
       "types": "./src/state/threadSelection.ts",
       "default": "./src/state/threadSelection.ts"
@@ -631,6 +647,10 @@
     "./state/thread-relationships": {
       "types": "./src/state/threadRelationships.ts",
       "default": "./src/state/threadRelationships.ts"
+    },
+    "./state/thread-spawner": {
+      "types": "./src/state/threadSpawner.ts",
+      "default": "./src/state/threadSpawner.ts"
     },
     "./state/thread-checkpoints": {
       "types": "./src/state/threadCheckpoints.ts",

@@ -38,6 +38,7 @@ import {
 import { useMarkThreadVisited, useThreadActions } from "../../hooks/useThreadActions";
 import { settleAndAdvance } from "../../settleAndAdvance";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
+import type { ChatHeaderHandle } from "./ChatHeader";
 import { TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR } from "./composerFocusRedirect";
 import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { canMarkLatestRunUnread } from "../threadActionMenu.logic";
@@ -138,6 +139,7 @@ interface ThreadLifecycleInput {
     readonly currentBranch: string;
   } | null;
   readonly gitStatusQuery: { readonly refresh: () => void };
+  readonly chatHeaderRef: { readonly current: ChatHeaderHandle | null };
   readonly composerRef: ComposerHandleRef;
   readonly composerDraftTarget: ComposerThreadTarget;
   readonly sendInFlightRef: { current: boolean };
@@ -188,6 +190,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     activePendingUserInput,
     localCheckoutBranchMismatch,
     gitStatusQuery,
+    chatHeaderRef,
     composerRef,
     composerDraftTarget,
     sendInFlightRef,
@@ -795,6 +798,14 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       if (event.repeat) return;
       if (returnToMainWindow) returnToMainWindow();
       else popOutThread(activeThreadRef, messages);
+    },
+    "thread.rename": ({ event }) => {
+      if (eventDocument(event).querySelector(TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR) !== null)
+        return false;
+      if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return false;
+      if (!activeThreadShell || !activeThreadRef || !serverConfigLoaded) return false;
+      if (event.repeat) return;
+      return chatHeaderRef.current?.startRename() === true;
     },
     "thread.regenerateTitle": ({ event }) => {
       if (eventDocument(event).querySelector(TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR) !== null)

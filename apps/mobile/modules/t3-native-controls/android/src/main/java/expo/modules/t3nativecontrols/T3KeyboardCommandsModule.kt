@@ -35,7 +35,19 @@ class T3KeyboardCommandsView(
   }
 
   private fun commandFor(event: KeyEvent): String? {
-    if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0 || !event.isCtrlPressed) {
+    if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) {
+      return null
+    }
+    if (
+      event.keyCode == KeyEvent.KEYCODE_F2 &&
+      !event.isCtrlPressed &&
+      !event.isAltPressed &&
+      !event.isMetaPressed &&
+      !event.isShiftPressed
+    ) {
+      return "renameThread"
+    }
+    if (!event.isCtrlPressed) {
       return null
     }
     return when {

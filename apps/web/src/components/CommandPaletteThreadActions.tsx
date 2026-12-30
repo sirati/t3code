@@ -1,3 +1,4 @@
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ContextMenuItem, ScopedThreadRef } from "@t3tools/contracts";
 import {
   ArchiveIcon,
@@ -16,6 +17,7 @@ import {
   MessageSquareIcon,
   MessageSquarePlusIcon,
   MonitorUpIcon,
+  PencilIcon,
   PinIcon,
   PinOffIcon,
   RefreshCwIcon,
@@ -25,7 +27,9 @@ import {
   Trash2Icon,
 } from "lucide-react";
 
+import { queueCommandPaletteAfterClose } from "../commandPaletteStore";
 import { useThreadActionMenu } from "../hooks/useThreadActionMenu";
+import { hasThreadRenameStarter, startRegisteredThreadRename } from "./chat/threadRenameBus";
 import {
   ADDON_ICON_CLASS,
   ITEM_ICON_CLASS,
@@ -49,6 +53,7 @@ const ICONS: Record<string, LucideIcon> = {
   "message-square": MessageSquareIcon,
   "message-square-plus": MessageSquarePlusIcon,
   "monitor-up": MonitorUpIcon,
+  pencil: PencilIcon,
   pin: PinIcon,
   "pin-off": PinOffIcon,
   "refresh-cw": RefreshCwIcon,
@@ -58,15 +63,12 @@ const ICONS: Record<string, LucideIcon> = {
   trash: Trash2Icon,
 };
 
-// The palette has its own rows for these, and no inline title editor for rename.
-const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set([
-  "rename",
-  "project-settings",
-  "copy-thread",
-]);
+// The palette has its own rows for these.
+const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set(["project-settings", "copy-thread"]);
 
 const SEARCH_TERMS: Partial<Record<ThreadActionMenuId, ReadonlyArray<string>>> = {
   popout: ["popout", "pop out", "detach", "window", "new window", "main window"],
+  rename: ["rename", "title", "edit", "f2"],
 };
 
 /** The open thread's menu actions (settle, pin, snooze, archive...) as palette rows. */
@@ -74,7 +76,20 @@ export function useCommandPaletteThreadActions(input: {
   readonly threadRef: ScopedThreadRef | null;
   readonly projectCwd: string | null;
 }): Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> {
-  const { readMenu } = useThreadActionMenu({ ...input, canShareWithGuest: false });
+  const threadKey = input.threadRef ? scopedThreadKey(input.threadRef) : null;
+  const onStartRename =
+    threadKey !== null && hasThreadRenameStarter(threadKey)
+      ? () => {
+          queueCommandPaletteAfterClose(() => {
+            startRegisteredThreadRename(threadKey);
+          });
+        }
+      : undefined;
+  const { readMenu } = useThreadActionMenu({
+    ...input,
+    canShareWithGuest: false,
+    ...(onStartRename ? { onStartRename } : {}),
+  });
   const menu = readMenu();
   if (!menu) return [];
 

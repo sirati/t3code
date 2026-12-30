@@ -82,6 +82,13 @@ describe("buildThreadActionMenuItems", () => {
     expect(items.find((item) => item.id === "turn-into-project")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "continue-elsewhere")?.disabled).toBe(true);
   });
+  it("attaches shortcut labels for rename and other thread shortcuts", () => {
+    const items = buildThreadActionMenuItems({
+      ...baseState,
+      shortcutLabel: (command) => (command === "thread.rename" ? "F2" : null),
+    });
+    expect(items.find((item) => item.id === "rename")?.detail).toBe("F2");
+  });
 });
 
 describe("buildSidebarThreadMenuItems", () => {

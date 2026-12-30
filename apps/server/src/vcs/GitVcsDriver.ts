@@ -1211,17 +1211,33 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       }),
     );
 
-  // $displaypath is relative to cwd, so "../" marks submodules outside a nested workspace.
+  // Read index gitlinks directly instead of `git submodule foreach`, which aborts with exit 128
+  // whenever any 160000 gitlink lacks a .gitmodules URL and spawns a shell per submodule.
   const listSubmodules = Effect.fn("GitVcsDriver.listSubmodules")(function* (cwd: string) {
     const result = yield* execute({
       operation: "GitVcsDriver.checkpoints.listSubmodules",
       cwd,
-      args: ["submodule", "foreach", "--quiet", 'printf "%s\\0" "$displaypath"'],
+      args: ["ls-files", "--cached", "--stage", "-z"],
+      maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
     });
-    return result.stdout
-      .split("\0")
-      .filter((entry) => entry !== "" && !entry.startsWith("../"))
-      .map((entry) => path.join(cwd, entry));
+    const gitlinks = new Set<string>();
+    for (const record of result.stdout.split("\0")) {
+      if (!record.startsWith("160000 ")) continue;
+      const tabIndex = record.indexOf("\t");
+      if (tabIndex < 0) continue;
+      const entry = record.slice(tabIndex + 1);
+      if (entry !== "" && !entry.startsWith("../")) {
+        gitlinks.add(entry);
+      }
+    }
+    if (gitlinks.size === 0) return [];
+    const populated = yield* Effect.filter(
+      gitlinks,
+      (entry) =>
+        fileSystem.exists(path.join(cwd, entry, ".git")).pipe(Effect.orElseSucceed(() => false)),
+      { concurrency: 8 },
+    );
+    return populated.map((entry) => path.join(cwd, entry));
   });
 
   // Git defaults and macOS writeout-only can leave empty refs after crashes; flush before publication.

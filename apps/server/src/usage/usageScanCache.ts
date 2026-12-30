@@ -47,6 +47,8 @@ export interface CachedFile {
   readonly size: number;
   readonly mtimeMs: number;
   readonly provider: UsageProviderKind;
+  /** The owning session when Claude forks share the same immutable request records. */
+  readonly sessionId?: string;
   readonly records: readonly UsageRecord[];
   /** Unterminated tail records stay separate because incremental parsing rereads them. */
   readonly tailRecords: readonly UsageRecord[];
@@ -56,6 +58,59 @@ export interface CachedFile {
 }
 
 export type ScanCache = Map<string, CachedFile>;
+
+function singleSession(records: readonly UsageRecord[], tail: readonly UsageRecord[]) {
+  const id = records[0]?.sessionId;
+  return records.every((r) => r.sessionId === id) && tail.every((r) => r.sessionId === id)
+    ? id
+    : undefined;
+}
+
+// Claude rewrites the session id when it forks a transcript. A matching request
+// key alone is insufficient: streaming copies can still have different usage.
+export function shareClaudeRecords(
+  records: readonly UsageRecord[],
+  tail: readonly UsageRecord[],
+  pool: Pick<Map<string, UsageRecord>, "get" | "set">,
+  owner?: string,
+): Pick<CachedFile, "records" | "sessionId"> {
+  const sessionId = owner ?? singleSession(records, tail);
+  if (sessionId === undefined) return { records };
+  let shared = owner !== undefined;
+  const pooled = records.map((record) => {
+    const key = record.dedupeKey;
+    if (key === null) return record;
+    const saved = pool.get(key);
+    if (saved === record) return record;
+    if (
+      saved !== undefined &&
+      saved.timestampMs === record.timestampMs &&
+      saved.model === record.model &&
+      saved.speed === record.speed &&
+      saved.rateModel === record.rateModel &&
+      saved.modelCalls === record.modelCalls &&
+      saved.unresolvedServiceTierTurnId === record.unresolvedServiceTierTurnId &&
+      saved.cacheCreation1hTokens === record.cacheCreation1hTokens &&
+      saved.reportedCostUsd === record.reportedCostUsd &&
+      saved.totals.uncachedInputTokens === record.totals.uncachedInputTokens &&
+      saved.totals.cachedInputTokens === record.totals.cachedInputTokens &&
+      saved.totals.cacheCreationTokens === record.totals.cacheCreationTokens &&
+      saved.totals.outputTokens === record.totals.outputTokens &&
+      saved.totals.reasoningTokens === record.totals.reasoningTokens
+    ) {
+      shared = true;
+      return saved;
+    }
+    pool.set(key, record);
+    return record;
+  });
+  return shared ? { records: pooled, sessionId } : { records };
+}
+
+export function ownRecords(file: CachedFile): readonly UsageRecord[] {
+  const sessionId = file.sessionId;
+  return sessionId === undefined ? file.records : file.records.map((r) => ({ ...r, sessionId }));
+}
 
 type SerializedRecord = readonly [
   timestampMs: number,
@@ -123,7 +178,7 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
   const serializeRecord = (record: UsageRecord): SerializedRecord => [
     record.timestampMs,
     intern(tables.models, tables.modelIndex, record.model),
-    intern(tables.sessions, tables.sessionIndex, record.sessionId),
+    intern(tables.sessions, tables.sessionIndex, entry.sessionId ?? record.sessionId),
     record.totals.uncachedInputTokens,
     record.totals.cachedInputTokens,
     record.totals.cacheCreationTokens,
@@ -348,6 +403,7 @@ function isRecordArray(value: unknown): value is readonly unknown[] {
 export function decodeScanCache(
   document: unknown,
   formats: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>>,
+  pool = new Map<string, UsageRecord>(),
 ): ScanCache {
   const cache: ScanCache = new Map();
   const isValidState = makeStateValidators(formats);
@@ -552,7 +608,7 @@ export function decodeScanCache(
       size: legacy || undated ? -1 : entry.s,
       mtimeMs: entry.m,
       provider,
-      records,
+      ...(provider === "claude" ? shareClaudeRecords(records, tailRecords, pool) : { records }),
       tailRecords,
       malformedRecords: malformedRecords ?? [],
       position: resumable

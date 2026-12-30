@@ -520,7 +520,153 @@ function usageCandidates(
       }
     }
   }
-  return records;
+  return compactDatabaseCandidates(records).candidates;
+}
+
+/**
+ * Losslessly merges candidates sharing a key within a single database before caching.
+ * Merging preserves exact cross-DB `resolveCandidates` results whenever at least one
+ * candidate already has a concrete model (quality 4) or both share the same `modelId`.
+ */
+function compactDatabaseCandidates(candidates: readonly UsageCandidate[]): {
+  readonly candidates: UsageCandidate[];
+  readonly removed: number;
+} {
+  if (candidates.length === 0) return { candidates: [], removed: 0 };
+  if (candidates.length === 1) {
+    const only = candidates[0]!;
+    const sharedDedupeKey =
+      only.keys.length > 0 && only.record.dedupeKey === only.keys[0]
+        ? only.keys[0]!
+        : only.record.dedupeKey;
+    return {
+      candidates: [
+        sharedDedupeKey === only.record.dedupeKey
+          ? only
+          : { ...only, record: { ...only.record, dedupeKey: sharedDedupeKey } },
+      ],
+      removed: 0,
+    };
+  }
+  const identities = new Map<string, number>();
+  const groups: Array<{
+    record: UsageRecord;
+    modelId: number;
+    modelQuality: number;
+    keys: string[];
+    timestampQuality: number;
+    parent: number;
+    size: number;
+    owner: number;
+  }> = [];
+  const find = (index: number): number => {
+    let root = index;
+    while (groups[root]!.parent !== root) root = groups[root]!.parent;
+    while (index !== root) {
+      const parent = groups[index]!.parent;
+      groups[index]!.parent = root;
+      index = parent;
+    }
+    return root;
+  };
+  const canMerge = (a: (typeof groups)[number], b: (typeof groups)[number]) =>
+    a.modelQuality === 4 || b.modelQuality === 4 || a.modelId === b.modelId;
+  const merge = (left: number, right: number): boolean => {
+    let a = find(left);
+    let b = find(right);
+    if (a === b) return true;
+    if (!canMerge(groups[a]!, groups[b]!)) return false;
+    if (groups[a]!.size < groups[b]!.size) [a, b] = [b, a];
+    const target = groups[a]!;
+    const source = groups[b]!;
+    const first = target.owner < source.owner ? target : source;
+    const bestModel =
+      source.modelQuality === target.modelQuality
+        ? first
+        : source.modelQuality > target.modelQuality
+          ? source
+          : target;
+    const bestTime =
+      source.timestampQuality > target.timestampQuality ||
+      (source.timestampQuality === target.timestampQuality &&
+        source.record.timestampMs < target.record.timestampMs)
+        ? source
+        : target;
+    const x = target.record.totals;
+    const y = source.record.totals;
+    for (const key of source.keys) {
+      if (!target.keys.includes(key)) target.keys.push(key);
+    }
+    const dedupeKey =
+      target.keys.length > 0 && first.record.dedupeKey === target.keys[0]
+        ? target.keys[0]!
+        : first.record.dedupeKey;
+    target.record = {
+      ...first.record,
+      dedupeKey,
+      model: bestModel.record.model,
+      timestampMs: bestTime.record.timestampMs,
+      totals: {
+        uncachedInputTokens: Math.max(x.uncachedInputTokens, y.uncachedInputTokens),
+        cachedInputTokens: Math.max(x.cachedInputTokens, y.cachedInputTokens),
+        cacheCreationTokens: Math.max(x.cacheCreationTokens, y.cacheCreationTokens),
+        outputTokens: Math.max(x.outputTokens, y.outputTokens),
+        reasoningTokens: Math.max(x.reasoningTokens, y.reasoningTokens),
+      },
+    };
+    target.modelId = bestModel.modelId;
+    target.modelQuality = bestModel.modelQuality;
+    target.timestampQuality = bestTime.timestampQuality;
+    target.owner = first.owner;
+    target.size += source.size;
+    source.parent = a;
+    return true;
+  };
+
+  for (const candidate of candidates) {
+    const index = groups.length;
+    const keys = [...candidate.keys];
+    const dedupeKey =
+      keys.length > 0 && candidate.record.dedupeKey === keys[0]
+        ? keys[0]!
+        : candidate.record.dedupeKey;
+    groups.push({
+      record:
+        dedupeKey === candidate.record.dedupeKey
+          ? candidate.record
+          : { ...candidate.record, dedupeKey },
+      modelId: candidate.modelId,
+      modelQuality: candidate.modelQuality,
+      keys,
+      timestampQuality: candidate.timestampQuality,
+      parent: index,
+      size: 1,
+      owner: index,
+    });
+    for (const key of keys) {
+      const existing = identities.get(key);
+      if (existing !== undefined) {
+        if (merge(index, existing)) identities.set(key, find(index));
+      } else {
+        identities.set(key, index);
+      }
+    }
+  }
+
+  const roots: Array<(typeof groups)[number]> = [];
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index]!;
+    if (group.parent === index) roots.push(group);
+  }
+  roots.sort((a, b) => a.owner - b.owner);
+  const compacted = roots.map((group): UsageCandidate => ({
+    record: group.record,
+    modelId: group.modelId,
+    modelQuality: group.modelQuality,
+    keys: group.keys,
+    timestampQuality: group.timestampQuality,
+  }));
+  return { candidates: compacted, removed: candidates.length - compacted.length };
 }
 
 export type AntigravityDatabaseData = Effect.Success<ReturnType<typeof readDatabase>>;
@@ -705,12 +851,12 @@ const isNonNegativeInt = (value: unknown): value is number =>
 function decodeDatabaseEntry(
   raw: unknown,
   stringAt: (index: unknown) => string | undefined,
-): CachedDatabase | undefined {
+): { readonly entry: CachedDatabase; readonly removedCandidates: number } | undefined {
   if (typeof raw !== "object" || raw === null) return undefined;
   const entry = raw as Partial<SerializedDatabaseEntry>;
   if (typeof entry.f !== "string") return undefined;
   if (entry.n === true) {
-    return { fingerprint: entry.f, data: null };
+    return { entry: { fingerprint: entry.f, data: null }, removedCandidates: 0 };
   }
   if (!Array.isArray(entry.m) || !Array.isArray(entry.c)) return undefined;
   const models = new Map<number, string | null>();
@@ -764,6 +910,7 @@ function decodeDatabaseEntry(
     ) {
       return undefined;
     }
+    const sharedDedupeKey = keys.length > 0 && dedupeKey === keys[0] ? keys[0]! : dedupeKey;
     candidates.push({
       record: {
         provider: "antigravity",
@@ -779,7 +926,7 @@ function decodeDatabaseEntry(
         },
         reportedCostUsd: null,
         speed: "standard",
-        dedupeKey,
+        dedupeKey: sharedDedupeKey,
       },
       modelId,
       modelQuality,
@@ -787,17 +934,22 @@ function decodeDatabaseEntry(
       timestampQuality,
     });
   }
-  return { fingerprint: entry.f, data: { candidates, models } };
+  const compacted = compactDatabaseCandidates(candidates);
+  return {
+    entry: { fingerprint: entry.f, data: { candidates: compacted.candidates, models } },
+    removedCandidates: compacted.removed,
+  };
 }
 
 export function decodeAntigravityUsageCacheDocument(document: unknown): {
   readonly valid: boolean;
   readonly baseId: string | undefined;
   readonly databases: Map<string, CachedDatabase>;
+  readonly removedCandidates: number;
 } {
   const databases = new Map<string, CachedDatabase>();
   if (typeof document !== "object" || document === null) {
-    return { valid: false, baseId: undefined, databases };
+    return { valid: false, baseId: undefined, databases, removedCandidates: 0 };
   }
   const root = document as {
     readonly version?: unknown;
@@ -813,21 +965,24 @@ export function decodeAntigravityUsageCacheDocument(document: unknown): {
     typeof root.databases !== "object" ||
     root.databases === null
   ) {
-    return { valid: false, baseId: undefined, databases };
+    return { valid: false, baseId: undefined, databases, removedCandidates: 0 };
   }
   const stringAt = (index: unknown): string | undefined =>
     typeof index === "number" ? strings[index] : undefined;
 
+  let removedCandidates = 0;
   for (const [canonical, raw] of Object.entries(root.databases as Record<string, unknown>)) {
     const decoded = decodeDatabaseEntry(raw, stringAt);
     if (decoded !== undefined) {
-      databases.set(canonical, decoded);
+      databases.set(canonical, decoded.entry);
+      removedCandidates += decoded.removedCandidates;
     }
   }
   return {
     valid: true,
     baseId: typeof root.baseId === "string" ? root.baseId : undefined,
     databases,
+    removedCandidates,
   };
 }
 
@@ -890,7 +1045,7 @@ export function replayAntigravityUsageCacheChanges(
         typeof index === "number" ? strings[index] : undefined,
       );
       if (decoded !== undefined) {
-        target.set(record.k, decoded);
+        target.set(record.k, decoded.entry);
         appliedRecords += 1;
       }
     }

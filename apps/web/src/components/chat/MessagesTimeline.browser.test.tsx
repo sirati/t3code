@@ -1658,7 +1658,7 @@ const SENDER_THREAD_ID = ThreadId.make("thread-sender");
 const AGENT_MESSAGE = "Review finished\n\nThe migration drops the index before backfilling it.";
 
 describe("MessagesTimeline agent messages", () => {
-  it("folds a message from another agent into a one-line preview", async () => {
+  it("folds a message from another agent into a one-line preview with a clickable sender name", async () => {
     setup();
     const onOpenThread = vi.fn();
     await using screen = await renderTimeline(
@@ -1677,26 +1677,37 @@ describe("MessagesTimeline agent messages", () => {
           },
           "message-linked",
         ),
+        // Fallback when senderThreadId is absent.
+        message("Orphan agent message", { createdBy: "agent" }, "message-no-sender"),
       ],
       { onOpenThread },
     );
-    const row = screen.button(/^Agent/);
-    expect(row.textContent).toContain("Review finished");
-    expect(row.getAttribute("aria-expanded")).toBe("false");
+    const senderButton = screen.button("Open Agent");
+    const toggleButton = screen.button(/Review finished/);
+    expect(toggleButton.getAttribute("aria-expanded")).toBe("false");
     expect(screen.text()).not.toContain("drops the index");
     expect(screen.buttons("Open thread")).toHaveLength(0);
 
-    await click(row);
+    // Clicking the sender's name immediately opens their thread without expanding the fold.
+    await click(senderButton);
+    expect(onOpenThread).toHaveBeenCalledWith(SENDER_THREAD_ID, ENVIRONMENT_ID);
+    expect(toggleButton.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.text()).not.toContain("drops the index");
+
+    await click(toggleButton);
     expect(screen.text()).toContain("The migration drops the index before backfilling it.");
     await click(screen.button("Open thread"));
-    expect(onOpenThread).toHaveBeenCalledWith(SENDER_THREAD_ID, ENVIRONMENT_ID);
+    expect(onOpenThread).toHaveBeenCalledTimes(2);
+    expect(onOpenThread).toHaveBeenLastCalledWith(SENDER_THREAD_ID, ENVIRONMENT_ID);
 
-    await click(screen.button(/^Agent/));
+    await click(screen.button(/Review finished/));
     expect(screen.text()).not.toContain("drops the index");
 
-    // The linked sender shows the title it sent, and its thread cannot be opened from here.
+    // The unreachable linked sender and senderless message fall back to plain text inside the fold toggle.
+    expect(screen.buttons("Open Release lead")).toHaveLength(0);
     await click(screen.button(/^Release lead/));
     expect(screen.buttons("Open thread")).toHaveLength(0);
+    expect(screen.button(/^AgentOrphan agent message/).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("truncates a right-to-left folded preview from its end", async () => {
@@ -1707,7 +1718,8 @@ describe("MessagesTimeline agent messages", () => {
         senderThreadId: SENDER_THREAD_ID,
       }),
     ]);
-    const [label, summary] = screen.button(/^Agent/).querySelectorAll("span");
+    const label = screen.button("Open Agent").querySelector("span");
+    const summary = screen.button(/הסקירה הסתיימה/).querySelector("span");
     expect(summary?.getAttribute("dir")).toBe("rtl");
     expect(label?.hasAttribute("dir")).toBe(false);
   });
@@ -1724,7 +1736,7 @@ describe("MessagesTimeline agent messages", () => {
       },
     );
     await vi.waitFor(() =>
-      expect(screen.button(/^Agent/).getAttribute("aria-expanded")).toBe("true"),
+      expect(screen.button(/Checked the next file\./).getAttribute("aria-expanded")).toBe("true"),
     );
     const { range } = collectThreadFindRanges(screen.container, "drops the index")[0]!;
     const body = screen.container.querySelector("[data-user-message-body]")!;

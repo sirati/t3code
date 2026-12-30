@@ -177,6 +177,8 @@ const normalizeServerSettings = (
 export interface SettingsClient {
   readonly secretReferences: boolean;
   readonly httpUsageLimitSources?: boolean;
+  /** Client renders clickable inter-agent sender links directly in the folded message header. */
+  readonly clickableAgentSender?: boolean;
 }
 
 export function redactServerSettingsForClient(

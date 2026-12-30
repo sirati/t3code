@@ -19,6 +19,11 @@ import {
   reconciledV2PreviewHistory,
   reconcileV2PreviewMigration,
 } from "./reconcileV2PreviewMigration.ts";
+import {
+  FIRST_FORK_MIGRATION_ID,
+  reconciledForkMigrationHistory,
+  reconcileForkMigrations,
+} from "./reconcileForkMigrations.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", () => import("./Migrations/001_OrchestrationEvents.ts")],
@@ -648,12 +653,22 @@ export function checkMigrationHistory(
   }
 
   // Preview ids move before the migrator skips everything up to the highest recorded id.
-  const history =
+  const previewHistory =
     throughId < FIRST_V2_MIGRATION_ID ? recorded : reconciledV2PreviewHistory(recorded);
-  if (history === null) {
+  if (previewHistory === null) {
     return {
       reason:
         "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database.",
+    };
+  }
+  const history =
+    throughId < FIRST_FORK_MIGRATION_ID
+      ? previewHistory
+      : reconciledForkMigrationHistory(previewHistory);
+  if (history === null) {
+    return {
+      reason:
+        "Cannot upgrade fork database with unexpected migrations after 177_ThreadWorkspaceState. Start the build that wrote this database.",
     };
   }
   const latest = history.at(-1)?.id ?? 0;
@@ -667,7 +682,12 @@ export function checkMigrationHistory(
       };
     }
   }
-  return { history, latest, preview: history !== recorded };
+  return {
+    history,
+    latest,
+    preview: previewHistory !== recorded,
+    forkReconcile: history !== previewHistory,
+  };
 }
 
 /**
@@ -685,7 +705,7 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
   const tables = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
   `;
-  if (tables.length === 0) return { latest: 0, preview: false };
+  if (tables.length === 0) return { latest: 0, preview: false, forkReconcile: false };
   const recorded = yield* sql<MigrationRow>`
     SELECT migration_id AS id, name FROM effect_sql_migrations ORDER BY migration_id
   `;
@@ -705,7 +725,7 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
       "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
     ).pipe(Effect.annotateLogs({ divergent }));
   }
-  return { latest: result.latest, preview: result.preview };
+  return { latest: result.latest, preview: result.preview, forkReconcile: result.forkReconcile };
 });
 
 export const isDatabaseBusy = (cause: unknown) =>
@@ -741,19 +761,31 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   toMigrationInclusive,
 }: RunMigrationsOptions = {}) {
   const progress = yield* Effect.serviceOption(DatabaseMigrationProgress.DatabaseMigrationProgress);
-  const { latest: latestRecordedId, preview } = yield* checkMigrations(toMigrationInclusive);
+  const {
+    latest: latestRecordedId,
+    preview,
+    forkReconcile,
+  } = yield* checkMigrations(toMigrationInclusive);
   // The desktop waits past its readiness budget until the finished line follows this one.
-  if (preview || latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)) {
+  if (
+    preview ||
+    forkReconcile ||
+    latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)
+  ) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
   }
   const previewMigrations = preview ? yield* reconcileV2PreviewMigration() : [];
+  const forkMigrations = forkReconcile ? yield* reconcileForkMigrations() : [];
   const pending = migrationEntries.filter(
     ([id]) =>
       id > latestRecordedId && (toMigrationInclusive === undefined || id <= toMigrationInclusive),
   );
   // One transaction per migration: an index build on a large database can take minutes, and a
   // restart then resumes after the last finished migration instead of rolling all of them back.
-  const executedMigrations: Array<readonly [id: number, name: string]> = [...previewMigrations];
+  const executedMigrations: Array<readonly [id: number, name: string]> = [
+    ...previewMigrations,
+    ...forkMigrations,
+  ];
   yield* Effect.gen(function* () {
     const prefetch =
       latestRecordedId > 0 &&

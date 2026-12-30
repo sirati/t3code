@@ -3,9 +3,11 @@ import {
   UsageLimitSourceError,
   type ProviderConsumeResetCreditResult,
   type ServerProviderUsageWindow,
+  type ServerSettings,
   type UsageLimitSourceAccount,
   type UsageLimitSourceConfig,
 } from "@t3tools/contracts";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
@@ -13,6 +15,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import {
   FetchHttpClient,
@@ -31,11 +34,93 @@ import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
+import { AntigravityHubQuota, antigravityHubLimits } from "./antigravityHubLimits.ts";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
   readonly url: UsageLimitSourceConfig["url"];
   readonly managementKey: string;
+  readonly freshAntigravity?: boolean;
+}
+
+export type CliproxySourceLike =
+  | CliproxyHub
+  | (Pick<UsageLimitSourceConfig, "url" | "managementKey"> & {
+      readonly kind?: UsageLimitSourceConfig["kind"] | undefined;
+      readonly enabled?: boolean | undefined;
+      readonly label?: UsageLimitSourceConfig["label"] | undefined;
+    });
+
+function cliproxyBaseUrl(hubUrl: string): URL | undefined {
+  const base = URL.parse(hubUrl);
+  if (base === null || (base.protocol !== "http:" && base.protocol !== "https:")) {
+    return undefined;
+  }
+  // Users may paste the web panel URL (management.html) or /v0/management / /v8/management.
+  base.pathname = base.pathname.replace(/(?:\/(?:v[08]\/management|management\.html))?\/?$/i, "/");
+  base.search = "";
+  base.hash = "";
+  return base;
+}
+
+function effectiveUrlPort(url: URL): string {
+  return url.port || (url.protocol === "https:" ? "443" : "80");
+}
+
+export function cliproxyEndpointMatchesSource(endpointUrl: string, sourceUrl: string): boolean {
+  const endpoint = URL.parse(endpointUrl);
+  const source = cliproxyBaseUrl(sourceUrl);
+  if (
+    endpoint === null ||
+    source === undefined ||
+    (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") ||
+    endpoint.protocol !== source.protocol ||
+    effectiveUrlPort(endpoint) !== effectiveUrlPort(source)
+  ) {
+    return false;
+  }
+  const endpointHost = endpoint.hostname.toLowerCase().replace(/\.+$/, "");
+  const sourceHost = source.hostname.toLowerCase().replace(/\.+$/, "");
+  const hostsMatch =
+    endpointHost === sourceHost ||
+    (isLocalLoopbackHost(endpointHost) && isLocalLoopbackHost(sourceHost));
+  if (!hostsMatch) return false;
+  const prefix = source.pathname.replace(/\/+$/, "");
+  if (!prefix) return true;
+  const endpointPath = endpoint.pathname.replace(/\/+$/, "");
+  return endpointPath === prefix || endpointPath.startsWith(`${prefix}/`);
+}
+
+export function isConfiguredCliproxyEndpoint(
+  endpointUrl: string | null | undefined,
+  usageLimitSources: ServerSettings["usageLimitSources"] | undefined,
+): boolean {
+  const trimmed = endpointUrl?.trim();
+  if (!trimmed || !usageLimitSources) return false;
+  return Object.values(usageLimitSources).some(
+    (source) =>
+      source.enabled &&
+      source.kind === "cliproxy" &&
+      cliproxyEndpointMatchesSource(trimmed, source.url),
+  );
+}
+
+export function cliproxyManagementEndpointUrl(hubUrl: string, path: string): string | undefined {
+  const base = cliproxyBaseUrl(hubUrl);
+  if (base === undefined) return undefined;
+  return URL.parse(path, base.toString())?.toString();
+}
+
+export function cliproxyHubOrigin(hubUrl: string): string | undefined {
+  return cliproxyBaseUrl(hubUrl)?.origin;
+}
+
+export function cliproxyManagementKeyOf(config: UsageLimitSourceConfig): string {
+  return typeof config.managementKey === "string" ? config.managementKey.trim() : "";
+}
+
+export function isEnabledCliproxySource(source: UsageLimitSourceConfig): boolean {
+  return source.kind === "cliproxy" && source.enabled && cliproxyManagementKeyOf(source) !== "";
 }
 
 const AuthFile = Schema.Struct({
@@ -193,6 +278,7 @@ function grokUsageResponseToLimits(response: typeof GrokUsageResponse.Type, chec
 }
 
 const decodeGrokUsage = Schema.decodeUnknownEffect(Schema.fromJsonString(GrokUsageResponse));
+const decodeAntigravityQuota = Schema.decodeUnknownEffect(AntigravityHubQuota);
 const isUsageLimitSourceError = Schema.is(UsageLimitSourceError);
 
 // Hub responses can contain credentials; expose only failure kind, HTTP status or Node code.
@@ -211,6 +297,14 @@ const describeManagementFailure = (error: unknown) => {
   }
   return "The hub management request failed.";
 };
+const managementError = (error: unknown) =>
+  isUsageLimitSourceError(error)
+    ? error
+    : new UsageLimitSourceError({ detail: describeManagementFailure(error) });
+const isNotFound = (error: unknown) =>
+  HttpClientError.isHttpClientError(error) &&
+  error.reason._tag === "StatusCodeError" &&
+  error.reason.response.status === 404;
 const decodeConsumeResponse = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -427,35 +521,56 @@ export const makeCliproxyApi = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient;
   const digest = yield* Digest.Digest;
 
-  const management = Effect.fn("CliproxyApi.management")(function* (
+  const hubRequest = Effect.fn("CliproxyApi.hubRequest")(function* (
     hub: CliproxyHub,
     path: string,
     body?: unknown,
   ) {
-    const url = yield* Effect.try({
-      try: () => {
-        const base = new URL(hub.url);
-        // Users often paste the hub's web panel URL, which ends in management.html.
-        base.pathname = base.pathname.replace(/(\/management\.html)?\/?$/i, "/");
-        return new URL(`v0/management/${path}`, base).toString();
-      },
-      catch: () => new UsageLimitSourceError({ detail: "The hub URL is not valid." }),
-    });
+    const url = cliproxyManagementEndpointUrl(hub.url, path);
+    if (url === undefined) {
+      return yield* new UsageLimitSourceError({ detail: "The hub URL is not valid." });
+    }
     const request = (
       body === undefined ? HttpClientRequest.get(url) : HttpClientRequest.post(url)
     ).pipe(HttpClientRequest.setHeader("Authorization", `Bearer ${hub.managementKey}`));
-    const response = yield* client
+    return yield* client
       .execute(body === undefined ? request : request.pipe(HttpClientRequest.bodyJsonUnsafe(body)))
       .pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.json),
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
         Effect.timeout("15 seconds"),
-        Effect.mapError(
-          (error) => new UsageLimitSourceError({ detail: describeManagementFailure(error) }),
+      );
+  });
+
+  const management = Effect.fn("CliproxyApi.management")(function* (
+    hub: CliproxyHub,
+    path: string,
+    body?: unknown,
+  ) {
+    return yield* hubRequest(hub, `v0/management/${path}`, body).pipe(
+      Effect.mapError(managementError),
+    );
+  });
+
+  // Google may flag accounts whose internal APIs other clients call, so Antigravity never goes
+  // through api-call: the hub keeps the quota the official client fetched through its relay.
+  const antigravityQuota = Effect.fn("CliproxyApi.antigravityQuota")(function* (hub: CliproxyHub) {
+    if (hub.freshAntigravity) {
+      // Older hubs only serve cached readings. A failed CLI must not erase the last good sample.
+      yield* hubRequest(hub, "v8/management/antigravity/quota/refresh", {}).pipe(
+        Effect.catch(() =>
+          Effect.logDebug("Antigravity refresh unavailable. Reading cached quota."),
         ),
       );
-    return response;
+    }
+    const response = yield* hubRequest(hub, "v8/management/antigravity/quota").pipe(
+      Effect.asSome,
+      Effect.catchIf(isNotFound, () => Effect.succeedNone),
+      Effect.mapError(managementError),
+    );
+    if (Option.isNone(response)) return Option.none();
+    return Option.some((yield* decodeAntigravityQuota(response.value)).credentials);
   });
 
   const authFiles = Effect.fn("CliproxyApi.authFiles")(function* (hub: CliproxyHub) {
@@ -525,6 +640,37 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return { id: account.id, driver: provider.driver, ...reading };
   });
 
+  const readAntigravityAccount = Effect.fn("CliproxyApi.readAntigravityAccount")(function* (
+    account: AuthFile,
+    quota: Effect.Effect<
+      Option.Option<(typeof AntigravityHubQuota.Type)["credentials"]>,
+      UsageLimitSourceError | Schema.SchemaError
+    >,
+  ) {
+    const readAt = DateTime.formatIso(yield* DateTime.now);
+    const unreadable = (message: string) =>
+      makeUnavailableUsageLimits({ checkedAt: readAt, reason: "probeFailed", message });
+    const result = yield* Effect.result(quota);
+    const usageLimits = Result.isFailure(result)
+      ? unreadable(
+          isUsageLimitSourceError(result.failure)
+            ? result.failure.detail
+            : "The hub returned an unexpected Antigravity quota response.",
+        )
+      : Option.isNone(result.success)
+        ? unreadable("Update the hub's CLIProxyAPI to show Antigravity limits.")
+        : antigravityHubLimits(
+            result.success.value.find((credential) => credential.auth_index === account.auth_index),
+            readAt,
+          );
+    return {
+      id: account.id,
+      driver: ProviderDriverKind.make("antigravity"),
+      ...listedIdentity(account),
+      usageLimits,
+    };
+  });
+
   const readAccounts = Effect.fn("CliproxyApi.readAccounts")(function* (
     hub: CliproxyHub,
   ): Effect.fn.Return<
@@ -541,14 +687,23 @@ export const makeCliproxyApi = Effect.gen(function* () {
           : new UsageLimitSourceError({ detail: "The hub could not list accounts." }),
       ),
     );
+    // One quota read serves every Antigravity account, and runs only when the hub lists one.
+    const antigravity = yield* Effect.cached(antigravityQuota(hub));
     const readable = accounts.flatMap((account) => {
+      if (account.disabled) return [];
+      if (account.provider === "antigravity") {
+        return [{ account, read: readAntigravityAccount(account, antigravity) }];
+      }
       const provider = HUB_PROVIDERS.get(account.provider);
-      return provider && !account.disabled ? [{ account, provider }] : [];
+      return provider ? [{ account, read: readAccount(hub, account, provider) }] : [];
     });
     const unreadProviders = [
       ...new Set(
         accounts.flatMap((account) =>
-          account.disabled || HUB_PROVIDERS.has(account.provider) || !account.provider.trim()
+          account.disabled ||
+          account.provider === "antigravity" ||
+          HUB_PROVIDERS.has(account.provider) ||
+          !account.provider.trim()
             ? []
             : [account.provider.trim()],
         ),
@@ -558,9 +713,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     // short deadline; a slow lookup must not push a refresh past its budget.
     const [readings, models] = yield* Effect.all(
       [
-        Effect.forEach(readable, ({ account, provider }) => readAccount(hub, account, provider), {
-          concurrency: 16,
-        }),
+        Effect.forEach(readable, ({ read }) => read, { concurrency: 16 }),
         Effect.forEach(
           readable,
           ({ account }) =>

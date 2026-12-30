@@ -17,6 +17,16 @@ export interface ProviderTextDeltaCoalescer {
     readonly itemId: string;
     readonly delta: string;
   }) => Effect.Effect<void>;
+  /** Restores accumulated pre-restart text so subsequent deltas append without losing the prefix. */
+  readonly seed: (input: {
+    readonly turnId: string;
+    readonly itemId: string;
+    readonly text: string;
+  }) => Effect.Effect<void>;
+  /** Reads all currently buffered item texts for a turn (used during smooth restart detach). */
+  readonly snapshotTurn: (
+    turnId: string,
+  ) => Effect.Effect<ReadonlyArray<{ readonly itemId: string; readonly text: string }>>;
   readonly complete: (input: {
     readonly turnId: string;
     readonly itemId: string;
@@ -138,6 +148,29 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
                 }
               }),
             ),
+      seed: ({ turnId, itemId, text }) =>
+        text.length === 0
+          ? Effect.void
+          : flushLock.withPermit(
+              Effect.sync(() => {
+                const key = providerTextBufferKey(turnId, itemId);
+                const existing = buffered.get(key);
+                buffered.set(key, {
+                  turnId,
+                  itemId,
+                  text: existing === undefined ? text : `${text}${existing.text}`,
+                  dirty: existing?.dirty ?? false,
+                });
+              }),
+            ),
+      snapshotTurn: (turnId) =>
+        flushLock.withPermit(
+          Effect.sync(() =>
+            [...buffered.values()]
+              .filter((entry) => entry.turnId === turnId)
+              .map((entry) => ({ itemId: entry.itemId, text: entry.text })),
+          ),
+        ),
       complete: ({ turnId, itemId, finalText, emitEmpty = true }) =>
         flushLock.withPermit(
           Effect.gen(function* () {

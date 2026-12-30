@@ -773,6 +773,7 @@ export const manageTailscaleServe = Effect.fn("tailscale.manageTailscaleServe")(
   readonly localPort: number;
   readonly servePort: number;
   readonly localHost?: string;
+  readonly keepRouteOnShutdown?: Effect.Effect<boolean>;
 }): Effect.fn.Return<
   boolean,
   never,
@@ -843,49 +844,61 @@ export const manageTailscaleServe = Effect.fn("tailscale.manageTailscaleServe")(
     }),
     (active) =>
       active && mayOwnRoute
-        ? Effect.all([readTailscaleServeRoutesTo(target), readTailscaleStatus], {
-            concurrency: 2,
-          }).pipe(
-            // Another service may hold the root route by now, or it may sit under a
-            // former name, where `off` would act on the current one; only ours goes.
-            Effect.map(([routes, status]) =>
-              routes.some(
-                (entry) =>
-                  entry.servePort === active.route.servePort &&
-                  entry.mount === "/" &&
-                  entry.owner === undefined &&
-                  entry.ambiguous === undefined &&
-                  entry.host?.toLowerCase() === status.magicDnsName?.toLowerCase(),
-              ),
-            ),
-            Effect.orElseSucceed(() => false),
-            Effect.flatMap((ours) =>
-              ours
-                ? disableTailscaleServe({ servePort: active.route.servePort }).pipe(
-                    Effect.tap(() =>
-                      Effect.logInfo("Tailscale Serve disabled", {
-                        servePort: active.route.servePort,
-                      }),
-                    ),
-                  )
-                : Effect.logInfo(
-                    "Tailscale Serve left on; its root route is not known to be ours",
-                    {
-                      servePort: active.route.servePort,
-                    },
-                  ),
-            ),
-            // Bound the entire macOS cleanup, including "off". Windows needs longer to start the CLI.
-            platform === "darwin"
-              ? (cleanup) => cleanup.pipe(Effect.interruptible, Effect.timeout("750 millis"))
-              : (cleanup) => cleanup,
-            Effect.catch((cause) =>
-              Effect.logWarning("Failed to disable Tailscale Serve", {
-                cause,
+        ? Effect.gen(function* () {
+            const keepRoute =
+              input.keepRouteOnShutdown !== undefined
+                ? yield* input.keepRouteOnShutdown.pipe(Effect.orElseSucceed(() => false))
+                : false;
+            if (keepRoute) {
+              yield* Effect.logInfo("Tailscale Serve left on for handover", {
                 servePort: active.route.servePort,
-              }),
-            ),
-          )
+              });
+              return;
+            }
+            yield* Effect.all([readTailscaleServeRoutesTo(target), readTailscaleStatus], {
+              concurrency: 2,
+            }).pipe(
+              // Another service may hold the root route by now, or it may sit under a
+              // former name, where `off` would act on the current one; only ours goes.
+              Effect.map(([routes, status]) =>
+                routes.some(
+                  (entry) =>
+                    entry.servePort === active.route.servePort &&
+                    entry.mount === "/" &&
+                    entry.owner === undefined &&
+                    entry.ambiguous === undefined &&
+                    entry.host?.toLowerCase() === status.magicDnsName?.toLowerCase(),
+                ),
+              ),
+              Effect.orElseSucceed(() => false),
+              Effect.flatMap((ours) =>
+                ours
+                  ? disableTailscaleServe({ servePort: active.route.servePort }).pipe(
+                      Effect.tap(() =>
+                        Effect.logInfo("Tailscale Serve disabled", {
+                          servePort: active.route.servePort,
+                        }),
+                      ),
+                    )
+                  : Effect.logInfo(
+                      "Tailscale Serve left on; its root route is not known to be ours",
+                      {
+                        servePort: active.route.servePort,
+                      },
+                    ),
+              ),
+              // Bound the entire macOS cleanup, including "off". Windows needs longer to start the CLI.
+              platform === "darwin"
+                ? (cleanup) => cleanup.pipe(Effect.interruptible, Effect.timeout("750 millis"))
+                : (cleanup) => cleanup,
+              Effect.catch((cause) =>
+                Effect.logWarning("Failed to disable Tailscale Serve", {
+                  cause,
+                  servePort: active.route.servePort,
+                }),
+              ),
+            );
+          })
         : Effect.void,
   );
 

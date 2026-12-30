@@ -1,29 +1,145 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Kept gateway state and stdio keeper sockets live on the local filesystem.
 // Labs: agents reach the HTTP MCP servers T3 signed in to through T3's own endpoint,
 // /mcp/up/<name>. Provider config holds only that URL and the session's T3 bearer; T3 adds
 // the upstream's token on the last hop (McpGatewayHttp).
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import {
   type McpHttpTransport,
-  type ProviderInstanceId,
+  mcpServerVariableRecord,
+  type ProjectId,
+  ProviderInstanceId,
   type ResolvedMcpServer,
   type ServerSettings,
-  type ThreadId,
+  ThreadId,
+  type ThreadToolOverrides,
 } from "@t3tools/contracts";
 import type { McpProviderSessionTools } from "@t3tools/provider-core/server/mcpSession";
+import * as AgentScope from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
+import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as LaunchedChild from "../process/launchedChild.ts";
+import { isKeeperSocketAlive, SessionKeeper, stopKeeperSocket } from "../provider/SessionKeeper.ts";
 import * as McpClientOAuth from "./McpClientOAuth.ts";
+import { expandEnvironmentReferences } from "./mcpEnvironmentReferences.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
 import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
-import { StdioRoutes } from "./StdioMcp.ts";
-import { agentTools } from "./resolveAgentTools.ts";
+import {
+  Catalog,
+  connectStdio,
+  makeStdioRoute,
+  StdioRoutes,
+  type StdioServer,
+} from "./StdioMcp.ts";
+import { agentTools, resolveAgentTools } from "./resolveAgentTools.ts";
 
 export const MCP_GATEWAY_PATH_PREFIX = "/mcp/up/";
+
+const MCP_GATEWAY_STATE_FILE = "mcp-gateway.json";
+
+const PersistedStdioRoute = Schema.Struct({
+  id: Schema.String,
+  server: Schema.Struct({
+    name: Schema.String,
+    fromClaude: Schema.Boolean,
+  }),
+  socket: Schema.NullOr(Schema.String),
+  unit: Schema.NullOr(Schema.String),
+  sessionId: Schema.String,
+  initialized: Schema.Boolean,
+  catalog: Schema.optionalKey(Catalog),
+  handshake: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  stateless: Schema.Boolean,
+  pages: Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Unknown)),
+  pending: Schema.Array(Schema.String),
+});
+type PersistedStdioRoute = typeof PersistedStdioRoute.Type;
+
+const PersistedGatewayBinding = Schema.Struct({
+  threadId: ThreadId,
+  credentialId: Schema.String,
+  providerInstanceId: ProviderInstanceId,
+  routed: Schema.Array(Schema.String),
+  sessions: Schema.Record(Schema.String, Schema.Array(Schema.String)),
+  signInRequired: Schema.Array(Schema.String),
+  stdio: Schema.Array(PersistedStdioRoute),
+});
+type PersistedGatewayBinding = typeof PersistedGatewayBinding.Type;
+
+const PersistedMcpGatewayState = Schema.Struct({
+  version: Schema.Literal(1),
+  bindings: Schema.Array(PersistedGatewayBinding),
+});
+const decodePersistedState = Schema.decodeUnknownOption(
+  Schema.fromJsonString(PersistedMcpGatewayState),
+);
+const encodePersistedState = Schema.encodeSync(Schema.fromJsonString(PersistedMcpGatewayState));
+
+const hashKey = (value: string) =>
+  NodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 12);
+
+function safeUnlinkSync(filePath: string) {
+  try {
+    NodeFS.unlinkSync(filePath);
+  } catch {}
+}
+
+function safeRemoveSync(filePath: string) {
+  try {
+    NodeFS.rmSync(filePath, { force: true });
+  } catch {}
+}
+
+function safeReadFileSync(filePath: string): string | undefined {
+  try {
+    return NodeFS.readFileSync(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function safeReaddirSync(dirPath: string): ReadonlyArray<string> {
+  try {
+    return NodeFS.readdirSync(dirPath);
+  } catch {
+    return [];
+  }
+}
+
+function safeWriteAtomicSync(dirPath: string, filePath: string, content: string) {
+  try {
+    NodeFS.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    const tmpFile = `${filePath}.${process.pid}.tmp`;
+    NodeFS.writeFileSync(tmpFile, content, { mode: 0o600 });
+    NodeFS.renameSync(tmpFile, filePath);
+  } catch {}
+}
+
+export interface HydrateKeptMcpGatewayInput {
+  readonly settings: ServerSettings;
+  readonly getThreadShell: (threadId: ThreadId) => Effect.Effect<{
+    readonly projectId: ProjectId | null;
+    readonly toolOverrides?: ThreadToolOverrides | undefined;
+  } | null>;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly spawn?: LaunchedChild.Spawn | undefined;
+}
 
 export interface McpGatewayUpstream {
   readonly name: ResolvedMcpServer["name"];
@@ -31,6 +147,7 @@ export interface McpGatewayUpstream {
 }
 
 interface ThreadBinding {
+  readonly threadId: ThreadId;
   /** The provider session credential the routed URLs were issued with. */
   readonly credentialId: string;
   readonly providerInstanceId: ProviderInstanceId;
@@ -99,7 +216,10 @@ export class McpGateway extends Context.Service<
     readonly signInRequired: (threadId: ThreadId, name: string) => Effect.Effect<boolean>;
     /** Whether the thread's current route sends this server through the gateway. */
     readonly routes: (threadId: ThreadId, name: string) => Effect.Effect<boolean>;
-    readonly forgetThread: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly forgetThread: (
+      threadId: ThreadId,
+      options?: { readonly preserveKept?: boolean },
+    ) => Effect.Effect<void>;
     readonly revokeCredential: (credentialId: string) => Effect.Effect<void>;
     /** Ends open HTTP relays and stops commands the thread can no longer use. */
     readonly policyChanged: (
@@ -109,6 +229,16 @@ export class McpGateway extends Context.Service<
     readonly serverChanged: (name: string) => Effect.Effect<void>;
     /** Threads whose current route offers this server, routed through T3 or not yet. */
     readonly threadsOffering: (name: string) => Effect.Effect<ReadonlyArray<ThreadId>>;
+    /** Socket path generator for keeper-backed stdio MCP servers owned by this gateway. */
+    readonly stdioSocketFor?: (key: string) => string;
+    /** Whether kept bindings loaded from disk still await hydration with current settings. */
+    readonly hasPendingKept?: () => boolean;
+    /** Reconstructs HTTP candidates and reattaches live keeper-backed stdio routes after reload. */
+    readonly hydrateKept?: (input: HydrateKeptMcpGatewayInput) => Effect.Effect<void>;
+    /** Detaches keeper-backed stdio servers and persists non-secret gateway bindings for reload. */
+    readonly detachForReload?: (keptThreadIds: ReadonlySet<ThreadId>) => Effect.Effect<void>;
+    /** Removes consumed startup gateway state and stops unrecorded orphan stdio keeper sockets after startup completes. */
+    readonly reapOrphanKeepers?: Effect.Effect<void>;
   }
 >()("t3/mcp/McpGateway") {}
 
@@ -131,7 +261,63 @@ const withoutConfiguredSecret = (server: ResolvedMcpServer): ResolvedMcpServer =
 
 const make = Effect.gen(function* () {
   const oauth = yield* McpClientOAuth.McpClientOAuth;
+  const configOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const sessionKeeperOpt = yield* Effect.serviceOption(SessionKeeper);
+  const agentScopeOpt = yield* Effect.serviceOption(AgentScope.AgentScope);
+  const fileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const pathOpt = yield* Effect.serviceOption(Path.Path);
+  const environment = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
+  const context = yield* Effect.context<never>();
+  const runFork = Effect.runForkWith(context);
+  const runPromise = Effect.runPromiseWith(context);
+
+  const keeperPath = Option.isSome(sessionKeeperOpt)
+    ? sessionKeeperOpt.value.keeperPath
+    : undefined;
+  const agentScope = Option.getOrUndefined(agentScopeOpt);
+  const stateDir = Option.isSome(configOpt) ? configOpt.value.stateDir : undefined;
+  const recordsDir = stateDir === undefined ? undefined : NodePath.join(stateDir, "kept-sessions");
+  const gatewayFile =
+    recordsDir === undefined ? undefined : NodePath.join(recordsDir, MCP_GATEWAY_STATE_FILE);
+  const socketDir =
+    recordsDir === undefined ? undefined : environment.XDG_RUNTIME_DIR || recordsDir;
+  const stdioSocketPrefix =
+    stateDir === undefined ? undefined : `t3-mcp-stdio-${hashKey(stateDir)}-`;
+
+  const issuedStdioSockets = new Set<string>();
+  const hydratedStdioSockets = new Set<string>();
+  const staleStartupStdioEntries: Array<{
+    readonly socket: string | null;
+    readonly unit: string | null;
+  }> = [];
+  let hasStartupGatewayFile = false;
+  let detachedForReload = false;
+  let orphanReapCompleted = false;
+
+  const stdioSocketFor =
+    socketDir !== undefined && stdioSocketPrefix !== undefined
+      ? (key: string) => {
+          try {
+            NodeFS.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+          } catch {}
+          const sock = NodePath.join(
+            socketDir,
+            `${stdioSocketPrefix}${hashKey(key).slice(0, 8)}-${NodeCrypto.randomBytes(4).toString("hex")}.sock`,
+          );
+          if (!orphanReapCompleted) {
+            issuedStdioSockets.add(sock);
+          }
+          return sock;
+        }
+      : undefined;
+
   const bindings = yield* Ref.make(new Map<ThreadId, ThreadBinding>());
+  /** Restored pre-restart bindings keyed by credentialId so reattaching a thread never breaks its kept bearer. */
+  const keptBindings = yield* Ref.make(new Map<string, ThreadBinding>());
+  const pendingKeptBindings = new Map<string, PersistedGatewayBinding>();
+  const preservedSockets = new Set<string>();
+  const hydrateLock = yield* Semaphore.make(1);
   const policyEpoch = yield* Ref.make(yield* Deferred.make<void>());
   const serverEpochs = yield* Ref.make(new Map<string, Deferred.Deferred<void>>());
   const serverEpoch = Effect.fnUntraced(function* (name: string) {
@@ -144,14 +330,69 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const stopPersistedStdio = Effect.fnUntraced(function* (entry: {
+    readonly socket: string | null;
+    readonly unit: string | null;
+  }) {
+    if (entry.socket !== null && !preservedSockets.has(entry.socket)) {
+      if (keeperPath !== undefined) {
+        yield* Effect.promise(() => stopKeeperSocket(keeperPath, entry.socket!));
+      }
+      safeUnlinkSync(entry.socket);
+    }
+    if (entry.unit !== null && agentScope !== undefined) {
+      yield* agentScope.stop(entry.unit).pipe(Effect.ignore);
+    }
+  });
+
+  // Read persisted gateway bindings into memory without deleting mcp-gateway.json or stopping
+  // stdio keeper sockets. File removal and orphan reaping run only after startup succeeds.
+  if (gatewayFile !== undefined && socketDir !== undefined && stdioSocketPrefix !== undefined) {
+    const raw = safeReadFileSync(gatewayFile);
+    if (raw !== undefined) {
+      hasStartupGatewayFile = true;
+      const decoded = Option.getOrUndefined(decodePersistedState(raw));
+      if (decoded !== undefined) {
+        for (const entry of decoded.bindings) {
+          const liveStdio: Array<PersistedStdioRoute> = [];
+          for (const stdioEntry of entry.stdio) {
+            if (stdioEntry.socket !== null) {
+              const alive = yield* Effect.promise(() => isKeeperSocketAlive(stdioEntry.socket!));
+              if (alive) {
+                liveStdio.push(stdioEntry);
+                continue;
+              }
+              staleStartupStdioEntries.push({
+                socket: stdioEntry.socket,
+                unit: stdioEntry.unit,
+              });
+              if (stdioEntry.server.fromClaude || !stdioEntry.initialized) continue;
+              liveStdio.push({ ...stdioEntry, socket: null, unit: null });
+              continue;
+            }
+            if (!stdioEntry.server.fromClaude && stdioEntry.initialized) {
+              liveStdio.push(stdioEntry);
+            }
+          }
+          if (entry.routed.length > 0 || liveStdio.length > 0) {
+            pendingKeptBindings.set(entry.credentialId, { ...entry, stdio: liveStdio });
+          }
+        }
+      }
+    }
+  }
+
   const revoke = (binding: ThreadBinding) => {
     binding.stdio.closeWhere(() => true);
     return Deferred.succeed(binding.revoked, undefined);
   };
 
   /** Removes bindings matching `drop` and ends their relays. */
-  const removeWhere = (drop: (threadId: ThreadId, binding: ThreadBinding) => boolean) =>
-    Ref.modify(bindings, (map) => {
+  const removeWhere = Effect.fn("McpGateway.removeWhere")(function* (
+    drop: (threadId: ThreadId, binding: ThreadBinding) => boolean,
+    options?: { readonly includeKept?: boolean },
+  ) {
+    const removedActive = yield* Ref.modify(bindings, (map) => {
       const removed: Array<ThreadBinding> = [];
       const next = new Map(map);
       for (const [threadId, binding] of map) {
@@ -160,17 +401,61 @@ const make = Effect.gen(function* () {
         removed.push(binding);
       }
       return [removed, removed.length === 0 ? map : next] as const;
-    }).pipe(
-      Effect.flatMap((removed) =>
-        Effect.forEach(removed, revoke, {
-          discard: true,
-        }),
-      ),
-    );
+    });
+    const removedKept =
+      options?.includeKept === true
+        ? yield* Ref.modify(keptBindings, (map) => {
+            const removed: Array<ThreadBinding> = [];
+            const next = new Map(map);
+            for (const [credentialId, binding] of map) {
+              if (!drop(binding.threadId, binding)) continue;
+              next.delete(credentialId);
+              removed.push(binding);
+            }
+            return [removed, removed.length === 0 ? map : next] as const;
+          })
+        : [];
+    if (options?.includeKept === true) {
+      for (const [credentialId, pending] of pendingKeptBindings) {
+        const fakeBinding: Pick<ThreadBinding, "threadId" | "credentialId"> = {
+          threadId: pending.threadId,
+          credentialId: pending.credentialId,
+        };
+        if (!drop(pending.threadId, fakeBinding as ThreadBinding)) continue;
+        pendingKeptBindings.delete(credentialId);
+        for (const stdioEntry of pending.stdio) {
+          yield* stopPersistedStdio(stdioEntry);
+        }
+      }
+    }
+    yield* Effect.forEach([...removedActive, ...removedKept], revoke, {
+      discard: true,
+    });
+  });
+
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      const active = [...(yield* Ref.get(bindings)).values()];
+      const kept = [...(yield* Ref.get(keptBindings)).values()];
+      for (const binding of [...active, ...kept]) {
+        binding.stdio.closeWhere(() => true);
+      }
+      // Only stop unhydrated pending stdio keepers if reload handover ran; on a boot crash
+      // before startup completes, leave them alive for the next healthy server.
+      if (detachedForReload) {
+        for (const pending of pendingKeptBindings.values()) {
+          for (const stdioEntry of pending.stdio) {
+            yield* stopPersistedStdio(stdioEntry);
+          }
+        }
+      }
+      pendingKeptBindings.clear();
+    }),
+  );
 
   const route = Effect.fn("McpGateway.route")(function* (input: McpGatewayRouteInput) {
     if (!input.enabled) {
-      yield* removeWhere((threadId) => threadId === input.threadId);
+      yield* removeWhere((threadId) => threadId === input.threadId, { includeKept: true });
       return input.tools;
     }
     const candidates = new Map<string, McpGatewayUpstream>();
@@ -206,6 +491,7 @@ const make = Effect.gen(function* () {
       if (sameSession && sameUpstreams(previous, candidates, routed))
         return [undefined, map] as const;
       const binding: ThreadBinding = {
+        threadId: input.threadId,
         credentialId: input.credentialId,
         providerInstanceId: input.providerInstanceId,
         candidates,
@@ -226,25 +512,51 @@ const make = Effect.gen(function* () {
     return agentTools(servers, input.tools.disabledSkills, input.tools.disabledAgentMcpServers);
   });
 
+  const findBindingForCredential = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    credentialId: string,
+  ) {
+    const active = (yield* Ref.get(bindings)).get(threadId);
+    if (active?.credentialId === credentialId) return active;
+    const kept = (yield* Ref.get(keptBindings)).get(credentialId);
+    if (kept?.threadId === threadId) return kept;
+    return undefined;
+  });
+
+  const allBindingsForThread = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const result: Array<ThreadBinding> = [];
+    const active = (yield* Ref.get(bindings)).get(threadId);
+    if (active !== undefined) result.push(active);
+    for (const kept of (yield* Ref.get(keptBindings)).values()) {
+      if (kept.threadId === threadId && kept.credentialId !== active?.credentialId) {
+        result.push(kept);
+      }
+    }
+    return result;
+  });
+
   const signInTarget = Effect.fn("McpGateway.signInTarget")(function* (
     threadId: ThreadId,
     providerInstanceId: ProviderInstanceId,
     name: string,
   ) {
-    const binding = (yield* Ref.get(bindings)).get(threadId);
-    if (binding === undefined || binding.providerInstanceId !== providerInstanceId)
-      return undefined;
-    return binding.candidates.get(name);
+    for (const binding of yield* allBindingsForThread(threadId)) {
+      if (binding.providerInstanceId !== providerInstanceId) continue;
+      const target = binding.candidates.get(name);
+      if (target !== undefined) return target;
+    }
+    return undefined;
   });
 
   const upstream = Effect.fn("McpGateway.upstream")(function* (
     scope: McpThreadInvocationScope,
     name: string,
   ) {
-    const binding = (yield* Ref.get(bindings)).get(scope.thread.threadId);
+    const binding = yield* findBindingForCredential(
+      scope.thread.threadId,
+      scope.thread.providerSessionId,
+    );
     if (binding === undefined) return undefined;
-    // A credential the thread has since replaced reaches nothing, even while it still resolves.
-    if (binding.credentialId !== scope.thread.providerSessionId) return undefined;
     if (!binding.routed.has(name)) return undefined;
     const target = binding.candidates.get(name);
     if (target === undefined) return undefined;
@@ -277,7 +589,11 @@ const make = Effect.gen(function* () {
     const ended = yield* Ref.getAndSet(policyEpoch, fresh);
     yield* Deferred.succeed(ended, undefined);
     const projections = yield* ProjectionStore.ProjectionStoreV2;
-    for (const [threadId, { stdio }] of yield* Ref.get(bindings)) {
+    const allEntries: Array<ThreadBinding> = [
+      ...(yield* Ref.get(bindings)).values(),
+      ...(yield* Ref.get(keptBindings)).values(),
+    ];
+    for (const { threadId, stdio } of allEntries) {
       if (!stdio.size) continue;
       const thread = settings.mcpGatewayEnabled
         ? yield* projections.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => undefined))
@@ -291,11 +607,355 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const makeRestoredStdioConnect = (
+    stdioServer: StdioServer,
+    routeId: string,
+    env: NodeJS.ProcessEnv,
+    spawnOverride?: LaunchedChild.Spawn,
+  ) => {
+    if (stdioServer.fromClaude) {
+      return () => {
+        throw new Error("MCP server stopped after reload");
+      };
+    }
+    return async (push: Parameters<typeof connectStdio>[1]) => {
+      const childEnv: NodeJS.ProcessEnv = {
+        ...env,
+        ...mcpServerVariableRecord(stdioServer.transport.env),
+      };
+      const resolved =
+        Option.isSome(fileSystemOpt) && Option.isSome(pathOpt)
+          ? await runPromise(
+              resolveSpawnCommand(stdioServer.transport.command, stdioServer.transport.args, {
+                env: childEnv,
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystemOpt.value),
+                Effect.provideService(Path.Path, pathOpt.value),
+                Effect.provideService(HostProcess.Platform, platform),
+              ),
+            )
+          : { command: stdioServer.transport.command, args: stdioServer.transport.args };
+      if (keeperPath !== undefined && platform !== "win32" && stdioSocketFor !== undefined) {
+        const socket = stdioSocketFor(`${routeId}-${NodeCrypto.randomUUID().slice(0, 8)}`);
+        const serveArgs = ["serve", socket, "--", resolved.command, ...resolved.args];
+        const wrapped =
+          agentScope !== undefined
+            ? await runPromise(
+                agentScope.wrap({
+                  command: keeperPath,
+                  args: serveArgs,
+                  name: "mcp-stdio",
+                  env: childEnv,
+                  survivesRestart: true,
+                  shared: true,
+                }),
+              )
+            : { command: keeperPath, args: serveArgs, unit: undefined };
+        const child = (spawnOverride ?? LaunchedChild.spawnNative)(
+          keeperPath,
+          ["launch", socket, "--", wrapped.command, ...wrapped.args],
+          {
+            env: childEnv,
+            detached: true,
+            stdio: ["pipe", "pipe", "ignore"],
+          },
+        );
+        return connectStdio(child, push, {
+          socket,
+          unit: wrapped.unit ?? null,
+          onExit: (detached) => {
+            if (!detached && wrapped.unit !== undefined && agentScope !== undefined) {
+              runFork(agentScope.stop(wrapped.unit).pipe(Effect.ignore));
+            }
+          },
+        });
+      }
+      const child = (spawnOverride ?? LaunchedChild.spawnNative)(resolved.command, resolved.args, {
+        env: childEnv,
+        detached: true,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      return connectStdio(child, push);
+    };
+  };
+
+  const hydrateKept = Effect.fn("McpGateway.hydrateKept")(function* (
+    input: HydrateKeptMcpGatewayInput,
+  ) {
+    if (pendingKeptBindings.size === 0) return;
+    yield* hydrateLock.withPermits(1)(
+      Effect.gen(function* () {
+        if (pendingKeptBindings.size === 0) return;
+        const entries = [...pendingKeptBindings.values()];
+        pendingKeptBindings.clear();
+        const env = input.env ?? environment;
+        for (const entry of entries) {
+          const thread = yield* input
+            .getThreadShell(entry.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (!input.settings.mcpGatewayEnabled || thread === null) {
+            for (const stdioEntry of entry.stdio) {
+              yield* stopPersistedStdio(stdioEntry);
+            }
+            continue;
+          }
+          const resolvedTools = resolveAgentTools(
+            input.settings,
+            thread.projectId,
+            thread.toolOverrides,
+          );
+          const expanded = expandEnvironmentReferences(resolvedTools.servers, (name) => env[name]);
+          const candidates = new Map<string, McpGatewayUpstream>();
+          for (const server of expanded.servers) {
+            const target = asUpstream(server);
+            if (target !== undefined) candidates.set(server.name, target);
+          }
+          const routed = new Set(entry.routed.filter((name) => candidates.has(name)));
+          const sessions = new Map<string, Set<string>>();
+          for (const [serverName, ids] of Object.entries(entry.sessions)) {
+            if (routed.has(serverName) && ids.length > 0) {
+              sessions.set(serverName, new Set(ids));
+            }
+          }
+          const signInRequired = new Set(entry.signInRequired.filter((name) => routed.has(name)));
+          const stdio = new StdioRoutes();
+          for (const persistedRoute of entry.stdio) {
+            let stdioServer: StdioServer | undefined;
+            if (persistedRoute.server.fromClaude) {
+              if (
+                resolvedTools.disabledAgentMcpServers?.includes(persistedRoute.server.name) ||
+                persistedRoute.socket === null ||
+                keeperPath === undefined
+              ) {
+                yield* stopPersistedStdio(persistedRoute);
+                continue;
+              }
+              stdioServer = {
+                name: persistedRoute.server.name,
+                fromClaude: true,
+                transport: { type: "stdio", command: "", args: [], env: [] },
+              };
+            } else {
+              const found = expanded.servers.find(
+                (candidate) =>
+                  candidate.name === persistedRoute.server.name &&
+                  candidate.transport.type === "stdio",
+              );
+              if (found === undefined || found.transport.type !== "stdio") {
+                yield* stopPersistedStdio(persistedRoute);
+                continue;
+              }
+              const candidateServer: StdioServer = {
+                name: found.name,
+                fromClaude: false,
+                transport: found.transport,
+              };
+              if (!gatewayStillAllows(input.settings, thread, candidateServer)) {
+                yield* stopPersistedStdio(persistedRoute);
+                continue;
+              }
+              if (persistedRoute.socket === null && !persistedRoute.initialized) {
+                continue;
+              }
+              stdioServer = candidateServer;
+            }
+            const socket = persistedRoute.socket;
+            const unit = persistedRoute.unit;
+            const attach =
+              socket !== null && keeperPath !== undefined
+                ? (push: Parameters<typeof connectStdio>[1]) => {
+                    const child = (input.spawn ?? LaunchedChild.spawnNative)(
+                      keeperPath,
+                      ["attach", socket],
+                      {
+                        detached: true,
+                        stdio: ["pipe", "pipe", "ignore"],
+                      },
+                    );
+                    return connectStdio(child, push, {
+                      socket,
+                      unit,
+                      onExit: (detached) => {
+                        if (!detached && unit !== null && agentScope !== undefined) {
+                          runFork(agentScope.stop(unit).pipe(Effect.ignore));
+                        }
+                      },
+                    });
+                  }
+                : undefined;
+            const restoredRoute = yield* makeStdioRoute(
+              stdioServer,
+              makeRestoredStdioConnect(stdioServer, persistedRoute.id, env, input.spawn),
+              persistedRoute.catalog,
+              () => NodeCrypto.randomUUID(),
+              Effect.void,
+              30_000,
+              undefined,
+              false,
+              {
+                sessionId: persistedRoute.sessionId,
+                initialized: persistedRoute.initialized,
+                stateless: persistedRoute.stateless,
+                ...(persistedRoute.handshake === undefined
+                  ? {}
+                  : { handshake: persistedRoute.handshake }),
+                pages: persistedRoute.pages,
+                pending: persistedRoute.pending,
+                ...(attach === undefined ? {} : { attach }),
+              },
+            );
+            if (socket !== null) {
+              hydratedStdioSockets.add(socket);
+            }
+            stdio.set(persistedRoute.id, restoredRoute);
+          }
+          if (routed.size === 0 && stdio.size === 0 && candidates.size === 0) continue;
+          const restoredBinding: ThreadBinding = {
+            threadId: entry.threadId,
+            credentialId: entry.credentialId,
+            providerInstanceId: entry.providerInstanceId,
+            candidates,
+            routed,
+            stdio,
+            sessions,
+            signInRequired,
+            revoked: yield* Deferred.make<void>(),
+          };
+          yield* Ref.update(keptBindings, (map) =>
+            new Map(map).set(entry.credentialId, restoredBinding),
+          );
+        }
+      }),
+    );
+  });
+
+  const detachForReload = Effect.fn("McpGateway.detachForReload")(function* (
+    keptThreadIds: ReadonlySet<ThreadId>,
+  ) {
+    detachedForReload = true;
+    const byCredential = new Map<string, ThreadBinding>();
+    for (const binding of (yield* Ref.get(bindings)).values()) {
+      byCredential.set(binding.credentialId, binding);
+    }
+    for (const binding of (yield* Ref.get(keptBindings)).values()) {
+      if (!byCredential.has(binding.credentialId)) {
+        byCredential.set(binding.credentialId, binding);
+      }
+    }
+    const persistedBindings: Array<PersistedGatewayBinding> = [];
+    for (const binding of byCredential.values()) {
+      if (!keptThreadIds.has(binding.threadId)) continue;
+      const stdioSnapshots = yield* Effect.promise(() => binding.stdio.detachAllForReload());
+      for (const { snapshot } of stdioSnapshots) {
+        if (snapshot.socket !== null) preservedSockets.add(snapshot.socket);
+      }
+      const sessions: Record<string, Array<string>> = {};
+      for (const [serverName, ids] of binding.sessions) {
+        if (ids.size > 0) sessions[serverName] = [...ids];
+      }
+      if (binding.routed.size === 0 && stdioSnapshots.length === 0) continue;
+      persistedBindings.push({
+        threadId: binding.threadId,
+        credentialId: binding.credentialId,
+        providerInstanceId: binding.providerInstanceId,
+        routed: [...binding.routed],
+        sessions,
+        signInRequired: [...binding.signInRequired],
+        stdio: stdioSnapshots.map(({ id, snapshot }) => ({
+          id,
+          server: snapshot.server,
+          socket: snapshot.socket,
+          unit: snapshot.unit,
+          sessionId: snapshot.sessionId,
+          initialized: snapshot.initialized,
+          ...(snapshot.catalog === undefined ? {} : { catalog: snapshot.catalog }),
+          ...(snapshot.handshake === undefined ? {} : { handshake: snapshot.handshake }),
+          stateless: snapshot.stateless,
+          pages: snapshot.pages,
+          pending: [...snapshot.pending],
+        })),
+      });
+    }
+    // Carry forward any unhydrated pending bindings whose threads remain kept across back-to-back reloads.
+    for (const pending of pendingKeptBindings.values()) {
+      if (!keptThreadIds.has(pending.threadId) || byCredential.has(pending.credentialId)) {
+        continue;
+      }
+      const liveStdio: Array<PersistedStdioRoute> = [];
+      for (const stdioEntry of pending.stdio) {
+        if (stdioEntry.socket === null) {
+          liveStdio.push(stdioEntry);
+          continue;
+        }
+        const alive = yield* Effect.promise(() => isKeeperSocketAlive(stdioEntry.socket!));
+        if (alive) {
+          preservedSockets.add(stdioEntry.socket);
+          liveStdio.push(stdioEntry);
+        }
+      }
+      if (pending.routed.length > 0 || liveStdio.length > 0) {
+        persistedBindings.push({ ...pending, stdio: liveStdio });
+      }
+    }
+    if (recordsDir !== undefined && gatewayFile !== undefined) {
+      hasStartupGatewayFile = false;
+      if (persistedBindings.length === 0) {
+        safeRemoveSync(gatewayFile);
+      } else {
+        safeWriteAtomicSync(
+          recordsDir,
+          gatewayFile,
+          encodePersistedState({ version: 1, bindings: persistedBindings }),
+        );
+      }
+    }
+  });
+
+  const reapOrphanKeepers = Effect.gen(function* () {
+    if (detachedForReload) return;
+    if (gatewayFile !== undefined && hasStartupGatewayFile && pendingKeptBindings.size === 0) {
+      hasStartupGatewayFile = false;
+      safeRemoveSync(gatewayFile);
+    }
+    while (staleStartupStdioEntries.length > 0) {
+      if (detachedForReload) return;
+      const stale = staleStartupStdioEntries.pop()!;
+      yield* stopPersistedStdio(stale);
+    }
+    if (socketDir === undefined || stdioSocketPrefix === undefined || detachedForReload) return;
+    const isProtectedSocket = (sock: string): boolean => {
+      if (
+        issuedStdioSockets.has(sock) ||
+        hydratedStdioSockets.has(sock) ||
+        preservedSockets.has(sock)
+      ) {
+        return true;
+      }
+      for (const pending of pendingKeptBindings.values()) {
+        for (const stdioEntry of pending.stdio) {
+          if (stdioEntry.socket === sock) return true;
+        }
+      }
+      return false;
+    };
+    for (const file of safeReaddirSync(socketDir)) {
+      if (detachedForReload) return;
+      if (!file.startsWith(stdioSocketPrefix) || !file.endsWith(".sock")) continue;
+      const sock = NodePath.join(socketDir, file);
+      if (isProtectedSocket(sock)) continue;
+      if (keeperPath !== undefined) {
+        yield* Effect.promise(() => stopKeeperSocket(keeperPath, sock));
+      }
+      safeUnlinkSync(sock);
+    }
+    orphanReapCompleted = true;
+    issuedStdioSockets.clear();
+  }).pipe(Effect.withSpan("McpGateway.reapOrphanKeepers"));
+
   return McpGateway.of({
     route,
     stdio: Effect.fn("McpGateway.stdio")(function* (threadId, credentialId) {
-      const binding = (yield* Ref.get(bindings)).get(threadId);
-      return binding?.credentialId === credentialId ? binding.stdio : undefined;
+      return (yield* findBindingForCredential(threadId, credentialId))?.stdio;
     }),
     signInTarget,
     upstream,
@@ -303,17 +963,25 @@ const make = Effect.gen(function* () {
       threadId: ThreadId,
       name: string,
     ) {
-      const binding = (yield* Ref.get(bindings)).get(threadId);
-      return binding?.routed.has(name) === true && binding.signInRequired.has(name);
+      const list = yield* allBindingsForThread(threadId);
+      return list.some((binding) => binding.routed.has(name) && binding.signInRequired.has(name));
     }),
     routes: Effect.fn("McpGateway.routes")(function* (threadId: ThreadId, name: string) {
-      return (yield* Ref.get(bindings)).get(threadId)?.routed.has(name) === true;
+      const list = yield* allBindingsForThread(threadId);
+      return list.some((binding) => binding.routed.has(name));
     }),
-    forgetThread: Effect.fn("McpGateway.forgetThread")(function* (threadId: ThreadId) {
-      yield* removeWhere((candidate) => candidate === threadId);
+    forgetThread: Effect.fn("McpGateway.forgetThread")(function* (
+      threadId: ThreadId,
+      options?: { readonly preserveKept?: boolean },
+    ) {
+      yield* removeWhere((candidate) => candidate === threadId, {
+        includeKept: options?.preserveKept !== true,
+      });
     }),
     revokeCredential: Effect.fn("McpGateway.revokeCredential")(function* (credentialId: string) {
-      yield* removeWhere((_, binding) => binding.credentialId === credentialId);
+      yield* removeWhere((_, binding) => binding.credentialId === credentialId, {
+        includeKept: true,
+      });
     }),
     policyChanged,
     serverChanged: Effect.fn("McpGateway.serverChanged")(function* (name: string) {
@@ -325,10 +993,20 @@ const make = Effect.gen(function* () {
       if (ended !== undefined) yield* Deferred.succeed(ended, undefined);
     }),
     threadsOffering: Effect.fn("McpGateway.threadsOffering")(function* (name: string) {
-      return [...(yield* Ref.get(bindings))]
-        .filter(([, binding]) => binding.candidates.has(name))
-        .map(([threadId]) => threadId);
+      const offered = new Set<ThreadId>();
+      for (const [threadId, binding] of yield* Ref.get(bindings)) {
+        if (binding.candidates.has(name)) offered.add(threadId);
+      }
+      for (const binding of (yield* Ref.get(keptBindings)).values()) {
+        if (binding.candidates.has(name)) offered.add(binding.threadId);
+      }
+      return [...offered];
     }),
+    ...(stdioSocketFor === undefined ? {} : { stdioSocketFor }),
+    hasPendingKept: () => pendingKeptBindings.size > 0,
+    hydrateKept,
+    detachForReload,
+    reapOrphanKeepers,
   });
 });
 

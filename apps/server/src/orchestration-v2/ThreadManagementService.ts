@@ -18,6 +18,7 @@ import {
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
   MessageId,
+  type OrchestrationMessageContext,
   type OrchestrationV2ProjectedTurnItem,
   OrchestrationV2StopWorkflowError,
   type OrchestrationV2StopWorkflowInput,
@@ -116,6 +117,7 @@ export function withCreationProvenance(
         initialMessage: _initialMessage,
         reviewPullRequest: _reviewPullRequest,
         workflowRun: _workflowRun,
+        subagentParent: _subagentParent,
         ...rest
       } = command;
       return { ...rest, ...provenance };
@@ -182,6 +184,7 @@ export interface ThreadManagementSendInput {
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
   readonly text: string;
+  readonly context?: OrchestrationMessageContext | undefined;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
   readonly mode: ThreadManagementSendMode;
@@ -1061,21 +1064,12 @@ const make = Effect.gen(function* () {
       });
     }
     const steerableRun = mode === "queue" ? undefined : latestSteerableRun(target);
-    const explicitSteer = mode === "steer" || mode === "restart";
-    const missingSteeringTarget = explicitSteer && steerableRun === undefined;
-    // A command receipt outlives its target turn. Dispatch validates and replays it.
-    if (missingSteeringTarget && !(yield* hasReceipt(input.commandId))) {
-      return yield* new ThreadManagementNoSteerableRunError({
-        threadId: input.threadId,
-        mode,
-      });
-    }
 
     let dispatchMode: Extract<
       OrchestrationV2Command,
       { readonly type: "message.dispatch" }
     >["dispatchMode"];
-    if (!startsNewTurn && (explicitSteer || mode === "auto") && steerableRun !== undefined) {
+    if (!startsNewTurn && mode !== "queue" && steerableRun !== undefined) {
       dispatchMode = {
         type: mode === "restart" ? "restart_active" : "steer_active",
         targetRunId: steerableRun.id,
@@ -1090,9 +1084,8 @@ const make = Effect.gen(function* () {
     }
 
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
-    // A live steer, a receipt replay without a target turn and a compaction need no workspace.
+    // A live steer and a compaction need no workspace.
     if (
-      !missingSteeringTarget &&
       dispatchMode.type !== "steer_active" &&
       !isCompactionCommandMessage({
         role: "user",
@@ -1126,12 +1119,13 @@ const make = Effect.gen(function* () {
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
       text: input.text,
+      ...(input.context === undefined ? {} : { context: input.context }),
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
       dispatchMode,
-      ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
+      ...(mode === "auto" || mode === "steer" ? { deliveryIntent: mode } : {}),
       ...(mode === "queue" ? { explicitQueue: true as const } : {}),
       createdBy: input.createdBy,
       creationSource: input.creationSource,

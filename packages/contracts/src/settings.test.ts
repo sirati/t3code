@@ -416,3 +416,36 @@ describe("ServerSettings forkScheduledReminders", () => {
     expect(patch).toEqual({ forkScheduledReminders: false });
   });
 });
+
+describe("ServerSettings mailboxHarnessConfigs", () => {
+  it("defaults mailboxHarnessConfigs to empty and decodes patches", () => {
+    const decoded = decodeServerSettingsTyped({});
+    expect(decoded.mailboxHarnessConfigs).toEqual({});
+    const patch = decodeServerSettingsPatchTyped({
+      mailboxHarnessConfigs: {
+        claudeAgent: {
+          model: "claude-opus-4-7",
+          fallbacks: [
+            {
+              providerInstanceId: "codex",
+              model: "gpt-5.4",
+            },
+          ],
+        },
+      },
+    });
+    expect(patch).toEqual({
+      mailboxHarnessConfigs: {
+        claudeAgent: {
+          model: "claude-opus-4-7",
+          fallbacks: [
+            {
+              providerInstanceId: "codex",
+              model: "gpt-5.4",
+            },
+          ],
+        },
+      },
+    });
+  });
+});

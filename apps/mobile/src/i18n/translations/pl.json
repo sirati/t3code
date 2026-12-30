@@ -4129,6 +4129,8 @@
   "9993eae2878cea04": "Kompaktowanie kontekstu",
   "c00fece8b9e39d92": "Ładowanie wcześniejszej aktywności…",
   "98445e1881643eb7": "Wczytaj wcześniejszą aktywność",
+  "1b3f4fcbec06c407": "Nie udało się ponowić teraz.",
+  "c4e7f26e0f83c86c": "Nie udało się anulować automatycznego ponawiania.",
   "f583165987358d39": "Oczekiwanie na ponowną próbę.",
   "d78f456d2f703d4b": ["Wznawia ", ["date"], "."],
   "d9bd02973d2041d5": ["Resetuj ", ["date"], "."],
@@ -8726,6 +8728,20 @@
   "87bf9917a9349f91": [["hours"], " godz. ", ["minutes"], " min"],
   "16fdda75ed209332": "Środowisko nie ma sesji.",
   "73697a9ce78c8797": "Środowisko źródłowe nie jest połączone.",
+  "8d716e8197d3250e": "Podsumowanie",
+  "271a28a11cbd06f1": "Cytat",
+  "5b02a4c0121d41a6": "Pełne przekazanie",
+  "d8758957cb098f0d": "Eskalowano",
+  "65976880d4e92766": "Autoodpowiedź",
+  "5adff87de14fc09f": "Wstrzymano",
+  "f60f4ac2a07a3ab4": "Przekierowano",
+  "25a48c0f9fa06098": "Odrzucono",
+  "74fac7764b9c2c47": "Przetwarzanie",
+  "0ff95a3635f1bf8f": "Dostarczono",
+  "b0ae76162f260c5f": "Eskalowano",
+  "bc66e8b2ca2ef064": "Odpowiedziano",
+  "847ef44efef88961": "Wstrzymano",
+  "f66bf5f9f4c9c055": "Odrzucono",
   "a4737907fab5726a": "Folder dla wątków bez projektu nie dotarł jeszcze na to urządzenie. Spróbuj ponownie.",
   "c4b7304c1507325a": [
     [
@@ -8906,6 +8922,20 @@
   "ca61934875e62c42": "Uruchamianie",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " w ", ["elapsed"]],
+  "88afe7e1069e9b90": "Błąd dostawcy, ponawianie teraz...",
+  "204992c6f8a96022": [
+    "Błąd dostawcy, ponowna próba za ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " sekundę"],
+        "few": [["seconds"], " sekundy"],
+        "many": [["seconds"], " sekund"],
+        "other": [["seconds"], " sekundy"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "9f2be60c5c4088af": "polecenie",
   "3edf35ec15da6fc2": [
@@ -12346,6 +12376,30 @@
   "25d449961765212f": "Nie udało się odczytać uprawnień do powiadomień.",
   "e2609c7786505d7f": "Nie udało się poprosić o uprawnienia do powiadomień.",
   "6a23e2b2e563f467": "Alerty agentów",
+  "35e12960e0e466ce": "Could not create Agent City",
+  "90c409c436c51b40": "Failed to launch Agent City.",
+  "72be2cabaf5294be": "No active Agent Cities",
+  "3a97a0ed3a99f372": [["count"], " active Agent City workspace(s)"],
+  "bc5555628e712096": "Launching…",
+  "93b6d3ca91615ccf": "Launch city",
+  "782ca8b40955b15a": [["workers"], " workers · ", ["pending"], " mailbox pending"],
+  "5ecb00f329ac6fb3": "Agent City",
+  "510f5c24359e0c83": "Coordinate Main, Research, Planning, Implementation, Keep-on-Track, and Postbox triage threads across your connected machines.",
+  "07666d7c51844529": "Main",
+  "c88e416e195a76ea": "Research",
+  "80125e1c784cef3b": "Plan PM",
+  "02a71092f364ea98": "Planner",
+  "cc0cbd55cf61be71": "Impl PM",
+  "88ee050e7e709103": "Implementer",
+  "d45dbf3f47299f8e": "Keep-on-Track",
+  "9688a1c251c738d7": "Postbox",
+  "7d4593286ecf3e9f": "Router",
+  "fcd86cbbee1cdc94": "Compaction started",
+  "f9f49360a06a6d78": "Context compaction has been queued on this thread.",
+  "cb2355e1a1b18aa6": "Compaction failed",
+  "f2d2d5c9ea7fa544": "Fork failed",
+  "884dd94d28186901": "Compact thread",
+  "771badf57a1dd757": "Fork & compact handoff",
   "8483b7ab8af1d10a": "Opcje zarchiwizowanego wątku",
   "28c0be74dd5fad3b": "Odśwież zarchiwizowane wątki",
   "ef5fd3138f95f318": "Nie udało się wczytać wszystkich archiwów",
@@ -14031,6 +14085,22 @@
   "14e81fc5c0d311d9": "Zwiń dane użytkownika",
   "d6b5637818cf8693": "Zaznacz wszystkie pasujące odpowiedzi",
   "545e67cafc32dc6b": "To połączenie nie może przesłać odpowiedzi.",
+  "294866b8cbd89ef5": "Otwórz fork triage Postbox",
+  "1691b541b9c24445": "Agent triage Postbox analizuje tę wiadomość…",
+  "63378c6a7e8a04a0": "Fork",
+  "b1104fef49836387": "Obsłużono przez Postbox",
+  "a9c066cef5fcce4c": "Postbox eskalował od",
+  "36151ddfccbb65e9": "Otwórz wątek eskalacji",
+  "d1b3fe1e2a072580": [
+    "Odebrano wiadomość od ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ": przetwarzanie"
+  ],
+  "7a67e61edaf6c666": "Od",
+  "c07ed55a2ab9ad12": "Otwórz fork triage",
   "24072b0c95f5549b": [
     "Klonowanie ",
     {
@@ -14193,6 +14263,7 @@
   "a87c05459518cd4a": "Wiadomość z tego urządzenia nadal czeka na wysłanie. Najpierw ją wyślij lub odrzuć.",
   "7fa8a4d836b4d075": "Ten komputer nie ma powiązanych komputerów. Powiąż jeden w Ustawieniach w aplikacji na komputer lub w przeglądarce.",
   "bc77d48654c1455d": "Nie udało się zaktualizować widoczności obszaru roboczego",
+  "c21e35e0d39e40eb": "Agent skrzynki",
   "195408eb265c7db4": "Zamknij pliki",
   "895fa5806e9d7771": ["Audio · ", ["size"]],
   "b25c8e5689b78802": "Audio",
@@ -14210,6 +14281,36 @@
   "5576fbfe6ee82d77": "Ładowanie wątków…",
   "234faf7d865dd9e7": "Nie udało się przeszukać wiadomości wątku",
   "de4527462589ccca": ["Brak wątków w ", ["project"]],
+  "0e102cf061908c6c": "Otwórz fork triage",
+  "9ec33de9150d1c53": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " w trakcie"],
+        "other": [["count"], " w trakcie"]
+      }
+    ]
+  ],
+  "555b6cd70adc9a09": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " wiadomość"],
+        "other": [["count"], " wiadomości"]
+      }
+    ]
+  ],
+  "b4f2c211859787f5": "Szczegóły obsługi",
+  "c5d1771a84191f08": "Decyzja",
+  "9b5a40c9d69ae5b6": "Wysłano do agenta",
+  "e7084b0e90a560cb": "Odpowiedź wysłana do nadawcy",
+  "4438b0c263d55906": "Wykonane akcje",
+  "5f08ad8d878fec27": "Otwórz eskalację",
+  "63a0ed09fa804199": "Otwórz przekierowany wątek",
+  "a8a01b8a08fd9401": "Brak odebranych wiadomości",
+  "3be71694b48d9b4d": "Przychodzące wiadomości między agentami obsługiwane przez tę skrzynkę pojawiają się tutaj pojedynczo.",
   "660cc8dae49b790d": "Nie udało się wysłać wiadomości z kolejki",
   "5d10a3131a8d5949": "Automatyzacja",
   "4fb2612d7b539d95": "Nie udało się wznowić kolejki",
@@ -16048,5 +16149,7 @@
   "35191466396e93e0": ["+", ["percent"], "% teraz"],
   "eb1790e015a8b351": ["+", ["percent"], "% resetuje się za chwilę"],
   "8e371011c030c973": ["+", ["percent"], "% za ", ["duration"]],
-  "69b9a667f6add019": ["Odwołanie w ", ["source"]]
+  "69b9a667f6add019": ["Odwołanie w ", ["source"]],
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

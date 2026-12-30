@@ -1920,8 +1920,15 @@ export const t3Default = (
         threadId: input.threadId,
         messageId: "message-1",
         runId: queued ? "run-2" : "run-1",
-        status: queued ? "queued" : "running",
-        delivery: queued ? "queued" : input.mode === "restart" ? "restarted" : "steered",
+        status: input.mode === "fork" ? "starting" : queued ? "queued" : "running",
+        delivery:
+          input.mode === "fork"
+            ? "forked"
+            : queued
+              ? "queued"
+              : input.mode === "restart"
+                ? "restarted"
+                : "steered",
       };
     }
     case "t3_pending_request": {

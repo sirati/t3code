@@ -48,8 +48,16 @@ const DEFAULT_PROVIDER_FAILURE_MESSAGE = "Provider turn failed.";
 // Gateways answer an oversized body with a 413 page; resending the same history fails identically.
 const REQUEST_TOO_LARGE_STATUS = /^\s*(?:(?:API Error|Error|HTTP|status)(?:\s*:)?\s*)?413\b/iu;
 const REQUEST_TOO_LARGE_REASON = /\b(?:Request Entity|Payload|Content) Too Large\b/u;
-const REQUEST_TOO_LARGE_MESSAGE =
+export const REQUEST_TOO_LARGE_MESSAGE =
   "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.";
+
+export function isRequestTooLargeFailureText(message: string): boolean {
+  return (
+    message === REQUEST_TOO_LARGE_MESSAGE ||
+    REQUEST_TOO_LARGE_STATUS.test(message) ||
+    REQUEST_TOO_LARGE_REASON.test(message)
+  );
+}
 
 const PROVIDER_FAILURE_CATEGORIES: Partial<
   Record<string, { readonly summary: string; readonly guidance: string }>
@@ -334,6 +342,9 @@ function boundedText(value: string, maxLength: number): string {
 }
 
 const decodeVerificationUrl = Schema.decodeUnknownOption(GoogleAccountVerificationUrl);
+export function proxyRecoveryIdFromText(text: string): string | undefined {
+  return /\[cliproxy-recovery:([A-Za-z0-9_-]{16})\]/.exec(text)?.[1];
+}
 
 export function makeProviderFailure(input: {
   readonly cause?: unknown;
@@ -343,6 +354,7 @@ export function makeProviderFailure(input: {
   readonly retryable?: boolean | null;
   readonly resetAt?: string | null;
   readonly verificationUrl?: unknown;
+  readonly proxyRecoveryId?: string | undefined;
 }): OrchestrationV2ProviderFailure {
   const curated = curatedCauseMessages(input.cause);
   const requestTooLarge =
@@ -351,6 +363,7 @@ export function makeProviderFailure(input: {
   const rawMessage = requestTooLarge
     ? REQUEST_TOO_LARGE_MESSAGE
     : (input.message ?? curated.known ?? curated.category ?? DEFAULT_PROVIDER_FAILURE_MESSAGE);
+  const proxyRecoveryId = input.proxyRecoveryId ?? proxyRecoveryIdFromText(rawMessage);
   const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
   const rawCode = input.code ?? stringField(input.cause, "code") ?? null;
   const code =
@@ -358,11 +371,12 @@ export function makeProviderFailure(input: {
   const verificationUrl = Option.getOrUndefined(decodeVerificationUrl(input.verificationUrl));
 
   return {
-    class: input.class ?? "unknown",
+    class: proxyRecoveryId ? "usage_limit" : (input.class ?? "unknown"),
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
     retryable: requestTooLarge ? false : (input.retryable ?? null),
-    ...(input.class === "usage_limit" &&
+    ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
+    ...((input.class === "usage_limit" || proxyRecoveryId !== undefined) &&
     input.resetAt != null &&
     Number.isFinite(Date.parse(input.resetAt))
       ? { resetAt: DateTime.formatIso(DateTime.makeUnsafe(input.resetAt)) }

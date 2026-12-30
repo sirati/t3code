@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as ProviderErrorRetryService from "./ProviderErrorRetryService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -67,6 +68,10 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
+import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
+import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
+import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
@@ -345,11 +350,32 @@ const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
 const layerThreadImportProvided = ThreadImportService.layer.pipe(
   Layer.provide(Layer.merge(layerEventSink, layerThreadManagementProvided)),
 );
+const layerThreadCompactProvided = ThreadCompactService.layer.pipe(
+  Layer.provide(Layer.merge(layerThreadManagementProvided, layerSideChatCacheForkProvided)),
+);
+const layerAsyncInboxProvided = AsyncInboxService.layer.pipe(
+  Layer.provide(Layer.mergeAll(layerOrchestratorProvided, layerThreadManagementProvided)),
+);
+const layerAgentCityProvided = AgentCityService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      AgentCityStore.layer,
+      layerOrchestratorProvided,
+      layerThreadLaunchProvided,
+      layerThreadManagementProvided,
+      layerThreadCompactProvided,
+      layerSideChatCacheForkProvided,
+      AsyncInboxService.layerMailboxBrokerBridge.pipe(Layer.provide(layerAsyncInboxProvided)),
+    ),
+  ),
+);
 const layerWorkflowsProvided = WorkflowRuntime.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
+      layerThreadCompactProvided,
+      layerAgentCityProvided,
       ThreadIssueService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
     ).pipe(Layer.provideMerge(layerProjectService)),
   ),
@@ -496,11 +522,18 @@ export const layerProduction = Layer.mergeAll(
   layerScheduledReminderForkProvided,
   layerScheduledTaskProvided,
   layerWorkflowsProvided,
+  layerThreadCompactProvided,
+  layerAsyncInboxProvided,
+  AgentCityStore.layer,
+  layerAgentCityProvided,
   layerThreadWorkspaceServiceProvided,
   layerSecretRequestsProvided,
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   UsageLimitRecoveryWorker.layer.pipe(
+    Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
+  ),
+  ProviderErrorRetryService.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),
   layerAgentSessionScannerProvided,

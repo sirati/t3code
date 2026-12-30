@@ -28,6 +28,7 @@ import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { planAutoSettleSettingsSync, type AutoSettleSettings } from "./autoSettleSettingsSync";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
+import { AgentCityLabsSection } from "../agent-city/AgentCityLabsSection";
 import {
   managedSettingReason,
   resolveMobileSettingsTargets,
@@ -152,6 +153,7 @@ export function SettingsLabsRouteScreen() {
           setting="mcpGatewayEnabled"
           description={gt`T3 Code handles HTTP MCP sign-in. Sign in again here if you signed in elsewhere. Once T3 Code knows the tools, Claude starts command servers on first use. To start a server every session, use Settings → Tools. Changes apply when the agent restarts.`}
         />
+        <AgentCityLabsSection />
       </ScrollView>
     </SettingsScreen>
   );

@@ -18,6 +18,7 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  hubConfirmedRoutes,
   paceOf,
   paceRemainingPercent,
   usageLimitDisplayPercent,
@@ -1320,5 +1321,82 @@ describe("sameUsageLimitCommandCoverage", () => {
     ];
     expect(sameUsageLimitCommandCoverage(withCodex, withCodexLater)).toBe(true);
     expect(sameUsageLimitCommandCoverage(withCodex, [{ ...base, accounts: [] }])).toBe(false);
+  });
+});
+
+describe("hubConfirmedRoutes", () => {
+  const checkedAt = "2026-09-03T11:00:00.000Z";
+  const makeAccount = (id: string, driver: string, models?: ReadonlyArray<string>) => ({
+    id,
+    driver: ProviderDriverKind.make(driver),
+    ...(models === undefined ? {} : { models }),
+    usageLimits: { checkedAt, windows: [] },
+  });
+
+  it("matches only accounts with explicit non-empty model lists covering the model and variants", () => {
+    const accounts = [
+      makeAccount("claude-confirmed", "claudeAgent", ["claude-opus-5-5"]),
+      makeAccount("claude-unprobed", "claudeAgent"),
+      makeAccount("claude-empty", "claudeAgent", []),
+      makeAccount("codex-confirmed", "codex", ["gpt-5.2"]),
+      makeAccount("ag-paid", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+      makeAccount("ag-free", "antigravity", ["gemini-3-flash"]),
+      makeAccount("ag-unprobed", "antigravity"),
+    ];
+    const sources = [
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Hub",
+        checkedAt,
+        accounts,
+      },
+    ];
+
+    expect(
+      accounts
+        .filter(
+          hubConfirmedRoutes(
+            sources,
+            ProviderDriverKind.make("claudeAgent"),
+            "claude-opus-5-5[1m]",
+          ),
+        )
+        .map((account) => account.id),
+    ).toEqual(["claude-confirmed", "ag-paid"]);
+
+    expect(
+      accounts
+        .filter(hubConfirmedRoutes(sources, ProviderDriverKind.make("codex"), "gpt-5.2(high)"))
+        .map((account) => account.id),
+    ).toEqual(["codex-confirmed"]);
+
+    expect(
+      accounts
+        .filter(
+          hubConfirmedRoutes(sources, ProviderDriverKind.make("antigravity"), "gemini-4-neon-high"),
+        )
+        .map((account) => account.id),
+    ).toEqual(["ag-paid"]);
+
+    // Never falls back to driver-wide matching when no account confirms the model.
+    expect(
+      accounts
+        .filter(
+          hubConfirmedRoutes(
+            sources,
+            ProviderDriverKind.make("antigravity"),
+            "gemini-4-carbon-xhigh",
+          ),
+        )
+        .map((account) => account.id),
+    ).toEqual([]);
+
+    // Account-wide (model === null) still matches own-driver accounts with non-empty models.
+    expect(
+      accounts
+        .filter(hubConfirmedRoutes(sources, ProviderDriverKind.make("claudeAgent"), null))
+        .map((account) => account.id),
+    ).toEqual(["claude-confirmed", "claude-unprobed"]);
   });
 });

@@ -9,6 +9,7 @@ import * as Path from "effect/Path";
 
 import {
   antigravitySessionBelongsToOtherWorkspace,
+  migrateAntigravitySessionWorkspace,
   removeAntigravitySessionFiles,
   retireAntigravityRuntimeTempDirs,
 } from "./AntigravitySessionFiles.ts";
@@ -182,6 +183,218 @@ it.layer(NodeServices.layer)("antigravitySessionBelongsToOtherWorkspace", (it) =
       expect(yield* belongsElsewhere(checkout)).toBe(false);
       expect(yield* belongsElsewhere(worktree)).toBe(true);
     }),
+  );
+});
+
+const protoVarintField = (number: number, value: number) => [
+  ...varint(number * 8 + 0),
+  ...varint(value),
+];
+const protoFixed64Field = (number: number, bytes: ReadonlyArray<number>) => [
+  ...varint(number * 8 + 1),
+  ...bytes,
+];
+const protoFixed32Field = (number: number, bytes: ReadonlyArray<number>) => [
+  ...varint(number * 8 + 5),
+  ...bytes,
+];
+
+function readNativeSessionBlob(dbPath: string): Uint8Array {
+  const database = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = database.prepare("SELECT data FROM trajectory_metadata_blob").get() as {
+      readonly data: Uint8Array;
+    };
+    return Uint8Array.from(row.data);
+  } finally {
+    database.close();
+  }
+}
+
+it.layer(NodeServices.layer)("migrateAntigravitySessionWorkspace", (it) => {
+  it.effect(
+    "rewrites matching workspace URIs in trajectory_metadata_blob, preserves unrelated protobuf fields byte-for-byte, and clears stale git metadata",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fromCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-from-" });
+        const toCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-to-" });
+        const attachmentsDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-attach-" });
+        const realFrom = yield* fs.realPath(fromCwd);
+        const realTo = yield* fs.realPath(toCwd);
+        const realAttach = yield* fs.realPath(attachmentsDir);
+        const fromUri = NodeURL.pathToFileURL(realFrom).href;
+        const toUri = NodeURL.pathToFileURL(realTo).href;
+        const attachUri = NodeURL.pathToFileURL(realAttach).href;
+
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-migrate-" });
+        const profileDirectory = path.join(root, "profile");
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        const dbPath = path.join(conversations, `${SESSION_ID}.db`);
+
+        const unknownVarint = protoVarintField(2, 4242);
+        const unknownFixed64 = protoFixed64Field(4, [1, 2, 3, 4, 5, 6, 7, 8]);
+        const unknownFixed32 = protoFixed32Field(5, [9, 10, 11, 12]);
+        const unknownNestedWorkspaceField = protoField(
+          5,
+          Uint8Array.from([0xde, 0xad, 0xbe, 0xef]),
+        );
+        const unknownTopBytes = protoField(9, Uint8Array.from([0xca, 0xfe, 0xba, 0xbe]));
+
+        const matchingWorkspace = proto(
+          protoField(1, fromUri),
+          protoField(2, fromUri),
+          protoField(3, proto(protoField(1, "origin"))),
+          protoField(4, "main"),
+          unknownNestedWorkspaceField,
+        );
+        const untouchedWorkspace = proto(
+          protoField(1, attachUri),
+          protoField(2, attachUri),
+          protoField(4, "attachments-branch"),
+        );
+
+        const initialBlob = proto(
+          protoField(1, matchingWorkspace),
+          protoField(1, untouchedWorkspace),
+          unknownVarint,
+          unknownFixed64,
+          unknownFixed32,
+          protoField(6, SESSION_ID),
+          protoField(7, fromUri),
+          protoField(7, attachUri),
+          unknownTopBytes,
+        );
+        writeNativeSessionDb(dbPath, initialBlob);
+
+        const migrated = yield* migrateAntigravitySessionWorkspace({
+          profileDirectory,
+          sessionId: SESSION_ID,
+          fromCwd,
+          toCwd,
+        });
+        expect(migrated).toBe(true);
+
+        const expectedBlob = proto(
+          protoField(1, proto(protoField(1, toUri), unknownNestedWorkspaceField)),
+          protoField(1, untouchedWorkspace),
+          unknownVarint,
+          unknownFixed64,
+          unknownFixed32,
+          protoField(6, SESSION_ID),
+          protoField(7, toUri),
+          protoField(7, attachUri),
+          unknownTopBytes,
+        );
+        expect(readNativeSessionBlob(dbPath)).toEqual(expectedBlob);
+
+        expect(
+          yield* antigravitySessionBelongsToOtherWorkspace({
+            profileDirectory,
+            sessionId: SESSION_ID,
+            cwd: toCwd,
+          }),
+        ).toBe(false);
+        expect(
+          yield* antigravitySessionBelongsToOtherWorkspace({
+            profileDirectory,
+            sessionId: SESSION_ID,
+            cwd: fromCwd,
+          }),
+        ).toBe(true);
+
+        // Second call is an idempotent no-op.
+        const second = yield* migrateAntigravitySessionWorkspace({
+          profileDirectory,
+          sessionId: SESSION_ID,
+          fromCwd,
+          toCwd,
+        });
+        expect(second).toBe(false);
+        expect(readNativeSessionBlob(dbPath)).toEqual(expectedBlob);
+      }),
+  );
+
+  it.effect(
+    "rewrites legacy .meta sidecars while preserving extra JSON fields and supports removed scratch folders",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-meta-migrate-" });
+        const scratchCwd = path.join(root, "scratch-removed");
+        const toCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-meta-to-" });
+        const realRoot = yield* fs.realPath(root);
+        const realTo = yield* fs.realPath(toCwd);
+        const profileDirectory = path.join(root, "profile");
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        const metaPath = path.join(conversations, `${SESSION_ID}.meta`);
+        yield* fs.writeFileString(
+          metaPath,
+          JSON.stringify({ cwd: path.join(realRoot, "scratch-removed"), version: 1, extra: true }),
+        );
+
+        const migrated = yield* migrateAntigravitySessionWorkspace({
+          profileDirectory,
+          sessionId: SESSION_ID,
+          fromCwd: scratchCwd,
+          toCwd,
+        });
+        expect(migrated).toBe(true);
+        expect(JSON.parse(yield* fs.readFileString(metaPath))).toEqual({
+          cwd: realTo,
+          version: 1,
+          extra: true,
+        });
+        expect(
+          yield* antigravitySessionBelongsToOtherWorkspace({
+            profileDirectory,
+            sessionId: SESSION_ID,
+            cwd: toCwd,
+          }),
+        ).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "refuses migration when recorded workspace does not match fromCwd or metadata sessionId mismatches",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const actualCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-actual-" });
+        const wrongFromCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-wrong-from-" });
+        const toCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-target-" });
+        const fixture = yield* makeNativeSessionFixture({ workspacePaths: [actualCwd] });
+        const beforeBlob = readNativeSessionBlob(`${fixture.base}.db`);
+
+        expect(
+          yield* migrateAntigravitySessionWorkspace({
+            profileDirectory: fixture.profileDirectory,
+            sessionId: fixture.sessionId,
+            fromCwd: wrongFromCwd,
+            toCwd,
+          }),
+        ).toBe(false);
+        expect(readNativeSessionBlob(`${fixture.base}.db`)).toEqual(beforeBlob);
+
+        const mismatched = yield* makeNativeSessionFixture({
+          workspacePaths: [actualCwd],
+          metadataSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        });
+        const mismatchedBefore = readNativeSessionBlob(`${mismatched.base}.db`);
+        expect(
+          yield* migrateAntigravitySessionWorkspace({
+            profileDirectory: mismatched.profileDirectory,
+            sessionId: mismatched.sessionId,
+            fromCwd: actualCwd,
+            toCwd,
+          }),
+        ).toBe(false);
+        expect(readNativeSessionBlob(`${mismatched.base}.db`)).toEqual(mismatchedBefore);
+      }),
   );
 });
 

@@ -126,6 +126,7 @@ describe("Spec: RPC Session, Wire Protocol, and Server Config Stream", () => {
           "negotiates frameParts/ackWindow, splits >4 parts, and sends 0 initial Acks",
           (socket, { splitPartCount }) => {
             expect(socket.url).toContain("frameParts=1");
+            expect(socket.url).toContain("framePartsV2=1");
             expect(socket.url).toContain("ackWindow=");
             expect(splitPartCount).toBeGreaterThan(4);
             const configReq = socket.sentRequests(WS_METHODS.subscribeServerConfig)[0]!;

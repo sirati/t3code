@@ -135,6 +135,7 @@ import {
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import {
+  resolveComposerRequeueMode,
   resolveComposerSendPresentation,
   type ComposerSendPresentation,
 } from "./composerSendPresentation";
@@ -226,6 +227,9 @@ export interface ThreadComposerProps {
   readonly onStopThread: () => void;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
+  /** Present in mailbox mode on queueable threads to push an empty-composer thread to the back of the queue. */
+  readonly onMailboxRequeue?: (() => void) | undefined;
+  readonly mailboxRequeueDisabled?: boolean | undefined;
   /** `stillSendable` reports whether the draft is unchanged after any wait before sending. */
   readonly onSendMessage: (
     followUp?: ActiveTurnComposerAction,
@@ -724,6 +728,48 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const canTapSend = isRecordingDictation
     ? canSendAfterDictation && pendingNativeImageCount === 0 && !voiceInput.sendPending
     : canSend;
+  const requeueMode = resolveComposerRequeueMode({
+    isMailboxMode: props.onMailboxRequeue !== undefined,
+    isDraft: props.isDraft === true,
+    queueable: props.onMailboxRequeue !== undefined,
+    hasContent,
+    editingQueuedMessage: queuedEdit !== null,
+    dictationActive: dictationOwnsSend || voiceInput.blocksSubmission,
+    pendingInput:
+      pendingNativeImageCount > 0 ||
+      pendingPastedTextAttachmentCount > 0 ||
+      Boolean(contextImports[composerDraftKey]),
+    interactionLocked: composerLocked,
+    primaryActionOccupied: showStopAction || showResumeAction,
+    compactRowWidth,
+  });
+  const showRequeueAction = requeueMode !== "hidden";
+  const requeueDisabled = props.mailboxRequeueDisabled === true;
+  const canTriggerRequeue = showRequeueAction && !requeueDisabled;
+  const requeueLabel = gt({
+    context: "verb, moves a mailbox thread to the back of the queue",
+  })`Requeue`;
+  const requeueAccessibilityLabel = gt`Requeue thread`;
+  const handleRequeue = () => {
+    if (!canTriggerRequeue || !props.onMailboxRequeue) return;
+    if (
+      nativePasteSubmit.isPending() ||
+      Boolean(appAtomRegistry.get(composerContextImportsAtom)[composerDraftKey])
+    ) {
+      return;
+    }
+    const draft = getComposerDraftSnapshot(composerDraftKey);
+    const liveQueuedEditAttachments =
+      queuedEdit === null ? [] : keptQueuedEditAttachments(queuedEdit.edit, draft.context);
+    if (
+      draft.text.trim().length > 0 ||
+      draft.attachments.length > 0 ||
+      liveQueuedEditAttachments.length > 0
+    ) {
+      return;
+    }
+    props.onMailboxRequeue();
+  };
 
   // A pending sheet presentation or focus restore has no composer left to act on.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the pending settings sheet presentation and focus restore on unmount
@@ -1154,7 +1200,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     minWidth:
                       compactEditor.isExpanded ||
                       stripAttachments.length > 0 ||
-                      compactControl !== null
+                      compactControl !== null ||
+                      showRequeueAction
                         ? 0
                         : INLINE_EDITOR_MIN_WIDTH,
                   },
@@ -1298,14 +1345,18 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   placeholderHint={editorPlaceholderHint}
                   onFocus={handleFocus}
                   onBlur={handleBlur}
-                  onSubmit={(alternate) =>
+                  onSubmit={(alternate) => {
+                    if (!alternate && canTriggerRequeue) {
+                      handleRequeue();
+                      return;
+                    }
                     void submitDraft(
                       alternate && sendPresentation.alternate !== null
                         ? sendPresentation.alternate
                         : undefined,
-                    )
-                  }
-                  submitTitle={sendPresentation.label}
+                    );
+                  }}
+                  submitTitle={canTriggerRequeue ? requeueLabel : sendPresentation.label}
                   alternateSubmitTitle={
                     sendPresentation.alternate === null
                       ? sendPresentation.label
@@ -1366,6 +1417,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   onStop={voiceInput.stop}
                   onCancel={voiceInput.cancel}
                 />
+                {requeueMode === "beside-primary" ? (
+                  <ComposerActionButton
+                    testID="mobile-composer-requeue-button"
+                    size={usesLargeControls ? "large" : "regular"}
+                    accessibilityLabel={requeueAccessibilityLabel}
+                    icon="arrow.uturn.forward"
+                    variant="secondary"
+                    disabled={requeueDisabled}
+                    onPress={handleRequeue}
+                  />
+                ) : null}
                 {showStopAction && !dictationOwnsSend ? (
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
@@ -1382,6 +1444,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     icon="play"
                     disabled={!props.canOperateThread || resumingQueue}
                     onPress={() => void handleResumeQueue()}
+                  />
+                ) : requeueMode === "primary-pill" || requeueMode === "primary-icon" ? (
+                  <ComposerActionButton
+                    testID="mobile-composer-requeue-button"
+                    size={usesLargeControls ? "large" : "regular"}
+                    accessibilityLabel={requeueAccessibilityLabel}
+                    label={requeueMode === "primary-pill" ? requeueLabel : undefined}
+                    icon="arrow.uturn.forward"
+                    variant="secondary"
+                    disabled={requeueDisabled}
+                    onPress={handleRequeue}
                   />
                 ) : (
                   <SendActionButton

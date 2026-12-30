@@ -3862,6 +3862,8 @@
       }
     ]
   ],
+  "67ce83f0ee22696e": "View name is required.",
+  "b3b880a0389e532e": ["A view named \"", ["name"], "\" already exists."],
   "7ac271fd763812bc": "Mensaje en cola",
   "45fefda8ed839d5d": "No se pudo sincronizar el hilo.",
   "da591440b6b0d949": "No se pudo cargar la actividad anterior.",
@@ -7907,7 +7909,10 @@
   "048a22fa4de22f96": "Actualiza la app de escritorio en esa máquina para actualizar este servidor.",
   "8df5e79b235d946a": ["Regenerando… (", ["count"], ")"],
   "d5c00487eb087c4c": ["Regenerar títulos (", ["count"], ")"],
+  "cf2eb95127c7b368": ["Pin (", ["count"], ")"],
   "b94750dcbef2bb4d": ["Desfijar (", ["count"], ")"],
+  "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
+  "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Aprobación pendiente",
   "1fa6718f54a57470": "Esperando respuesta",
   "058666c8064ee0d4": "Solicitud de invitado",
@@ -8000,8 +8005,10 @@
   "1c8202dc72ed807c": "Fijados",
   "3b9253caa570fffe": "Activos",
   "abfca5724188e907": "En curso",
+  "e32d28feb09481e9": "Not Settled",
   "738ac7479292dfc6": "Pospuestos",
   "663f4b255cfd45d7": "Resueltos",
+  "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "Cargando",
   "b655b62eded46c1a": "No se pudieron cargar los hilos anteriores. Reintentar",
   "08ff4b5e32bc46b8": "No hay proyectos que coincidan.",
@@ -8429,7 +8436,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitud de cambios", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "solicitud de cambios",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8438,7 +8449,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitudes de cambios", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "solicitudes de cambios",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -8696,6 +8711,8 @@
   "3c857a9759c68dc6": "Regenerando…",
   "a63790d180d14271": "Regenerar título",
   "9d28d58651b90271": "Marcar como no leído",
+  "8425c287b1df9471": "Unhide from view",
+  "d8ed5b80fa889283": "Hide from view",
   "37217296b2d03faf": "Mover a un proyecto…",
   "73b1134b02efda15": "Continuar en otra máquina…",
   "be9c6f9e4e9bd781": "Convertir en proyecto",
@@ -10902,6 +10919,10 @@
       "v": "v"
     }
   ],
+  "3a5baa23c2462401": "Requeued while working",
+  "8c537b18e725c397": ["Last sent: “", ["snippet"], "”"],
+  "13f87288ec17865c": "Jump back to the last message you sent",
+  "ed2667474af1fa4a": "Last message",
   "3237699bd13dd4bb": "Detener subagente",
   "075398ac562d74b0": "Desconectar la sesión del agente",
   "dc702d4d869058ac": ["No se pudo añadir ", ["name"]],
@@ -13674,7 +13695,17 @@
   "ec4bf0bce12d6b9c": "Vinculando...",
   "3e42814d5a07cf27": "Vincular",
   "2fa87a620c5db1e0": "Vincular pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " quiere fusionar en ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " quiere fusionar en ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "No se pudo guardar el acceso de los mantenedores",
   "0132728080519974": [
     "No se pudo copiar el enlace de la ",
@@ -15341,7 +15372,14 @@
   "90084d8fffa782d8": "Vinculada por ti",
   "d7ed527e069220cf": "Creada desde este hilo",
   "8f6d43742110dd63": "Vinculada por el agente",
-  "a3d03da7c8b9912e": ["vinculada", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "vinculada",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Encontrada en la pila",
   "edd5611a96a67013": "Descartada",
   "3d6039f3e56f6448": "Esperando el estado del host",
@@ -15374,10 +15412,24 @@
   "5f029a6440de2840": "Elementos vinculados no disponibles",
   "f4c3f09d10b451b3": "El entorno del hilo no está disponible.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " vinculada"], "other": [["count"], " vinculadas"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " vinculada"],
+        "other": [["count"], " vinculadas"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " abierta"], "other": [["count"], " abiertas"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " abierta"],
+        "other": [["count"], " abiertas"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Siguiendo: el agente se activa cuando terminan las comprobaciones, alguien comenta o la rama tiene conflictos",
   "15a560968264b0ed": "Abrir",
@@ -16070,7 +16122,16 @@
   "e05df18a60c4310e": "Política compartida",
   "1a242d5421628927": "Controla si el trabajo en segundo plano puede ejecutarse cuando vence un intervalo suscrito.",
   "77fdf9a4e5c0285d": "Actualiza en segundo plano el estado de las ramas remotas.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "segundo", "other": "segundos" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "segundo",
+        "other": "segundos"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalo de estado de los proveedores",
   "bae66b38e31db722": "Actualiza la disponibilidad, las versiones y el estado de autenticación de los proveedores. Las actualizaciones del catálogo de modelos siguen a las comprobaciones de actualización de proveedores.",
   "4105164e21ea3baf": "Monitor de energía del host",
@@ -18429,8 +18490,8 @@
   "e466d65f3252de93": ["No se pudo actualizar ", ["provider"]],
   "f3d22b20bb1626fd": "No se pudo iniciar el comando de actualización del proveedor.",
   "bf8dc75bfb03ff52": "No se pudo actualizar la instancia del proveedor",
-  "16cd2351d95d9dbc": "Este ajuste ya no existe en la versión de T3 Code que ejecuta este entorno.",
   "1e152e52e1854268": "Este entorno no admite este ajuste. Actualiza T3 Code en él.",
+  "16cd2351d95d9dbc": "Este ajuste ya no existe en la versión de T3 Code que ejecuta este entorno.",
   "169deb753849aaea": ["¿Quitar la instancia del proveedor ", ["provider"], "?"],
   "c7cbf68c5346e288": "No se pudo eliminar la instancia del proveedor",
   "e2b388715f77b641": "Proveedor eliminado, pero quedan archivos gestionados",
@@ -21784,6 +21845,40 @@
       "v": "v"
     }
   ],
+  "4b0fafe07373b407": "Edit view",
+  "7378c92b0b068105": "New view",
+  "255665ea0ebf8470": "e.g. Inbox, Reviews, Backend",
+  "4f1c7c845f25d813": "Modo buzón",
+  "01b7b4768d977681": "Separate",
+  "5562b0ce6bd24a2b": "Inherit from default",
+  "05283673f2b137f4": "Same as default",
+  "2d57a611a507cd8f": "Inherit setting",
+  "770c850eff75fc3e": "Working shelf",
+  "157ddcc1e44051c7": "Inline",
+  "7929f030d5ef0bef": "Hidden",
+  "9d8eba12feca7618": "Always at top",
+  "c359183f84c78645": "Drop to Working",
+  "f6f84be3efda754b": "Ignore pins",
+  "f755c7f20d37e3cd": "Save view",
+  "80b1d7500d3ac915": "Create view",
+  "cde774115d2907de": "Organize threads with custom project filters, mailbox triage, and shelf rules.",
+  "1e0661dab20da804": "Mailbox mode",
+  "bb750a65c2615cc3": "Queue threads waiting on you, auto-advance on send, and collapse read threads into Not Settled.",
+  "3a16e63273d7d383": "Projects",
+  "9eda62107551fc6d": "All projects",
+  "61ffd7ea8fcd93ff": "All projects (default)",
+  "8ed8255597c7c6d9": "No projects available yet.",
+  "d95ae29d42007dcd": "Leave unselected to include new threads from all projects automatically.",
+  "f68dcb9719f7540b": "Pins",
+  "051c299faaea96d1": "Groups",
+  "0e664591e303e30b": "Working threads",
+  "86994e44d6b6624f": "Pinned threads",
+  "aba29e77e52bca46": "Delete",
+  "900bd17266326baa": "Switch thread view",
+  "51e19fe1fdfae92f": ["Edit \"", ["name"], "\"…"],
+  "7bc9c77c73d05c0b": "New view…",
+  "899b9a3333310532": "Edit current view",
+  "76794da30548a51e": "Buzón",
   "bd552766bcbbe3b3": "App de escritorio",
   "d34613bf880c6c24": "Nada que actualizar",
   "9f1635a2f4fa4dad": [
@@ -23452,6 +23547,11 @@
   "d1f5354a78226035": "Este hilo está en su propia ventana",
   "8f854df0cff4fba4": "Traer de vuelta aquí",
   "42b160509203f90d": "Mostrar ventana",
+  "8991e5ac0e418396": "Mailbox view",
+  "355ae3c13dbc137e": "Thread view",
+  "fc754b1d66a7271c": "Current view",
+  "8a3b77f5ea3eb3f7": "Views",
+  "512c0fd8ae5f4b68": "Archived",
   "4e4aef4304d3d46b": "Volver a la ventana principal",
   "fdce7a834dd0dc4e": "Abrir en ventana independiente",
   "1fc9a5b50f2757e7": "No se pudo abrir la ventana del hilo",
@@ -23796,18 +23896,31 @@
   "a0a40e4f3b7652dd": ["Entradas del ", ["label"]],
   "6bfbb7478e35f0f6": "diccionario",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" a través de ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " a través de ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "No se pudieron insertar las instrucciones de la habilidad. Elige un archivo de habilidad local completo y legible.",
   "c626556267b04869": "No se envió el dictado. Guarda de forma segura o elimina las claves del borrador original y vuelve a enviarlo.",
   "215ec8bfe5df602c": "Aún se están insertando las instrucciones de la habilidad en este mensaje.",
   "3f03e263cdc77407": "Vuelve a enviar cuando aparezcan en el borrador.",
-  "1774ab1bf4f8947d": "Ancho de panel compartido",
-  "0a29678f5952bd2d": "derecho lateral panel diff cambios navegador redimensionar tamaño cada todos hilos",
   "b782e83d7a9d58a7": "Usa un mismo ancho para el panel derecho en todos los hilos. Si está desactivado, cada hilo conserva su propio ancho.",
   "73002d07c97d5cdf": "Restablecer el ancho de panel compartido al valor predeterminado",
   "7617d40445b3d64c": "Usar el mismo ancho del panel derecho en todos los hilos",
+  "1774ab1bf4f8947d": "Ancho de panel compartido",
+  "0a29678f5952bd2d": "derecho lateral panel diff cambios navegador redimensionar tamaño cada todos hilos",
   "ecc1823f3b7b99dc": ["Cuenta de ", ["label"], " para ", ["owner"], " en ", ["host"]],
   "371d90deafc56de4": ["Cuenta de ", ["label"], " para ", ["repository"], " en ", ["host"]],
   "54603e12d94d2b7d": ["Cuenta de ", ["label"], " · ", ["environment"]],
@@ -23821,11 +23934,21 @@
     " en la configuración de Control de versiones."
   ],
   "a21254b9f28477f8": ["Cuenta de ", ["label"], " para ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Predeterminada (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Predeterminada (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Predeterminada",
   "9074ac3bf0bf490a": [
     "Este inicio de sesión ya no está activo, así que ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " usa la cuenta predeterminada."
   ],
   "4e1b110c75783939": "Quitar anulación",

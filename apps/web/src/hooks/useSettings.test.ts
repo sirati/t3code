@@ -20,6 +20,7 @@ import {
   persistClientSettingsPatch,
   persistClientSettingsUpdate,
   prepareModelPreferencesPatch,
+  subscribeClientSettings,
 } from "./useSettings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 
@@ -109,6 +110,38 @@ describe("client settings hydration", () => {
     await hydration;
     await expect(persisted).resolves.toEqual({ ...savedSettings, wordWrap: false });
     expect(persistenceMocks.getClientSettings).toHaveBeenCalledOnce();
+  });
+
+  it("does not loop when a subscriber re-subscribes synchronously during notification", async () => {
+    let finishRead!: (settings: ClientSettings) => void;
+    persistenceMocks.getClientSettings.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishRead = resolve;
+        }),
+    );
+
+    let notifications = 0;
+    let unsubscribe = () => {};
+    const register = () => {
+      unsubscribe = subscribeClientSettings(() => {
+        notifications += 1;
+        unsubscribe();
+        register();
+      });
+    };
+    register();
+
+    try {
+      finishRead(savedSettings);
+      await ensureClientSettingsHydrated();
+      expect(notifications).toBe(1);
+
+      await persistClientSettingsPatch({ wordWrap: false });
+      expect(notifications).toBe(2);
+    } finally {
+      unsubscribe();
+    }
   });
 });
 

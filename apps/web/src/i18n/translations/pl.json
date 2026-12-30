@@ -4556,6 +4556,8 @@
       }
     ]
   ],
+  "67ce83f0ee22696e": "View name is required.",
+  "b3b880a0389e532e": ["A view named \"", ["name"], "\" already exists."],
   "7ac271fd763812bc": "Wiadomość w kolejce",
   "45fefda8ed839d5d": "Nie udało się zsynchronizować wątku.",
   "da591440b6b0d949": "Nie udało się wczytać wcześniejszej aktywności.",
@@ -8677,7 +8679,10 @@
   "048a22fa4de22f96": "Zaktualizuj aplikację desktopową na tym komputerze, aby zaktualizować ten serwer.",
   "8df5e79b235d946a": ["Ponowne generowanie… (", ["count"], ")"],
   "d5c00487eb087c4c": ["Wygeneruj ponownie tytuły (", ["count"], ")"],
+  "cf2eb95127c7b368": ["Pin (", ["count"], ")"],
   "b94750dcbef2bb4d": ["Odepnij (", ["count"], ")"],
+  "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
+  "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Oczekuje na zatwierdzenie",
   "1fa6718f54a57470": "Oczekuje na dane",
   "058666c8064ee0d4": "Prośba gościa",
@@ -8776,8 +8781,10 @@
   "1c8202dc72ed807c": "Przypięte",
   "3b9253caa570fffe": "Aktywne",
   "abfca5724188e907": "Pracujące",
+  "e32d28feb09481e9": "Not Settled",
   "738ac7479292dfc6": "Uśpione",
   "663f4b255cfd45d7": "Dokończone",
+  "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "Wczytywanie",
   "b655b62eded46c1a": "Nie udało się wczytać starszych wątków. Ponów",
   "08ff4b5e32bc46b8": "Brak pasujących projektów.",
@@ -9327,7 +9334,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesty", "mr": "merge requesty", "other": "pull requesty" }
+            {
+              "cr": "change requesty",
+              "mr": "merge requesty",
+              "other": "pull requesty"
+            }
           ]
         ],
         "many": [
@@ -9336,7 +9347,11 @@
           [
             "term",
             "select",
-            { "cr": "change requestów", "mr": "merge requestów", "other": "pull requestów" }
+            {
+              "cr": "change requestów",
+              "mr": "merge requestów",
+              "other": "pull requestów"
+            }
           ]
         ],
         "one": [
@@ -9345,7 +9360,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -9354,7 +9373,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesta", "mr": "merge requesta", "other": "pull requesta" }
+            {
+              "cr": "change requesta",
+              "mr": "merge requesta",
+              "other": "pull requesta"
+            }
           ]
         ]
       }
@@ -9620,6 +9643,8 @@
   "3c857a9759c68dc6": "Ponowne generowanie…",
   "a63790d180d14271": "Wygeneruj ponownie tytuł",
   "9d28d58651b90271": "Oznacz jako nieprzeczytane",
+  "8425c287b1df9471": "Unhide from view",
+  "d8ed5b80fa889283": "Hide from view",
   "37217296b2d03faf": "Przenieś do projektu…",
   "73b1134b02efda15": "Kontynuuj na innym komputerze…",
   "be9c6f9e4e9bd781": "Przekształć w projekt",
@@ -11930,6 +11955,10 @@
       "v": "v"
     }
   ],
+  "3a5baa23c2462401": "Requeued while working",
+  "8c537b18e725c397": ["Last sent: “", ["snippet"], "”"],
+  "13f87288ec17865c": "Jump back to the last message you sent",
+  "ed2667474af1fa4a": "Last message",
   "3237699bd13dd4bb": "Zatrzymaj subagenta",
   "075398ac562d74b0": "Rozłącz sesję agenta",
   "dc702d4d869058ac": ["Nie udało się dodać ", ["name"]],
@@ -14822,7 +14851,17 @@
   "ec4bf0bce12d6b9c": "Podlinkowywanie...",
   "3e42814d5a07cf27": "Podlinkuj",
   "2fa87a620c5db1e0": "Podlinkuj pull requesta",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " chce scalić do ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " chce scalić do ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Nie udało się zapisać dostępu opiekuna",
   "0132728080519974": [
     "Nie udało się skopiować linku do ",
@@ -16687,7 +16726,14 @@
   "90084d8fffa782d8": "Powiązane przez Ciebie",
   "d7ed527e069220cf": "Utworzone z tego wątku",
   "8f6d43742110dd63": "Powiązane przez agenta",
-  "a3d03da7c8b9912e": ["powiązano", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "powiązano",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Znalezione w stacku",
   "edd5611a96a67013": "Odrzucone",
   "3d6039f3e56f6448": "Oczekiwanie na stan hosta",
@@ -17466,7 +17512,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -19909,8 +19960,8 @@
   "e466d65f3252de93": ["Nie udało się zaktualizować ", ["provider"]],
   "f3d22b20bb1626fd": "Nie udało się uruchomić polecenia aktualizacji dostawcy.",
   "bf8dc75bfb03ff52": "Nie udało się zaktualizować instancji dostawcy",
-  "16cd2351d95d9dbc": "To ustawienie nie istnieje już w wersji T3 Code działającej w tym środowisku.",
   "1e152e52e1854268": "To środowisko nie obsługuje tego ustawienia. Zaktualizuj na nim T3 Code.",
+  "16cd2351d95d9dbc": "To ustawienie nie istnieje już w wersji T3 Code działającej w tym środowisku.",
   "169deb753849aaea": ["Usunąć instancję dostawcy ", ["provider"], "?"],
   "c7cbf68c5346e288": "Nie udało się usunąć instancji dostawcy",
   "e2b388715f77b641": "Dostawca usunięty, ale zarządzane pliki pozostały",
@@ -23429,6 +23480,40 @@
       "v": "v"
     }
   ],
+  "4b0fafe07373b407": "Edit view",
+  "7378c92b0b068105": "New view",
+  "255665ea0ebf8470": "e.g. Inbox, Reviews, Backend",
+  "4f1c7c845f25d813": "Tryb skrzynki",
+  "01b7b4768d977681": "Separate",
+  "5562b0ce6bd24a2b": "Inherit from default",
+  "05283673f2b137f4": "Same as default",
+  "2d57a611a507cd8f": "Inherit setting",
+  "770c850eff75fc3e": "Working shelf",
+  "157ddcc1e44051c7": "Inline",
+  "7929f030d5ef0bef": "Hidden",
+  "9d8eba12feca7618": "Always at top",
+  "c359183f84c78645": "Drop to Working",
+  "f6f84be3efda754b": "Ignore pins",
+  "f755c7f20d37e3cd": "Save view",
+  "80b1d7500d3ac915": "Create view",
+  "cde774115d2907de": "Organize threads with custom project filters, mailbox triage, and shelf rules.",
+  "1e0661dab20da804": "Mailbox mode",
+  "bb750a65c2615cc3": "Queue threads waiting on you, auto-advance on send, and collapse read threads into Not Settled.",
+  "3a16e63273d7d383": "Projects",
+  "9eda62107551fc6d": "All projects",
+  "61ffd7ea8fcd93ff": "All projects (default)",
+  "8ed8255597c7c6d9": "No projects available yet.",
+  "d95ae29d42007dcd": "Leave unselected to include new threads from all projects automatically.",
+  "f68dcb9719f7540b": "Pins",
+  "051c299faaea96d1": "Groups",
+  "0e664591e303e30b": "Working threads",
+  "86994e44d6b6624f": "Pinned threads",
+  "aba29e77e52bca46": "Delete",
+  "900bd17266326baa": "Switch thread view",
+  "51e19fe1fdfae92f": ["Edit \"", ["name"], "\"…"],
+  "7bc9c77c73d05c0b": "New view…",
+  "899b9a3333310532": "Edit current view",
+  "76794da30548a51e": "Skrzynka",
   "bd552766bcbbe3b3": "Aplikacja desktopowa",
   "d34613bf880c6c24": "Nic do zaktualizowania",
   "9f1635a2f4fa4dad": [
@@ -25150,6 +25235,11 @@
   "d1f5354a78226035": "Ten wątek jest w osobnym oknie",
   "8f854df0cff4fba4": "Przywróć tutaj",
   "42b160509203f90d": "Pokaż okno",
+  "8991e5ac0e418396": "Mailbox view",
+  "355ae3c13dbc137e": "Thread view",
+  "fc754b1d66a7271c": "Current view",
+  "8a3b77f5ea3eb3f7": "Views",
+  "512c0fd8ae5f4b68": "Archived",
   "4e4aef4304d3d46b": "Wróć do głównego okna",
   "fdce7a834dd0dc4e": "Otwórz w osobnym oknie",
   "1fc9a5b50f2757e7": "Nie udało się otworzyć okna wątku",
@@ -25513,18 +25603,31 @@
   "a0a40e4f3b7652dd": [["label"], ": wpisy"],
   "6bfbb7478e35f0f6": "słownik",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" przez ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " przez ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Nie udało się wstawić instrukcji umiejętności. Wybierz kompletny, czytelny lokalny plik umiejętności.",
   "c626556267b04869": "Nie wysłano podyktowanej wiadomości. Zabezpiecz lub usuń klucze w pierwotnej wersji roboczej i wyślij ponownie.",
   "215ec8bfe5df602c": "Nadal trwa wstawianie instrukcji umiejętności do tej wiadomości.",
   "3f03e263cdc77407": "Wyślij ponownie, gdy pojawią się w wersji roboczej.",
-  "1774ab1bf4f8947d": "Wspólna szerokość panelu",
-  "0a29678f5952bd2d": "prawy boczny panel diff zmiany przeglądarka zmiana rozmiaru rozmiar każdy wszystkie wątki",
   "b782e83d7a9d58a7": "Używaj jednej szerokości prawego panelu w każdym wątku. Po wyłączeniu każdy wątek zachowuje własną szerokość.",
   "73002d07c97d5cdf": "Przywróć domyślną wspólną szerokość panelu",
   "7617d40445b3d64c": "Używaj tej samej szerokości prawego panelu w każdym wątku",
+  "1774ab1bf4f8947d": "Wspólna szerokość panelu",
+  "0a29678f5952bd2d": "prawy boczny panel diff zmiany przeglądarka zmiana rozmiaru rozmiar każdy wszystkie wątki",
   "ecc1823f3b7b99dc": ["Konto ", ["label"], " dla ", ["owner"], " na ", ["host"]],
   "371d90deafc56de4": ["Konto ", ["label"], " dla ", ["repository"], " na ", ["host"]],
   "54603e12d94d2b7d": ["Konto ", ["label"], " · ", ["environment"]],
@@ -25538,11 +25641,21 @@
     " w ustawieniach Kontroli wersji."
   ],
   "a21254b9f28477f8": ["Konto ", ["label"], " dla ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Domyślne (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Domyślne (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Domyślne",
   "9074ac3bf0bf490a": [
     "Ten login nie jest już zalogowany, więc ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " używa konta domyślnego."
   ],
   "4e1b110c75783939": "Usuń nadpisanie",

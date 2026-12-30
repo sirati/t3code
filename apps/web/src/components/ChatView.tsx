@@ -106,7 +106,7 @@ import {
   type ResponseContextRecord,
   type ChatFileAttachment,
   type EnvironmentId,
-  type MessageId,
+  MessageId,
   type ModelSelection,
   type PreviewAnnotationPayload,
   ProviderInstanceId,
@@ -428,6 +428,12 @@ import { useProactivePanels } from "../hooks/useProactivePanels";
 import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEntries";
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
+import {
+  findLastUserMessageAnchor,
+  mailboxWorkingRequeueBannerItem,
+} from "./chat/MailboxWorkingReminderBanner";
+import { findMailboxWorkingRequeueReminder } from "@t3tools/client-runtime/state/thread-list";
+import { useThreadViews } from "../hooks/useThreadViews";
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
@@ -808,6 +814,7 @@ export default function ChatView(props: ChatViewProps) {
     return ids;
   })();
   const settings = useEnvironmentSettings(environmentId);
+  const { mailboxQueueDeferrals } = useThreadViews();
   const clientSettingsHydrated = useClientSettingsHydrated();
   const timestampFormat = settings.timestampFormat;
   const navigate = useNavigate();
@@ -1068,6 +1075,9 @@ export default function ChatView(props: ChatViewProps) {
       )
     : undefined;
   const isServerThread = serverThread !== null;
+  const activeWorkingRequeueReminder = isServerThread
+    ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, routeThreadKey)
+    : null;
   const serverThreadProviders = serverThread
     ? (providersByEnvironment.get(serverThread.environmentId) ?? [])
     : [];
@@ -3197,6 +3207,14 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+  const handleJumpToMailboxWorkingReminderStable = useStableCallback(() => {
+    if (activeWorkingRequeueReminder === null) return;
+    turnNavigationRef.current?.scrollToMessage?.(
+      activeWorkingRequeueReminder.anchorMessageId
+        ? MessageId.make(activeWorkingRequeueReminder.anchorMessageId)
+        : null,
+    );
+  });
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
     const fallbackSelection = draftFallback?.selection;
@@ -3267,9 +3285,20 @@ export default function ChatView(props: ChatViewProps) {
           ),
         ]
       : [];
+    const mailboxWorkingReminderItems: ComposerBannerStackItem[] =
+      activeWorkingRequeueReminder !== null
+        ? [
+            mailboxWorkingRequeueBannerItem({
+              reminder: activeWorkingRequeueReminder,
+              onJumpToMessage: handleJumpToMailboxWorkingReminderStable,
+              m: messages,
+            }),
+          ]
+        : [];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
+        ...mailboxWorkingReminderItems,
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
@@ -3283,6 +3312,7 @@ export default function ChatView(props: ChatViewProps) {
     }
     return [
       ...feedbackBannerItems,
+      ...mailboxWorkingReminderItems,
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
@@ -4526,6 +4556,13 @@ export default function ChatView(props: ChatViewProps) {
                                 activeThread={activeThread}
                                 activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}
                                 readPromptHistory={readPromptHistoryStable}
+                                readLastUserMessageForMailbox={() =>
+                                  findLastUserMessageAnchor({
+                                    optimisticUserMessages,
+                                    visibleTurnItems: serverVisibleTurnItems,
+                                    projectionMessages: serverProjection?.messages,
+                                  })
+                                }
                                 forceExpandedOnMobile={
                                   forceExpandedMobileComposer && isDraftHeroState
                                 }

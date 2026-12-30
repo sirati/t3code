@@ -382,6 +382,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     unsnooze: rowAction(sent.unsnooze),
     pin: rowAction(sent.pin),
     unpin: rowAction(sent.unpin),
+    visit: rowAction(sent.visit),
+    startTurn: rowAction(sent.startTurn),
+    respondToApproval: rowAction(sent.respondToApproval),
+    respondToUserInput: rowAction(sent.respondToUserInput),
+    dismissUserInput: rowAction(sent.dismissUserInput),
+    resolveGuestMessage: rowAction(sent.resolveGuestMessage),
   };
   const optimistic = createOptimisticThreadLifecycle(runtime, snapshotAtom);
   /**
@@ -504,6 +510,24 @@ export function createThreadEnvironmentAtoms<R, E>(
     setModelSelection: optimistic.wrap(
       commands.setModelSelection,
       ThreadShellUpdates.setModelSelection,
+    ),
+    visit: optimistic.wrap(commands.visit, ThreadShellUpdates.visit),
+    startTurn: optimistic.wrap(commands.startTurn, ThreadShellUpdates.startTurn),
+    respondToApproval: optimistic.wrap(
+      commands.respondToApproval,
+      ThreadShellUpdates.respondToApproval,
+    ),
+    respondToUserInput: optimistic.wrap(
+      commands.respondToUserInput,
+      ThreadShellUpdates.respondToUserInput,
+    ),
+    dismissUserInput: optimistic.wrap(
+      commands.dismissUserInput,
+      ThreadShellUpdates.dismissUserInput,
+    ),
+    resolveGuestMessage: optimistic.wrap(
+      commands.resolveGuestMessage,
+      ThreadShellUpdates.resolveGuestMessage,
     ),
     markUnread: early(commands.markUnread, () => ThreadShellUpdates.markUnread),
     setGroup: early(commands.setGroup, ThreadShellUpdates.setGroup),

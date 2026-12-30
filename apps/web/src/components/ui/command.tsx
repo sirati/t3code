@@ -273,8 +273,12 @@ function CommandCollection({ ...props }: React.ComponentProps<typeof Autocomplet
 function CommandItem({
   className,
   active,
+  dimmed,
   ...props
-}: React.ComponentProps<typeof AutocompleteItem> & { active?: boolean }) {
+}: React.ComponentProps<typeof AutocompleteItem> & {
+  active?: boolean;
+  dimmed?: boolean | undefined;
+}) {
   return (
     <AutocompleteItem
       className={cn(
@@ -285,6 +289,8 @@ function CommandItem({
           "cursor-pointer hover:bg-transparent hover:text-inherit data-highlighted:bg-transparent data-highlighted:text-inherit data-selected:bg-transparent data-selected:text-inherit [&[data-highlighted][data-selected]]:bg-transparent [&[data-highlighted][data-selected]]:text-inherit",
         active &&
           "bg-accent! text-accent-foreground! dark:not-forced-colors:bg-foreground/8! dark:not-forced-colors:text-foreground!",
+        dimmed &&
+          (active ? "opacity-75 text-muted-foreground" : "opacity-50 text-muted-foreground"),
         className,
       )}
       data-active={active || undefined}

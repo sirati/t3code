@@ -73,16 +73,17 @@ type Pinnable = Grouped & {
 
 const NO_PIN_TARGETS: readonly never[] = [];
 
-/** Pinning promotes snoozed and settled threads, so those group headings do not offer it. */
+/** Pinning promotes snoozed, settled, and hidden threads, so those group headings do not offer it. */
 export function threadGroupPinnable(section: ThreadListSection) {
-  return section !== "snoozed" && section !== "settled";
+  return section !== "snoozed" && section !== "settled" && section !== "hidden";
 }
 
 /** Every unarchived pinned thread, by group. */
-export function pinnedThreadsByGroup<T extends Pinnable>(threads: readonly T[]) {
-  return threadGroups(
-    threads.filter((thread) => thread.archivedAt === null && thread.pinnedAt != null),
-  );
+export function pinnedThreadsByGroup<T extends Pinnable>(
+  threads: readonly T[],
+  isPinned: (thread: T) => boolean = (thread) => thread.pinnedAt != null,
+) {
+  return threadGroups(threads.filter((thread) => thread.archivedAt === null && isPinned(thread)));
 }
 
 /**
@@ -245,9 +246,12 @@ export function threadGroupPullRequestCount(members: readonly GroupMember[]) {
   return keys.size;
 }
 
-// Snoozed and Settled hold threads set aside, so their groups start collapsed.
+// Parked shelves hold threads set aside, so their groups start collapsed.
 const threadGroupStartsCollapsed = (section: ThreadListSection) =>
-  section === "snoozed" || section === "settled";
+  section === "snoozed" ||
+  section === "settled" ||
+  section === "notSettled" ||
+  section === "hidden";
 
 // A saved key is a group toggled away from how its section starts. Pinned and Active cannot
 // list the same group together, so sharing the bare group id preserves the state across
@@ -291,7 +295,7 @@ type Listed = Grouped & {
  * The groups a thread can join: one per id among the unarchived `threads`, by name. A group
  * whose members have all settled is left out; reopen it to add threads again.
  */
-function listedThreadGroups(threads: readonly Listed[]): ThreadGroup[] {
+export function listedThreadGroups(threads: readonly Listed[]): ThreadGroup[] {
   // A member that joined from an older client may lack the icon.
   return [...threadGroups(threads.filter((thread) => thread.archivedAt === null)).values()]
     .filter((members) => members.some((thread) => thread.settledOverride !== "settled"))

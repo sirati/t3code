@@ -26,6 +26,7 @@ import {
 } from "../../lib/assistantCitationNavigation";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { cn } from "~/lib/utils";
+import type { CitationDictationTargetConfig } from "~/lib/dictationCitation";
 import { ContextChip, ContextChipAction, ContextChipLabel } from "../ContextChip";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import {
@@ -228,6 +229,7 @@ export function AssistantCitationChip({
     open: boolean;
     sourceAnchor?: AssistantCitationSourceAnchor | undefined;
     speechTarget?: AssistantCitationSpeechTarget | undefined;
+    dictationTarget?: CitationDictationTargetConfig | undefined;
     onOpenChange: (open: boolean) => void;
     onCancel?: () => void;
     onSave: (comment: string) => boolean;
@@ -265,15 +267,19 @@ export function AssistantCitationChip({
   // Closing unmounts the editor, which would discard its dictation, so it stays open until that lands.
   const settleDraftOnClose = (reason: string): boolean => {
     if (reason === "escape-key") {
+      if (editorRef.current?.cancelPendingDictationSend()) return false;
       if (editorRef.current?.confirmDiscard()) return false;
       editorRef.current?.cancelDictation();
       return settleDraft(reason);
     }
+    if (editorRef.current?.isWaitingForDictation()) return false;
     const finishing = editorRef.current?.finish((comment) => {
       draftCommentRef.current = comment;
       if (settleDraft(reason)) commentEditor?.onOpenChange(false);
     });
-    return !finishing && settleDraft(reason);
+    if (finishing) return false;
+    editorRef.current?.markDictationSaved();
+    return settleDraft(reason);
   };
   // The timeline virtualizes rows, so a vanished source is routine; the user may still be typing.
   const onSourceUnavailable = useEffectEvent(() => {
@@ -339,6 +345,15 @@ export function AssistantCitationChip({
         <Popover
           open={commentEditor.open && !voiceSetupOpen}
           onOpenChange={(open, eventDetails) => {
+            if (
+              !open &&
+              eventDetails.reason === "outside-press" &&
+              eventDetails.event.target instanceof Element &&
+              eventDetails.event.target.closest("[data-dictation-indicators]") !== null
+            ) {
+              eventDetails.cancel();
+              return;
+            }
             if (!open && !settleDraftOnClose(eventDetails.reason)) {
               eventDetails.cancel();
               return;
@@ -415,6 +430,7 @@ export function AssistantCitationChip({
                 inputRef={commentInputRef}
                 editorRef={editorRef}
                 speechTarget={commentEditor.speechTarget}
+                dictationTarget={commentEditor.dictationTarget}
                 onVoiceSetupOpenChange={setVoiceSetupOpen}
                 onDraftChange={(comment) => {
                   draftCommentRef.current = comment;

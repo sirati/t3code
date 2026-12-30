@@ -2,6 +2,7 @@ import {
   ORCHESTRATION_PROTOCOL_HEADER,
   T3_BULK_COMPRESSION_HEADER,
   T3_BULK_PRIORITY_HEADER,
+  T3_RPC_LANE_HEADER,
   T3_TRANSPORT_CLASS_HEADER,
 } from "@t3tools/contracts";
 
@@ -21,6 +22,7 @@ export const browserApiCorsAllowedHeaders = [
   T3_TRANSPORT_CLASS_HEADER,
   T3_BULK_PRIORITY_HEADER,
   T3_BULK_COMPRESSION_HEADER,
+  T3_RPC_LANE_HEADER,
 ] as const;
 export const browserApiCorsExposedHeaders = [
   "etag",

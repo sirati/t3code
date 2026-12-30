@@ -666,12 +666,12 @@ const make = Effect.gen(function* () {
                   lastConnectedAt,
                 }),
               ),
+              Effect.andThen(loadActiveSession(sessionId)),
+              Effect.flatMap((session) =>
+                Option.isSome(session) ? emitUpsert(session.value) : Effect.void,
+              ),
             )
           : Effect.void,
-      ),
-      Effect.flatMap(() => loadActiveSession(sessionId)),
-      Effect.flatMap((session) =>
-        Option.isSome(session) ? emitUpsert(session.value) : Effect.void,
       ),
       Effect.catchCause((cause) =>
         Effect.logError("Failed to publish connected-session auth update.").pipe(
@@ -685,19 +685,25 @@ const make = Effect.gen(function* () {
     );
 
   const markDisconnected: SessionStore["Service"]["markDisconnected"] = (sessionId) =>
-    Ref.update(connectedSessionsRef, (current) => {
+    Ref.modify(connectedSessionsRef, (current) => {
       const next = new Map(current);
-      const remaining = (next.get(sessionId) ?? 0) - 1;
+      const previous = next.get(sessionId) ?? 0;
+      const remaining = previous - 1;
       if (remaining > 0) {
         next.set(sessionId, remaining);
       } else {
         next.delete(sessionId);
       }
-      return next;
+      return [previous === 1, next] as const;
     }).pipe(
-      Effect.flatMap(() => loadActiveSession(sessionId)),
-      Effect.flatMap((session) =>
-        Option.isSome(session) ? emitUpsert(session.value) : emitRemoved(sessionId),
+      Effect.flatMap((becameDisconnected) =>
+        becameDisconnected
+          ? loadActiveSession(sessionId).pipe(
+              Effect.flatMap((session) =>
+                Option.isSome(session) ? emitUpsert(session.value) : emitRemoved(sessionId),
+              ),
+            )
+          : Effect.void,
       ),
       Effect.catchCause((cause) =>
         Effect.logError("Failed to publish disconnected-session auth update.").pipe(

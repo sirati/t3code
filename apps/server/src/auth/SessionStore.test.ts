@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -578,5 +579,45 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
         expect(revokedClientWebSocket.revokedAt.epochMilliseconds).toBeGreaterThanOrEqual(0);
       }
     }).pipe(Effect.provide(layerSessionStore())),
+  );
+
+  it.effect("emits connectivity changes only on 0->1 and 1->0 transitions", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const client = yield* sessions.issue({
+        subject: "one-time-token",
+        scopes: ["orchestration:read"],
+        client: { label: "Multi-stream QUIC client", deviceType: "desktop" },
+      });
+
+      const observed: Array<boolean> = [];
+      const collector = yield* sessions.streamChanges.pipe(
+        Stream.filter(
+          (event): event is Extract<typeof event, { type: "clientUpserted" }> =>
+            event.type === "clientUpserted" && event.clientSession.sessionId === client.sessionId,
+        ),
+        Stream.map((event) => event.clientSession.connected),
+        Stream.take(2),
+        Stream.runForEach((connected) =>
+          Effect.sync(() => {
+            observed.push(connected);
+          }),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+
+      // Multiple concurrent QUIC streams increment refcount without emitting redundant upserts.
+      yield* sessions.markConnected(client.sessionId);
+      yield* sessions.markConnected(client.sessionId);
+      yield* sessions.markConnected(client.sessionId);
+      yield* sessions.markDisconnected(client.sessionId);
+      yield* sessions.markDisconnected(client.sessionId);
+      // Final 1->0 transition emits disconnected.
+      yield* sessions.markDisconnected(client.sessionId);
+
+      yield* Fiber.join(collector);
+      expect(observed).toEqual([true, false]);
+    }).pipe(Effect.scoped, Effect.provide(layerSessionStore())),
   );
 });

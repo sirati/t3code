@@ -172,3 +172,6 @@ export const QUIC_GET_TUNNEL_STATUSES_CHANNEL = "desktop:quic-get-tunnel-statuse
 export const QUIC_MIGRATE_TUNNELS_CHANNEL = "desktop:quic-migrate-tunnels";
 export const QUIC_SET_REDUNDANCY_MODE_CHANNEL = "desktop:quic-set-redundancy-mode";
 export const QUIC_SET_DISABLED_CLASSES_CHANNEL = "desktop:quic-set-disabled-classes";
+export const QUIC_OPEN_RPC_STREAM_CHANNEL = "desktop:quic-open-rpc-stream";
+export const QUIC_CLOSE_RPC_STREAM_CHANNEL = "desktop:quic-close-rpc-stream";
+export const QUIC_RPC_STREAM_EVENT_CHANNEL = "desktop:quic-rpc-stream-event";

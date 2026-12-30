@@ -64,14 +64,8 @@ import {
 import * as ConnectionStorage from "./storage";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 import { clientPresentationMetadata } from "./clientMetadata";
-import {
-  canonicalQuicPinKey,
-  createDesktopQuicTunnelGateway,
-  type DesktopQuicGatewayDependencies,
-} from "./quicPlatform";
+import { createDesktopQuicRpcTransport, createDesktopQuicTunnelGateway } from "./quicPlatform";
 import { translatableDetail } from "@t3tools/client-runtime/errors";
-
-export { canonicalQuicPinKey, createDesktopQuicTunnelGateway, type DesktopQuicGatewayDependencies };
 
 function currentNetworkStatus(): "unknown" | "offline" | "online" {
   if (typeof navigator === "undefined") {
@@ -525,15 +519,14 @@ const layerCapabilities = Layer.effectContext(
       }),
     });
 
-    const quicGateway = createDesktopQuicTunnelGateway();
-
     return Context.make(ClientCapabilities.CloudSession, cloudSession).pipe(
       Context.add(ClientCapabilities.AnalyticsDevice, analyticsDevice),
       Context.add(ClientCapabilities.PrimaryEnvironmentAuth, primaryAuth),
       Context.add(ClientCapabilities.RelayDeviceIdentity, identity),
       Context.add(ClientCapabilities.ClientPresentation, presentation),
       Context.add(ClientCapabilities.SshEnvironmentGateway, ssh),
-      Context.add(ClientCapabilities.QuicTunnelGateway, quicGateway),
+      Context.add(ClientCapabilities.QuicTunnelGateway, createDesktopQuicTunnelGateway()),
+      Context.add(ClientCapabilities.QuicRpcTransport, createDesktopQuicRpcTransport()),
     );
   }),
 );

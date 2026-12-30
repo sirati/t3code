@@ -8,6 +8,7 @@ import {
 } from "./environment.ts";
 import { AuthClientPresentationMetadata, ServerAuthDescriptor } from "./auth.ts";
 import {
+  EnvironmentThemeId,
   ForwardCompatibleArray,
   IsoDateTime,
   NonNegativeInt,
@@ -44,6 +45,7 @@ import {
   decodeSparseServerSettings,
 } from "./settings.ts";
 import { DesktopUpdateChannelSchema } from "./ipc.ts";
+import { ServerLifecycleStreamForkCacheMissEvent } from "./forkCacheMonitor.ts";
 
 const KeybindingsMalformedConfigIssue = Schema.Struct({
   kind: Schema.Literal("keybindings.malformed-config"),
@@ -1038,11 +1040,7 @@ export const EnvironmentThemeColor = Schema.String.check(
 );
 export type EnvironmentThemeColor = typeof EnvironmentThemeColor.Type;
 
-/** Reserve appearance keywords so published themes cannot replace stock preferences. */
-export const EnvironmentThemeId = Schema.String.check(
-  Schema.isPattern(/^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$/),
-);
-export type EnvironmentThemeId = typeof EnvironmentThemeId.Type;
+export { EnvironmentThemeId };
 
 const EnvironmentThemeColors = Schema.Record(
   Schema.String.check(Schema.isPattern(/^[a-zA-Z][a-zA-Z0-9]{0,63}$/)),
@@ -1625,6 +1623,7 @@ export const ServerLifecycleStreamEvent = Schema.Union([
   ServerLifecycleStreamWelcomeEvent,
   ServerLifecycleStreamReadyEvent,
   ServerLifecycleStreamLegacyThreadMigrationEvent,
+  ServerLifecycleStreamForkCacheMissEvent,
 ]);
 export type ServerLifecycleStreamEvent = typeof ServerLifecycleStreamEvent.Type;
 

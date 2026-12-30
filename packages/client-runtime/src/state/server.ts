@@ -1362,6 +1362,16 @@ export function createServerEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:server:legacy-thread-migration:${environmentId}`),
     ),
   );
+  const forkCacheMissFamily = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) =>
+      mapLifecycleResult(get(lifecycleStateFamily(environmentId)), (state) =>
+        Option.getOrNull(state.forkCacheMiss),
+      ),
+    ).pipe(
+      Atom.withEquality(Equal.equals),
+      Atom.withLabel(`environment-data:server:fork-cache-miss:${environmentId}`),
+    ),
+  );
   const databaseStorage = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
     label: "environment-data:server:database-storage",
     tag: WS_METHODS.serverGetDatabaseStorage,
@@ -1442,6 +1452,10 @@ export function createServerEnvironmentAtoms<R, E>(
     readonly environmentId: EnvironmentId;
     readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerLifecycle>;
   }) => legacyThreadMigrationFamily(target.environmentId);
+  const forkCacheMiss = (target: {
+    readonly environmentId: EnvironmentId;
+    readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerLifecycle>;
+  }) => forkCacheMissFamily(target.environmentId);
   const updateSettings = createEnvironmentRpcCommand(runtime, {
     label: "environment-data:server:update-settings",
     tag: WS_METHODS.serverUpdateSettings,
@@ -1844,6 +1858,7 @@ export function createServerEnvironmentAtoms<R, E>(
     welcome,
     updateOutcome,
     legacyThreadMigration,
+    forkCacheMiss,
     consumeResetCredit: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:consume-reset-credit",
       tag: WS_METHODS.providerConsumeResetCredit,

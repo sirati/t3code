@@ -9,6 +9,8 @@ import {
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
   EnvironmentId,
+  EmergencyAckResult,
+  EmergencyStatus,
   EventId,
   IsoDateTime,
   MessageId,
@@ -69,6 +71,9 @@ import {
   ProjectEnrichmentService,
 } from "../project/ProjectEnrichmentService.ts";
 import * as OrchestrationHttp from "./http.ts";
+import * as EmergencyService from "./EmergencyService.ts";
+import * as GpuSwitchClient from "./GpuSwitchClient.ts";
+import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
 import * as ProxyLimitRecoveryWire from "./ProxyLimitRecoveryWire.ts";
 import { OrchestratorProjectionError } from "./Orchestrator.ts";
 import { EventSinkV2 } from "./EventSink.ts";
@@ -87,6 +92,8 @@ class TranscriptTestApi extends HttpApi.make("environment").add(
   EnvironmentHttpApi.groups.orchestration,
 ) {}
 const decodeReceipt = Schema.decodeUnknownEffect(OrchestratorMcpThreadSendResult);
+const decodeEmergencyStatus = Schema.decodeUnknownEffect(EmergencyStatus);
+const decodeEmergencyAck = Schema.decodeUnknownEffect(EmergencyAckResult);
 const decodeThreadTitle = Schema.decodeUnknownEffect(ThreadTitleInfo);
 const decodeTranscript = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ThreadTranscript),
@@ -179,14 +186,27 @@ const serveOrchestrationHttp = (
       }),
       { runEffectWorker: false },
     );
+    const settingsLayer = ServerSettings.layerTest({});
+    const threadManagementLayer = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mergeAll(runtime, CommandReceiptStore.layer, settingsLayer)),
+    );
+    const emergencyLayer = EmergencyService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          runtime,
+          settingsLayer,
+          threadManagementLayer,
+          CliproxyRecovery.layer,
+          GpuSwitchClient.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    );
     const services = yield* Layer.build(
       Layer.mergeAll(
         runtime,
-        ThreadManagementService.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(runtime, CommandReceiptStore.layer, ServerSettings.layerTest({})),
-          ),
-        ),
+        threadManagementLayer,
+        emergencyLayer,
         OrchestrationEventStore.layer,
         ProjectStore.layer,
       ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
@@ -2221,4 +2241,113 @@ it.effect(
       expect(start.detached).toBe(true);
       expect(start.items[0]?.sourceItemId).toBe("item:compat:u");
     }),
+);
+
+it.effect("enforces auth scopes and handles lifecycle for emergency HTTP endpoints", () =>
+  Effect.gen(function* () {
+    let grant: boolean | "notify" | "read-title" = false;
+    const { handler } = yield* serveOrchestrationHttp(() => grant);
+
+    const postTrigger = (threadId: ThreadId, payload: Record<string, unknown>) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${threadId}/emergency`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        ),
+      );
+    const postAck = (emergencyId: string, payload: Record<string, unknown> = {}) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/emergency/${emergencyId}/ack`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        ),
+      );
+    const getStatus = (emergencyId: string) =>
+      Effect.promise(() =>
+        handler(new Request(`http://localhost/api/orchestration/emergency/${emergencyId}`)),
+      );
+
+    const triggerBody = {
+      emergencyId: "emg-http-1",
+      source: "gpu-switch",
+      reason: "watchdog_alert",
+      message: "GPU job stalled",
+    };
+
+    // Empty scope rejected on all 3 endpoints.
+    expect((yield* postTrigger(thread.id, triggerBody)).status).toBe(403);
+    expect((yield* postAck("emg-http-1")).status).toBe(403);
+    expect((yield* getStatus("emg-http-1")).status).toBe(403);
+
+    // orchestration:read rejected on POST endpoints, allowed on GET (404 for unknown).
+    grant = true;
+    expect((yield* postTrigger(thread.id, triggerBody)).status).toBe(403);
+    expect((yield* postAck("emg-http-1")).status).toBe(403);
+    expect((yield* getStatus("unknown-emg")).status).toBe(404);
+
+    // threads:notify accepted on trigger, get, and ack.
+    grant = "notify";
+    expect((yield* postTrigger(ThreadId.make("missing-thread"), triggerBody)).status).toBe(404);
+    expect((yield* postAck("unknown-emg")).status).toBe(404);
+
+    const triggered = yield* postTrigger(thread.id, triggerBody);
+    expect(triggered.status).toBe(200);
+    const triggeredBody = yield* decodeEmergencyStatus(
+      yield* Effect.promise(() => triggered.json()),
+    );
+    expect(triggeredBody).toMatchObject({
+      emergencyId: "emg-http-1",
+      threadId: thread.id,
+      source: "gpu-switch",
+      reason: "watchdog_alert",
+    });
+
+    // GET works with both threads:notify and orchestration:read.
+    const statusWithNotify = yield* getStatus("emg-http-1");
+    expect(statusWithNotify.status).toBe(200);
+    expect(
+      (yield* decodeEmergencyStatus(yield* Effect.promise(() => statusWithNotify.json())))
+        .emergencyId,
+    ).toBe("emg-http-1");
+
+    grant = true;
+    const statusWithRead = yield* getStatus("emg-http-1");
+    expect(statusWithRead.status).toBe(200);
+    expect(
+      (yield* decodeEmergencyStatus(yield* Effect.promise(() => statusWithRead.json())))
+        .emergencyId,
+    ).toBe("emg-http-1");
+
+    // POST /ack requires threads:notify and transitions status to acknowledged.
+    expect((yield* postAck("emg-http-1", { note: "denied" })).status).toBe(403);
+    grant = "notify";
+    const acked = yield* postAck("emg-http-1", {
+      acknowledgedBy: "gpu-switch-cli",
+      note: "Operator acknowledged",
+    });
+    expect(acked.status).toBe(200);
+    expect(yield* decodeEmergencyAck(yield* Effect.promise(() => acked.json()))).toMatchObject({
+      emergencyId: "emg-http-1",
+      acknowledged: true,
+      state: "acknowledged",
+      acknowledgedBy: "gpu-switch-cli",
+    });
+
+    const afterAck = yield* getStatus("emg-http-1");
+    expect(afterAck.status).toBe(200);
+    expect(
+      yield* decodeEmergencyStatus(yield* Effect.promise(() => afterAck.json())),
+    ).toMatchObject({
+      emergencyId: "emg-http-1",
+      state: "acknowledged",
+      acknowledgedBy: "gpu-switch-cli",
+      ackNote: "Operator acknowledged",
+    });
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

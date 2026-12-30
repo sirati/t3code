@@ -9341,7 +9341,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesty", "mr": "merge requesty", "other": "pull requesty" }
+            {
+              "cr": "change requesty",
+              "mr": "merge requesty",
+              "other": "pull requesty"
+            }
           ]
         ],
         "many": [
@@ -9350,7 +9354,11 @@
           [
             "term",
             "select",
-            { "cr": "change requestów", "mr": "merge requestów", "other": "pull requestów" }
+            {
+              "cr": "change requestów",
+              "mr": "merge requestów",
+              "other": "pull requestów"
+            }
           ]
         ],
         "one": [
@@ -9359,7 +9367,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -9368,7 +9380,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesta", "mr": "merge requesta", "other": "pull requesta" }
+            {
+              "cr": "change requesta",
+              "mr": "merge requesta",
+              "other": "pull requesta"
+            }
           ]
         ]
       }
@@ -14838,7 +14854,17 @@
   "ec4bf0bce12d6b9c": "Podlinkowywanie...",
   "3e42814d5a07cf27": "Podlinkuj",
   "2fa87a620c5db1e0": "Podlinkuj pull requesta",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " chce scalić do ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " chce scalić do ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Nie udało się zapisać dostępu opiekuna",
   "0132728080519974": [
     "Nie udało się skopiować linku do ",
@@ -16703,7 +16729,14 @@
   "90084d8fffa782d8": "Powiązane przez Ciebie",
   "d7ed527e069220cf": "Utworzone z tego wątku",
   "8f6d43742110dd63": "Powiązane przez agenta",
-  "a3d03da7c8b9912e": ["powiązano", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "powiązano",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Znalezione w stacku",
   "edd5611a96a67013": "Odrzucone",
   "3d6039f3e56f6448": "Oczekiwanie na stan hosta",
@@ -17482,7 +17515,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -18461,6 +18499,28 @@
   "a0115a6c72e4a254": "Sesje obciążają konto Expo projektu. Opcja „Z projektu wątku” czyta extra.eas.projectId z konfiguracji aplikacji projektu.",
   "0e195fc3051aab63": "Expo Simulators wymaga płatnego konta Expo. Sesja trwa do 115 minut i zatrzymuje się wcześniej, gdy jest bezczynna przez minuty bezczynności, więc minuty bezczynności muszą być mniejsze niż minuty sesji.",
   "51871067d54921fa": "Zapisanie restartuje tego hosta i zatrzymuje jego działające sesje.",
+  "776e1708cb7adbb6": "Zmniejsz domyślny limit czasu potwierdzenia",
+  "edf7e3d0420b9771": "Domyślny limit czasu potwierdzenia w sekundach",
+  "adf5d3544c7df0e4": "Zwiększ domyślny limit czasu potwierdzenia",
+  "7ff3dd657d3a2507": ["Priorytet ", ["rank"]],
+  "038f95b7498b2c47": ["Model dla workera awaryjnego ", ["rank"]],
+  "1ad268340aec98e3": ["Przesuń workera ", ["rank"], " w górę"],
+  "217459241dd41fd1": ["Przesuń workera ", ["rank"], " w dół"],
+  "537bdbcd4fead8b1": ["Usuń workera awaryjnego ", ["rank"]],
+  "40fd695863dc259a": ["Włącz workera awaryjnego ", ["rank"]],
+  "5488d202ccb1df3e": ["Lokalny fallback NInfer dla workera ", ["rank"]],
+  "3b2d6904490321c6": "Model nowego workera awaryjnego",
+  "9000b1f90c12f3e3": "Dodaj jako lokalny fallback NInfer",
+  "d09c0a81881d7c5c": "Gdy zdarzenie awaryjne dotyczy wątku, T3 najpierw ponawia wątek właściciela, chyba że zarówno T3, jak i aktualne sprawdzenie CLIProxy potwierdzą wyczerpanie budżetu. Bez potwierdzenia T3 przechodzi po kolei przez włączone zdalne workery, a następnie powiadamia gpu-switch przed uruchomieniem lokalnego workera zapasowego NInfer.",
+  "300253f2498a843d": "Różne wartości w środowiskach",
+  "44005b89a9ced2f0": "Wybrane środowiska mają różne hierarchie workerów awaryjnych. Edycja tutaj dotyczy wszystkich wybranych środowisk.",
+  "9cb3c6b2f88ad71f": "Nie skonfigurowano workerów awaryjnych",
+  "408f67dc626d3590": "Dodaj zdalne modele zapasowe dla eskalacji poziomu 2 lub lokalny fallback NInfer dla poziomu 3.",
+  "de1fe8fcf821b58f": "Dodaj workera awaryjnego",
+  "b38a3d4f036a7d82": "Wybierz dowolną włączoną instancję dostawcy i model, w tym własne lokalne instancje NInfer.",
+  "a311b42bb093f725": "Przywróć domyślny limit czasu potwierdzenia",
+  "8791a4425f808565": "Gniazdo Unix hosta powiadamiane przed uruchomieniem lokalnego workera zapasowego NInfer. Pozostaw puste, aby użyć domyślnej ścieżki.",
+  "a292ec83efb5bdbc": "Przywróć domyślną ścieżkę gniazda gpu-switch",
   "36e52cafc2686202": "Połącz się z tym środowiskiem, aby zmienić jego ikonę.",
   "3668294eefc55e68": "Twoja sesja w tym środowisku nie może zmieniać jego ustawień.",
   "9296fad97c2a6585": "wykryte",
@@ -19127,6 +19187,10 @@
   "a8db80235fa5f820": "Przywróć domyślną liczbę przechowywanych pominiętych uruchomień",
   "b02798098387a77e": "Przechowywane pominięte uruchomienia",
   "bb45f1f3e73b1a88": "Mieszane",
+  "1f5866f28a5d38b4": "Ścieżka gniazda gpu-switch",
+  "58d0d0c8496b2220": "Poziom 3 · Lokalny fallback NInfer",
+  "7255bf172a2391c4": "Poziom 2 · Zdalny",
+  "1c1ddbbd4567f2ab": "Wyłączone",
   "8c876bf61f962449": "Pokazuj przewidywaną następną wiadomość w pustym composerze po turze, u dostawców, którzy to obsługują. W przeglądarce i na komputerze wpisuje ją Tab, na telefonie spacja. Każda to dodatkowe zapisane żądanie w ramach Twojego planu. Otwarte wątki mogą wymagać restartu, by uwzględnić zmianę.",
   "ab8c13ed56c1c28b": "Proponuj następny prompt",
   "bfe8496c33b2169d": "Kompaktowanie w tle",
@@ -20499,6 +20563,25 @@
   "06c1387ed52a09c7": "w",
   "c252355a8f2e8f2d": "Uruchamiaj co",
   "a64cd4ce499fb678": "Włączone",
+  "430c746195958743": "Lokalny fallback NInfer",
+  "50b963a40a5e1712": "Lokalny NInfer",
+  "727e53eb39e3910b": "Dodaj workera",
+  "5c8aed47a92e45d2": "Połącz środowisko, aby skonfigurować workery awaryjne.",
+  "63ad894e6314789d": "Brak dostępnych włączonych dostawców.",
+  "5170a72a6566bf21": "Podczas eskalacji poziomu 3 uruchamiany jest tylko pierwszy włączony lokalny worker zapasowy NInfer. Zmień kolejność, aby wybrać aktywny fallback.",
+  "5a6134f36da1d1c1": [
+    "Liczba sekund oczekiwania na potwierdzenie przed eskalacją na kolejny poziom (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " do ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    ")."
+  ],
   "a8fad08ceff4e04f": "Wyłączone zadania pozostają zapisane, ale się nie uruchamiają.",
   "defe064067aaf23a": "Zapisany sekret, wprowadź nową wartość, aby go zastąpić",
   "baae238d32303934": "Nie ustawiono",
@@ -22878,6 +22961,11 @@
   "f1057208d1899124": "uśpij gotowe ustawienia czasy później dziś wieczorem jutro w przyszłym tygodniu przypomnij",
   "79cc709a153be9b7": "użycie limit limit zapytań reset obudź odzyskaj kontynuuj",
   "97159b8f9c3349a4": "użycie limit limit zapytań reset odzyskaj kontynuuj",
+  "b5288fd2a83b4fbc": "Workery awaryjne",
+  "18ff652db1f118e6": "awaryjny eskalacja fallback workery poziom ninfer lokalny gpu-switch potwierdzenie limit czasu watchdog",
+  "fef6938f750c30ea": "Domyślny limit czasu potwierdzenia",
+  "830ab6cc03ab5b73": "awaryjny eskalacja potwierdzenie limit czasu sekundy oczekiwanie",
+  "20d815b79a618573": "awaryjny lokalny ninfer gpu switch gniazdo unix ścieżka hosta",
   "cac7d70a0cd22347": "ukryj zwiń uruchomione monitorowane wątki skrzynka panel boczny półka",
   "743dda5e37bdd614": "beta foldery drzewo projektu klasyczny panel boczny",
   "43eeee8c6cc810b8": "beta nudny panel boczny foldery wiersze wielolinijkowe gałąź pull request szczegóły",
@@ -25529,8 +25617,21 @@
   "a0a40e4f3b7652dd": [["label"], ": wpisy"],
   "6bfbb7478e35f0f6": "słownik",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" przez ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " przez ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Nie udało się wstawić instrukcji umiejętności. Wybierz kompletny, czytelny lokalny plik umiejętności.",
   "c626556267b04869": "Nie wysłano podyktowanej wiadomości. Zabezpiecz lub usuń klucze w pierwotnej wersji roboczej i wyślij ponownie.",
@@ -25554,11 +25655,21 @@
     " w ustawieniach Kontroli wersji."
   ],
   "a21254b9f28477f8": ["Konto ", ["label"], " dla ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Domyślne (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Domyślne (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Domyślne",
   "9074ac3bf0bf490a": [
     "Ten login nie jest już zalogowany, więc ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " używa konta domyślnego."
   ],
   "4e1b110c75783939": "Usuń nadpisanie",

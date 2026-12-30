@@ -145,6 +145,8 @@ export interface ThreadLaunchInput {
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
+  /** Attach this thread as a server-managed subagent under a parent thread. */
+  readonly subagentParent?: { readonly parentThreadId: ThreadId; readonly rootThreadId: ThreadId };
 }
 
 type PreparationInput = Pick<
@@ -1733,6 +1735,9 @@ const make = Effect.gen(function* () {
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
+              ...(input.subagentParent === undefined
+                ? {}
+                : { subagentParent: input.subagentParent }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
               ...(initialMessage === undefined

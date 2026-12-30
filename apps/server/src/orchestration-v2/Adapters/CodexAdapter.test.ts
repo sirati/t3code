@@ -33,6 +33,7 @@ import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { CodexSettings, ServerSettingsError } from "@t3tools/contracts/settings";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { assert, describe, it } from "@effect/vitest";
 import * as CodexError from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";
@@ -84,6 +85,7 @@ import {
 import {
   CLIPROXY_PARENT_SESSION_ID_HEADER,
   CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  CLIPROXY_PROVIDER_HEADER,
 } from "../../usage/cliproxyAccountAffinity.ts";
 import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 import * as CodexAdapter from "./CodexAdapter.ts";
@@ -727,6 +729,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
     readonly environment?: NodeJS.ProcessEnv;
     readonly ensureThread?: boolean;
+    readonly settings?: Partial<CodexSettings>;
   } = {},
 ) {
   const scenario = options.scenario ?? "codex-test";
@@ -744,7 +747,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
   let capturedActivity: Effect.Effect<SessionKeeper.SessionActivity | undefined> = Effect.undefined;
   const adapter = yield* CodexAdapter.makeCodexAdapter({
     instanceId: CODEX_DEFAULT_INSTANCE_ID,
-    settings: DEFAULT_CODEX_SETTINGS,
+    settings: { ...DEFAULT_CODEX_SETTINGS, ...options.settings },
     environment: options.environment ?? {},
     clientFactory: {
       open: (openInput) => {
@@ -10345,6 +10348,294 @@ describe("CodexAdapter CLIProxy soft-account affinity", () => {
             assert.isUndefined(forkConfig?.["model_providers.openai.http_headers"]);
             assert.equal(affinityCalls.length, callsBeforeDirect);
           }).pipe(Effect.provide(affinityLayer)),
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it("resolves X-CLIProxy-Provider: codex only for configured CLIProxyAPI native runs", () => {
+    const configuredSources = {
+      local: {
+        kind: "cliproxy" as const,
+        url: "http://127.0.0.1:8317",
+        managementKey: "mgmt-secret",
+        enabled: true,
+      },
+    };
+    const clirouter = {
+      providerId: "clirouter",
+      baseUrl: "http://127.0.0.1:8317/v1",
+      existingHttpHeaders: { "X-Org": "keep" },
+    };
+    assert.equal(
+      CodexAdapter.resolveCodexCliproxyProvider({
+        proxyProvider: clirouter,
+        usageLimitSources: configuredSources,
+        model: "gpt-6.3-astra",
+      }),
+      "codex",
+    );
+    assert.deepEqual(
+      CodexAdapter.buildCodexCliproxyConfigOverride({
+        proxyProvider: clirouter,
+        provider: "codex",
+      }),
+      {
+        "model_providers.clirouter.http_headers": {
+          "X-Org": "keep",
+          [CLIPROXY_PROVIDER_HEADER]: "codex",
+        },
+      },
+    );
+    // Unconfigured / local custom third-party provider endpoints must omit X-CLIProxy-Provider.
+    assert.isUndefined(
+      CodexAdapter.resolveCodexCliproxyProvider({
+        proxyProvider: {
+          providerId: "ninfer-local",
+          baseUrl: "http://127.0.0.1:8080/v1",
+          existingHttpHeaders: {},
+        },
+        usageLimitSources: configuredSources,
+        model: "gpt-6.3-astra",
+      }),
+    );
+    assert.isUndefined(
+      CodexAdapter.resolveCodexCliproxyProvider({
+        proxyProvider: {
+          providerId: "openrouter",
+          baseUrl: "https://openrouter.ai/api/v1",
+          existingHttpHeaders: {},
+        },
+        usageLimitSources: configuredSources,
+        model: "gpt-6.3-astra",
+      }),
+    );
+    // Custom/local models routed through CLIProxyAPI must not be pinned to codex.
+    assert.isUndefined(
+      CodexAdapter.resolveCodexCliproxyProvider({
+        proxyProvider: clirouter,
+        usageLimitSources: configuredSources,
+        model: "ninfer-local/qwen3-coder",
+      }),
+    );
+    assert.isUndefined(
+      CodexAdapter.resolveCodexCliproxyProvider({
+        proxyProvider: clirouter,
+        usageLimitSources: configuredSources,
+        model: "ninfer-local",
+        customModels: ["ninfer-local"],
+      }),
+    );
+    // Explicit user-supplied X-CLIProxy-Provider in config.toml is preserved instead of overwritten.
+    const explicitProvider = {
+      providerId: "custom-route",
+      baseUrl: "http://127.0.0.1:8317/v1",
+      existingHttpHeaders: { [CLIPROXY_PROVIDER_HEADER]: "ninfer-local" },
+    };
+    assert.isUndefined(
+      CodexAdapter.resolveCodexCliproxyProvider({
+        proxyProvider: explicitProvider,
+        usageLimitSources: configuredSources,
+        model: "gpt-6.3-astra",
+      }),
+    );
+    assert.deepEqual(
+      CodexAdapter.mergeCodexProxyHttpHeaders(explicitProvider.existingHttpHeaders, {
+        [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "acct-1",
+      }),
+      {
+        [CLIPROXY_PROVIDER_HEADER]: "ninfer-local",
+        [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "acct-1",
+      },
+    );
+  });
+
+  it.effect(
+    "injects X-CLIProxy-Provider: codex on CLIProxyAPI-backed native threads and omits it for direct OpenAI or local custom providers",
+    () =>
+      Effect.gen(function* () {
+        const cliproxySettingsLayer = ServerSettings.layerTest({
+          usageLimitSources: {
+            [UsageLimitSourceId.make("local")]: {
+              kind: "cliproxy",
+              url: "http://127.0.0.1:8317",
+              managementKey: "mgmt-secret",
+              enabled: true,
+            },
+          },
+        });
+
+        // 1. CLIProxyAPI-backed native Codex thread injects X-CLIProxy-Provider: codex even without account pin.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-provider-pin-cliproxy",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "clirouter",
+                          model_providers: {
+                            clirouter: {
+                              base_url: "http://127.0.0.1:8317/v1",
+                              http_headers: { "X-Org": "keep" },
+                            },
+                          },
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.deepEqual(startConfig?.["model_providers.clirouter.http_headers"], {
+              "X-Org": "keep",
+              [CLIPROXY_PROVIDER_HEADER]: "codex",
+            });
+
+            const forked = yield* h.harness.session.forkThread({
+              sourceProviderThread: h.thread!.currentProviderThread(),
+              targetThreadId: ThreadId.make("thread-codex-provider-pin-fork"),
+            });
+            const forkReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/fork");
+            const forkConfig = (forkReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.equal(
+              (
+                forkConfig?.["model_providers.clirouter.http_headers"] as
+                  | Record<string, string>
+                  | undefined
+              )?.[CLIPROXY_PROVIDER_HEADER],
+              "codex",
+            );
+
+            yield* h.harness.session.resumeThread({
+              threadId: ThreadId.make("thread-codex-provider-pin-fork"),
+              providerThread: forked,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            });
+            const resumeReq = h.controller
+              .requests()
+              .findLast((request) => request.method === "thread/resume");
+            const resumeConfig = (
+              resumeReq?.params as { readonly config?: Record<string, unknown> }
+            )?.config;
+            assert.equal(
+              (
+                resumeConfig?.["model_providers.clirouter.http_headers"] as
+                  | Record<string, string>
+                  | undefined
+              )?.[CLIPROXY_PROVIDER_HEADER],
+              "codex",
+            );
+          }).pipe(Effect.provide(cliproxySettingsLayer)),
+        );
+
+        // 2. Local custom provider (ninfer-local on :8080) omits X-CLIProxy-Provider.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-provider-pin-ninfer",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "ninfer-local",
+                          model_providers: {
+                            "ninfer-local": {
+                              base_url: "http://127.0.0.1:8080/v1",
+                            },
+                          },
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.isUndefined(startConfig?.["model_providers.ninfer-local.http_headers"]);
+          }).pipe(Effect.provide(cliproxySettingsLayer)),
+        );
+
+        // 3. Direct OpenAI omits X-CLIProxy-Provider.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-provider-pin-direct",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "openai",
+                          openai_base_url: "https://api.openai.com/v1",
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.isUndefined(startConfig?.["model_providers.openai.http_headers"]);
+          }).pipe(Effect.provide(cliproxySettingsLayer)),
+        );
+
+        // 4. Configured custom/local model on CLIProxyAPI omits X-CLIProxy-Provider so routing works.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-provider-pin-custom-model",
+              ensureThread: false,
+              settings: { customModels: ["ninfer-local"] },
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "clirouter",
+                          model_providers: {
+                            clirouter: {
+                              base_url: "http://127.0.0.1:8317/v1",
+                              http_headers: { "X-Org": "keep" },
+                            },
+                          },
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+            yield* h.harness.session.ensureThread({
+              threadId: ThreadId.make("thread-codex-custom-model"),
+              modelSelection: {
+                instanceId: CODEX_DEFAULT_INSTANCE_ID,
+                model: "ninfer-local",
+              },
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            });
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.isUndefined(startConfig?.["model_providers.clirouter.http_headers"]);
+          }).pipe(Effect.provide(cliproxySettingsLayer)),
         );
       }).pipe(Effect.provide(layerAdapterTest)),
   );

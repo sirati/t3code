@@ -72,10 +72,13 @@ import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
+  antigravityRelayTargetFromEnv,
   buildAntigravityAcpSpawnInput,
   CliproxyAccountPinStore,
+  discoverAntigravityRelayTargetFromProfileLogs,
   hasAntigravityRelayUrl,
   isAntigravitySignInRequiredError,
+  isDirectGoogleAntigravityEnv,
   prepareAntigravityProfile,
   probeAntigravityRelayStatusAccount,
   resolveAntigravityInstanceDirectories,
@@ -84,7 +87,12 @@ import {
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
-import { makeCliproxyAffinityLookup } from "../../usage/cliproxyApi.ts";
+import {
+  CliproxyProviderModelsFetch,
+  CliproxyProviderModelsLookup,
+  fetchCliproxyProviderModelsFromSettings,
+  makeCliproxyAffinityLookup,
+} from "../../usage/cliproxyApi.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
 import { makeAntigravitySessionShell } from "../acp/AntigravitySessionShell.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -105,7 +113,10 @@ import { makeAcpKeeperSpawner, unscopedAgentScope } from "../acpKeeper.ts";
 import { SessionKeeper } from "../SessionKeeper.ts";
 import {
   AntigravityProbeIncompatibility,
+  extractAntigravityThinkingConfigFromModel,
   makeAntigravityProvider,
+  type AntigravityCliproxyCatalogResult,
+  type AntigravityThinkingLevels,
 } from "../AntigravityProvider.ts";
 import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -466,6 +477,8 @@ export const AntigravityDriver: ProviderDriver<
       getSettings: host.settings.get.pipe(Effect.orElseSucceed(() => undefined)),
       secretResolver,
     });
+    const capturedCliproxyModelsLookup = yield* CliproxyProviderModelsLookup;
+    const capturedCliproxyModelsFetch = yield* CliproxyProviderModelsFetch;
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const auth: AntigravityAuthConfig = {
       authMethod: settings.authMethod,
@@ -531,6 +544,17 @@ export const AntigravityDriver: ProviderDriver<
             slashCommands: cachedStatus.slashCommands,
             models: cachedStatus.models,
           }
+        : undefined;
+    const rememberedThinkingLevels: AntigravityThinkingLevels | undefined =
+      cachedStatus?.instanceId === instanceId &&
+      cachedStatus.driver === DRIVER &&
+      cachedStatus.auth.type === auth.authMethod
+        ? new Map(
+            cachedStatus.models.flatMap((model) => {
+              const thinking = extractAntigravityThinkingConfigFromModel(model);
+              return thinking === undefined ? [] : ([[model.slug, thinking]] as const);
+            }),
+          )
         : undefined;
     for (const directory of [
       directories.runtimeTemp,
@@ -1297,6 +1321,61 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
+    const fetchCliproxyModels = Effect.fn("AntigravityDriver.fetchCliproxyModels")(function* () {
+      if (
+        auth.authMethod !== "oauth-personal" ||
+        isDirectGoogleAntigravityEnv(processEnvironment)
+      ) {
+        return { active: false, catalog: null } satisfies AntigravityCliproxyCatalogResult;
+      }
+      const currentModelsLookup =
+        (yield* CliproxyProviderModelsLookup) ?? capturedCliproxyModelsLookup;
+      const currentModelsFetch = yield* CliproxyProviderModelsFetch;
+      const fetchFn =
+        currentModelsFetch === globalThis.fetch ? capturedCliproxyModelsFetch : currentModelsFetch;
+      const relayTarget =
+        antigravityRelayTargetFromEnv(processEnvironment) ??
+        (yield* discoverAntigravityRelayTargetFromProfileLogs({
+          acpDir: path.join(profileDirectory, "antigravity-acp"),
+          allowLatestLogFallback: true,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        ));
+      const serverSettings = yield* host.settings.get.pipe(Effect.orElseSucceed(() => undefined));
+      const hasEnabledCliproxySource = Object.values(serverSettings?.usageLimitSources ?? {}).some(
+        (source) => source.enabled && source.kind === "cliproxy",
+      );
+      if (currentModelsLookup === undefined && !hasEnabledCliproxySource) {
+        return { active: false, catalog: null } satisfies AntigravityCliproxyCatalogResult;
+      }
+      const catalog = yield* fetchCliproxyProviderModelsFromSettings({
+        getSettings: Effect.succeed(serverSettings),
+        secretResolver,
+        provider: "antigravity",
+        ...(relayTarget === undefined ? {} : { endpointUrl: relayTarget.origin }),
+        fetchFn,
+      }).pipe(Effect.provideService(CliproxyProviderModelsLookup, currentModelsLookup));
+      if (catalog !== null && catalog.models.length > 0) {
+        return { active: true, catalog } satisfies AntigravityCliproxyCatalogResult;
+      }
+      if (relayTarget !== undefined) {
+        return {
+          active: true,
+          catalog: null,
+          transientFailure: true,
+        } satisfies AntigravityCliproxyCatalogResult;
+      }
+      if (catalog !== null && catalog.credentialsEnabled === 0) {
+        return { active: false, catalog: null } satisfies AntigravityCliproxyCatalogResult;
+      }
+      return {
+        active: false,
+        catalog: null,
+        transientFailure: true,
+      } satisfies AntigravityCliproxyCatalogResult;
+    });
+
     const usage = yield* makeAntigravityUsageProbe({
       profileDirectory,
       authMethod: auth.authMethod,
@@ -1358,6 +1437,10 @@ export const AntigravityDriver: ProviderDriver<
           Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
         ),
       ...(rememberedMetadata ? { rememberedMetadata } : {}),
+      ...(rememberedThinkingLevels && rememberedThinkingLevels.size > 0
+        ? { rememberedThinkingLevels }
+        : {}),
+      fetchCliproxyModels: fetchCliproxyModels(),
       supportsTextGeneration: isAntigravityTextGenerationAvailable(profileDirectory).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),

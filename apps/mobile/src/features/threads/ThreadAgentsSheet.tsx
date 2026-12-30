@@ -621,20 +621,25 @@ function AgentRowBody(props: {
   const gt = useGT();
   const messages = useMessages();
   const displaySubagent =
-    row.subagent ??
-    (row.childShell !== null
+    row.subagent !== null
       ? {
-          threadId: row.parentThreadId,
-          childThreadId: row.childThreadId,
-          model: row.childShell.modelSelection.model,
-          modelSelection: row.childShell.modelSelection,
-          providerInstanceId: row.childShell.providerInstanceId,
-          title: row.childShell.title || null,
-          prompt: "",
-          status: row.status,
-          result: null,
+          ...row.subagent,
+          ...(row.usageLimit !== null ? { usageLimit: row.usageLimit } : {}),
         }
-      : null);
+      : row.childShell !== null
+        ? {
+            threadId: row.parentThreadId,
+            childThreadId: row.childThreadId,
+            model: row.childShell.modelSelection.model,
+            modelSelection: row.childShell.modelSelection,
+            providerInstanceId: row.childShell.providerInstanceId,
+            title: row.childShell.title || null,
+            prompt: "",
+            status: row.status,
+            usageLimit: row.usageLimit,
+            result: null,
+          }
+        : null;
   if (displaySubagent === null) return null;
 
   const target: SubagentThreadTarget | null =
@@ -666,7 +671,9 @@ function AgentRowBody(props: {
           >
             {presentation.statusLabel}
           </Text>
-          <AgentElapsed row={row} tickSeconds={tree.tickSeconds} />
+          {row.status === "usage_limited" ? null : (
+            <AgentElapsed row={row} tickSeconds={tree.tickSeconds} />
+          )}
           {presentation.runsOn !== null ? (
             <>
               <MetaSeparator />

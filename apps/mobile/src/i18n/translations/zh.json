@@ -12058,39 +12058,6 @@
   "7f2677966de2725a": [["label"], " 工作流，", ["status"]],
   "f59949f88261d67a": "折叠工作流",
   "b176915355b94aa1": "打开当前阶段",
-  "c61cc5c2f6e0f609": [
-    ["title"],
-    " 阶段，",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "已完成",
-        "failed": "失败",
-        "other": "已排队",
-        "stopped": "已停止",
-        "working": "运行中"
-      }
-    ],
-    "，已完成 ",
-    ["count"],
-    " 个"
-  ],
-  "214c1d6ba0c990d9": [
-    ["title"],
-    " 阶段，",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "已完成",
-        "failed": "失败",
-        "other": "已排队",
-        "stopped": "已停止",
-        "working": "运行中"
-      }
-    ]
-  ],
   "ad759f5617a56aad": "其会话尚不可用",
   "2a61b633ec5035a5": "还没有智能体",
   "0ee67c40e79362f8": "找不到工作区文件夹",
@@ -13584,5 +13551,44 @@
   "8e371011c030c973": [["duration"], " 后 +", ["percent"], "%"],
   "69b9a667f6add019": [["source"], "中的引用"],
   "0965c262072e3576": "Waiting for provider availability.",
-  "6dd3f03aa4b535a7": "Resume when available"
+  "6dd3f03aa4b535a7": "Resume when available",
+  "0f2b6eaef80ed06f": [["count"], " 个受限"],
+  "46119b67f9a0235a": [["time"], " 自动继续"],
+  "9d9ae0f46ac61032": ["用量受限 · ", ["time"], " 自动继续"],
+  "7aaea3d4e704503f": "用量受限",
+  "fb810accb7015d16": [
+    ["title"],
+    " 阶段，",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "已完成",
+        "failed": "失败",
+        "limited": "用量受限",
+        "other": "已排队",
+        "stopped": "已停止",
+        "working": "运行中"
+      }
+    ],
+    "，已完成 ",
+    ["count"],
+    " 个"
+  ],
+  "46c26ef34789082c": [
+    ["title"],
+    " 阶段，",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "已完成",
+        "failed": "失败",
+        "limited": "用量受限",
+        "other": "已排队",
+        "stopped": "已停止",
+        "working": "运行中"
+      }
+    ]
+  ]
 }

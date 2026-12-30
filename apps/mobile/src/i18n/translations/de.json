@@ -13166,41 +13166,6 @@
   "7f2677966de2725a": ["Workflow ", ["label"], ", ", ["status"]],
   "f59949f88261d67a": "Klappt den Workflow ein",
   "b176915355b94aa1": "Öffnet die aktuelle Phase",
-  "c61cc5c2f6e0f609": [
-    "Phase ",
-    ["title"],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "abgeschlossen",
-        "failed": "fehlgeschlagen",
-        "other": "eingereiht",
-        "stopped": "gestoppt",
-        "working": "läuft"
-      }
-    ],
-    ", ",
-    ["count"],
-    " abgeschlossen"
-  ],
-  "214c1d6ba0c990d9": [
-    "Phase ",
-    ["title"],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "abgeschlossen",
-        "failed": "fehlgeschlagen",
-        "other": "eingereiht",
-        "stopped": "gestoppt",
-        "working": "läuft"
-      }
-    ]
-  ],
   "ad759f5617a56aad": "Sein Thread ist noch nicht verfügbar",
   "2a61b633ec5035a5": "Noch keine Agenten",
   "0ee67c40e79362f8": "Arbeitsordner fehlt",
@@ -14799,5 +14764,46 @@
   "8e371011c030c973": ["+", ["percent"], " % in ", ["duration"]],
   "69b9a667f6add019": ["Referenz in ", ["source"]],
   "0965c262072e3576": "Waiting for provider availability.",
-  "6dd3f03aa4b535a7": "Resume when available"
+  "6dd3f03aa4b535a7": "Resume when available",
+  "0f2b6eaef80ed06f": [["count"], " limitiert"],
+  "46119b67f9a0235a": ["Wird ", ["time"], " fortgesetzt"],
+  "9d9ae0f46ac61032": ["Nutzungslimit · Wird ", ["time"], " fortgesetzt"],
+  "7aaea3d4e704503f": "Nutzungslimit",
+  "fb810accb7015d16": [
+    "Phase ",
+    ["title"],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "abgeschlossen",
+        "failed": "fehlgeschlagen",
+        "limited": "nutzungslimitiert",
+        "other": "eingereiht",
+        "stopped": "gestoppt",
+        "working": "läuft"
+      }
+    ],
+    ", ",
+    ["count"],
+    " abgeschlossen"
+  ],
+  "46c26ef34789082c": [
+    "Phase ",
+    ["title"],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "abgeschlossen",
+        "failed": "fehlgeschlagen",
+        "limited": "nutzungslimitiert",
+        "other": "eingereiht",
+        "stopped": "gestoppt",
+        "working": "läuft"
+      }
+    ]
+  ]
 }

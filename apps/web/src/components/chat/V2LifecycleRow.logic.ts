@@ -5,6 +5,7 @@ const ACTIVE_SUBAGENT_STATUSES = new Set<OrchestrationV2Subagent["status"]>([
   "pending",
   "running",
   "waiting",
+  "usage_limited",
 ]);
 
 /** Claude can reuse resumed agent ids. Active agents supersede outcomes; settled agents must start after notification. */

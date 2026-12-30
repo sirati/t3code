@@ -12908,39 +12908,6 @@
   "7f2677966de2725a": [["label"], " workflow, ", ["status"]],
   "f59949f88261d67a": "Collapses the workflow",
   "b176915355b94aa1": "Opens the current phase",
-  "c61cc5c2f6e0f609": [
-    ["title"],
-    " phase, ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "completed",
-        "failed": "failed",
-        "other": "queued",
-        "stopped": "stopped",
-        "working": "working"
-      }
-    ],
-    ", ",
-    ["count"],
-    " completed"
-  ],
-  "214c1d6ba0c990d9": [
-    ["title"],
-    " phase, ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "completed",
-        "failed": "failed",
-        "other": "queued",
-        "stopped": "stopped",
-        "working": "working"
-      }
-    ]
-  ],
   "ad759f5617a56aad": "Its thread is not available yet",
   "2a61b633ec5035a5": "No agents yet",
   "0ee67c40e79362f8": "Workspace folder missing",
@@ -14523,5 +14490,44 @@
   "8e371011c030c973": ["+", ["percent"], "% in ", ["duration"]],
   "69b9a667f6add019": ["Reference in ", ["source"]],
   "0965c262072e3576": "Waiting for provider availability.",
-  "6dd3f03aa4b535a7": "Resume when available"
+  "6dd3f03aa4b535a7": "Resume when available",
+  "0f2b6eaef80ed06f": [["count"], " limited"],
+  "46119b67f9a0235a": ["Resumes ", ["time"]],
+  "9d9ae0f46ac61032": ["Usage limited · Resumes ", ["time"]],
+  "7aaea3d4e704503f": "Usage limited",
+  "fb810accb7015d16": [
+    ["title"],
+    " phase, ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "completed",
+        "failed": "failed",
+        "limited": "usage limited",
+        "other": "queued",
+        "stopped": "stopped",
+        "working": "working"
+      }
+    ],
+    ", ",
+    ["count"],
+    " completed"
+  ],
+  "46c26ef34789082c": [
+    ["title"],
+    " phase, ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "completed",
+        "failed": "failed",
+        "limited": "usage limited",
+        "other": "queued",
+        "stopped": "stopped",
+        "working": "working"
+      }
+    ]
+  ]
 }

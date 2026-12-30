@@ -81,7 +81,12 @@ export function deriveWorkspaceMutationId(
     ) {
       continue;
     }
-    if (item.status === "pending" || item.status === "running" || item.status === "waiting") {
+    if (
+      item.status === "pending" ||
+      item.status === "running" ||
+      item.status === "waiting" ||
+      item.status === "usage_limited"
+    ) {
       if (itemId !== null) unsettledBefore += 1;
       continue;
     }

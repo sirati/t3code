@@ -55,6 +55,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+import { limitRecoveryCommand, recoveryMatchesLatestRun } from "./usageLimitRecovery.ts";
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt">;
 
@@ -436,6 +437,48 @@ export const make = Effect.gen(function* () {
         if (settlesWithoutTimer(thread)) {
           if (isSnoozed(thread, nowMs)) return null;
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
+          if (isDelegatedAppThread(thread) && thread.status === "failed") {
+            const proxySourcesConfigured = Object.values(settings.usageLimitSources).some(
+              (source) =>
+                source.kind === "cliproxy" &&
+                source.enabled &&
+                (typeof source.managementKey === "string"
+                  ? source.managementKey.trim() !== ""
+                  : Boolean(source.managementKey)),
+            );
+            const decisionNow = yield* DateTime.now;
+            const [recovery] = yield* projections.getLimitRecoveryCandidates({
+              threadId: thread.id,
+              now: decisionNow,
+              autoResume: settings.autoResumeLimitedThreads,
+              snooze: settings.snoozeLimitedThreads,
+              includePendingResumes: true,
+              proxySourcesConfigured,
+            });
+            if (recovery !== undefined) {
+              const armed =
+                recovery.limitRecovery?.autoResume === true && recoveryMatchesLatestRun(recovery);
+              const arm = limitRecoveryCommand(
+                recovery,
+                settings.autoResumeLimitedThreads,
+                DateTime.toEpochMillis(decisionNow),
+                settings.snoozeLimitedThreads,
+              );
+              const proxyPendingArm =
+                proxySourcesConfigured &&
+                settings.autoResumeLimitedThreads &&
+                recovery.usageLimitResetAt == null &&
+                recovery.proxyRecoveryId == null &&
+                recovery.limitRecovery?.runId !== recovery.latestRunId;
+              if (
+                armed ||
+                proxyPendingArm ||
+                (arm?.type === "thread.metadata.update" && arm.limitRecovery?.autoResume === true)
+              ) {
+                return null;
+              }
+            }
+          }
           // The store returns a subagent once its parent is done, or once its own run ended and
           // the parent holds its result. A task delegated from a linked environment has no parent
           // here, so it settles once its own work is done. Neither runs its own lookup.

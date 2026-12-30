@@ -13173,41 +13173,6 @@
   "7f2677966de2725a": ["Workflow ", ["label"], ", ", ["status"]],
   "f59949f88261d67a": "Réduit le workflow",
   "b176915355b94aa1": "Ouvre la phase actuelle",
-  "c61cc5c2f6e0f609": [
-    "Phase ",
-    ["title"],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "terminée",
-        "failed": "en échec",
-        "other": "en file d’attente",
-        "stopped": "arrêtée",
-        "working": "en cours"
-      }
-    ],
-    ", ",
-    ["count"],
-    " terminées"
-  ],
-  "214c1d6ba0c990d9": [
-    "Phase ",
-    ["title"],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "terminée",
-        "failed": "en échec",
-        "other": "en file d’attente",
-        "stopped": "arrêtée",
-        "working": "en cours"
-      }
-    ]
-  ],
   "ad759f5617a56aad": "Son fil n’est pas encore disponible",
   "2a61b633ec5035a5": "Pas encore d’agent",
   "0ee67c40e79362f8": "Dossier de travail introuvable",
@@ -14811,5 +14776,46 @@
   "8e371011c030c973": ["+", ["percent"], " % dans ", ["duration"]],
   "69b9a667f6add019": ["Référence dans ", ["source"]],
   "0965c262072e3576": "Waiting for provider availability.",
-  "6dd3f03aa4b535a7": "Resume when available"
+  "6dd3f03aa4b535a7": "Resume when available",
+  "0f2b6eaef80ed06f": [["count"], " limités"],
+  "46119b67f9a0235a": ["Reprise ", ["time"]],
+  "9d9ae0f46ac61032": ["Limite d’utilisation · Reprise ", ["time"]],
+  "7aaea3d4e704503f": "Limite d’utilisation",
+  "fb810accb7015d16": [
+    "Phase ",
+    ["title"],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "terminée",
+        "failed": "en échec",
+        "limited": "limite d’utilisation",
+        "other": "en file d’attente",
+        "stopped": "arrêtée",
+        "working": "en cours"
+      }
+    ],
+    ", ",
+    ["count"],
+    " terminées"
+  ],
+  "46c26ef34789082c": [
+    "Phase ",
+    ["title"],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "terminée",
+        "failed": "en échec",
+        "limited": "limite d’utilisation",
+        "other": "en file d’attente",
+        "stopped": "arrêtée",
+        "working": "en cours"
+      }
+    ]
+  ]
 }

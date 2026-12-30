@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  type ForkDisruptionReason,
   forkDisruptionTimelineLabelKey,
   resolveUserMessagePresentation,
   splitUserMessageFileQuotes,
@@ -51,6 +52,7 @@ import {
   MessagesSquareIcon,
   MonitorUpIcon,
   Redo2Icon,
+  RefreshCwIcon,
   PencilIcon,
   LinkIcon,
 } from "lucide-react";
@@ -427,6 +429,7 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
           <ForkDisruptionTimelineRow
             row={row}
             kind={presentation.forkDisruption?.kind ?? "yield"}
+            reason={presentation.forkDisruption?.reason}
           />
           {note ? <div className="flex justify-end pe-1 pt-1">{note}</div> : null}
         </>
@@ -482,18 +485,25 @@ function ThreadMovedRow(props: {
   );
 }
 
-/** Compact system divider for cache-preserving fork yield/continue lifecycle events. */
+/** Compact system divider for cache-preserving fork and harness memory-recycle yield/continue events. */
 function ForkDisruptionTimelineRow({
   row,
   kind,
+  reason,
 }: {
   row: Extract<TimelineRow, { kind: "message" }>;
   kind: "yield" | "continue";
+  reason?: ForkDisruptionReason | undefined;
 }) {
   const ctx = use(TimelineRowCtx);
   const m = useMessages();
   const [expanded, setExpanded] = useState(false);
-  const state = row.forkDisruption ?? { kind, continued: false, active: false };
+  const state = row.forkDisruption ?? {
+    kind,
+    ...(reason === undefined ? {} : { reason }),
+    continued: false,
+    active: false,
+  };
   const label = m(forkDisruptionTimelineLabelKey(state));
   const yieldTimestamp = formatDayAwareTimestamp(
     row.message.createdAt,
@@ -505,9 +515,10 @@ function ForkDisruptionTimelineRow({
   const continueTimestamp = state.continueCreatedAt
     ? formatDayAwareTimestamp(state.continueCreatedAt, ctx.timestampFormat, undefined, undefined, m)
     : null;
+  const Icon = state.reason === "memory-recycle" ? RefreshCwIcon : GitForkIcon;
 
   const icon = (highlighted: boolean) => (
-    <GitForkIcon
+    <Icon
       aria-hidden="true"
       className={cn(
         "block size-4 shrink-0 stroke-2",

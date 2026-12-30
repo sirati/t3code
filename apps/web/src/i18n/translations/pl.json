@@ -25906,5 +25906,18 @@
       "i": 1,
       "v": "v"
     }
-  ]
+  ],
+  "208d6ea565aaf7af": "Zmniejsz limit pamięci Antigravity",
+  "f980cbd8a645ac81": "Zwiększ limit pamięci Antigravity",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Limit pamięci harnessa Antigravity (MB)",
+  "94111b87dbd92ba5": "Automatycznie restartuje bezczynne lub przerywalne procesy harnessa Antigravity powyżej tego limitu pamięci (RSS + swap) bez kończenia zadań w tle. 0 wyłącza automatyczne restartowanie.",
+  "ada4356bed96a36a": "Przywróć domyślny limit pamięci harnessa Antigravity",
+  "1a58a9f36afeccc1": "antigravity agy harness pamięć rss swap restart recykling limit ram mb",
+  "63f7108725706c92": "Restartowanie harnessa (limit pamięci)…",
+  "086a5448ed2566d8": "Zrestartowano harness",
+  "b0d4e15b5a6376e8": "Zrestartowano harness · Kontynuowano",
+  "639e5a24157c934d": "Kontynuowano po restarcie harnessa",
+  "9bff670421466b1a": "Restartowanie harnessa (limit pamięci)",
+  "07c18b1eab9a9fac": "Kontynuowanie po restarcie harnessa"
 }

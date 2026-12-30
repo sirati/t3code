@@ -14971,5 +14971,22 @@
   "233b6031315c1deb": "Thread zum Forken unterbrochen · Fortgesetzt",
   "c714e1a0864afa51": "Nach Fork fortgesetzt",
   "f96abb0e50e1c725": "Thread wird zum Forken unterbrochen",
-  "da8861c624616ffa": "Wird nach Fork fortgesetzt"
+  "da8861c624616ffa": "Wird nach Fork fortgesetzt",
+  "208d6ea565aaf7af": "Antigravity-Speicherlimit verringern",
+  "d76f2c84f062aca3": "Antigravity-Harness-Speicherlimit bearbeiten",
+  "f980cbd8a645ac81": "Antigravity-Speicherlimit erhöhen",
+  "a11352ac52199199": "Aus",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Antigravity-Harness-Speicherlimit (MB)",
+  "a9319115203ef126": "0 deaktiviert den automatischen Neustart.",
+  "37c38c31cb15628a": ["Speicherlimit auf ", ["limitMb"], " MB zurücksetzen"],
+  "465be721bf0fe201": "Antigravity-Speicherlimit",
+  "399bd96575fd08a8": "Harness neu starten",
+  "24407c882bf468a3": "Antigravity-Harness-Speicherlimit (MB)",
+  "63f7108725706c92": "Harness wird neu gestartet (Speicherlimit)…",
+  "086a5448ed2566d8": "Harness neu gestartet",
+  "b0d4e15b5a6376e8": "Harness neu gestartet · Fortgesetzt",
+  "639e5a24157c934d": "Nach Harness-Neustart fortgesetzt",
+  "9bff670421466b1a": "Harness wird neu gestartet (Speicherlimit)",
+  "07c18b1eab9a9fac": "Wird nach Harness-Neustart fortgesetzt"
 }

@@ -23893,5 +23893,18 @@
       "i": 1,
       "v": "v"
     }
-  ]
+  ],
+  "208d6ea565aaf7af": "Decrease Antigravity memory limit",
+  "f980cbd8a645ac81": "Increase Antigravity memory limit",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Antigravity harness memory limit (MB)",
+  "94111b87dbd92ba5": "Automatically recycle idle or yieldable Antigravity harness processes above this memory limit (RSS + swap) without killing background jobs. 0 disables automatic recycling.",
+  "ada4356bed96a36a": "Reset Antigravity harness memory limit to default",
+  "1a58a9f36afeccc1": "antigravity agy harness memory rss swap recycle restart limit ram mb",
+  "63f7108725706c92": "Recycling harness (memory limit)…",
+  "086a5448ed2566d8": "Recycled harness",
+  "b0d4e15b5a6376e8": "Recycled harness · Continued",
+  "639e5a24157c934d": "Continued after harness recycle",
+  "9bff670421466b1a": "Recycling harness (memory limit)",
+  "07c18b1eab9a9fac": "Continuing after harness recycle"
 }

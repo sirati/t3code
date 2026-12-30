@@ -24263,5 +24263,18 @@
       "i": 1,
       "v": "v"
     }
-  ]
+  ],
+  "208d6ea565aaf7af": "Antigravity-Speicherlimit verringern",
+  "f980cbd8a645ac81": "Antigravity-Speicherlimit erhöhen",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Antigravity-Harness-Speicherlimit (MB)",
+  "94111b87dbd92ba5": "Startet inaktive oder unterbrechbare Antigravity-Harness-Prozesse oberhalb dieses Speicherlimits (RSS + Swap) automatisch neu, ohne Hintergrundjobs zu beenden. 0 deaktiviert den automatischen Neustart.",
+  "ada4356bed96a36a": "Antigravity-Harness-Speicherlimit auf Standard zurücksetzen",
+  "1a58a9f36afeccc1": "antigravity agy harness speicher arbeitsspeicher rss swap neustart recyceln limit ram mb",
+  "63f7108725706c92": "Harness wird neu gestartet (Speicherlimit)…",
+  "086a5448ed2566d8": "Harness neu gestartet",
+  "b0d4e15b5a6376e8": "Harness neu gestartet · Fortgesetzt",
+  "639e5a24157c934d": "Nach Harness-Neustart fortgesetzt",
+  "9bff670421466b1a": "Harness wird neu gestartet (Speicherlimit)",
+  "07c18b1eab9a9fac": "Wird nach Harness-Neustart fortgesetzt"
 }

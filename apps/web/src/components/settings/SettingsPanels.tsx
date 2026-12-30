@@ -24,6 +24,7 @@ import {
   type SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
 import {
+  clampAntigravityMemoryRecycleLimitMb,
   DEFAULT_UNIFIED_SETTINGS,
   type DiffLayout,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
@@ -104,8 +105,16 @@ import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
+import {
+  NumberField,
+  NumberFieldDecrement,
+  NumberFieldGroup,
+  NumberFieldIncrement,
+  NumberFieldInput,
+} from "../ui/number-field";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
+import { commitNumberFieldOnEnter } from "./commitNumberFieldOnEnter";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -635,6 +644,10 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.keepAwakeWhileAgentsWork !== DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork
       ? [gt`Keep awake while agents work`]
       : []),
+    ...(settings.antigravityMemoryRecycleLimitMb !==
+    DEFAULT_UNIFIED_SETTINGS.antigravityMemoryRecycleLimitMb
+      ? [gt`Antigravity harness memory limit (MB)`]
+      : []),
     ...(settings.defaultThreadEnvMode !== DEFAULT_UNIFIED_SETTINGS.defaultThreadEnvMode
       ? [gt`New thread mode`]
       : []),
@@ -770,6 +783,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       continueThreadsAfterServerUpdate: DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
       backgroundActivity: DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
       keepAwakeWhileAgentsWork: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
+      antigravityMemoryRecycleLimitMb: DEFAULT_UNIFIED_SETTINGS.antigravityMemoryRecycleLimitMb,
       backgroundActivityProfile: DEFAULT_UNIFIED_SETTINGS.backgroundActivityProfile,
       automaticGitFetchInterval: DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
       providerHealthRefreshInterval: DEFAULT_UNIFIED_SETTINGS.providerHealthRefreshInterval,
@@ -2599,6 +2613,73 @@ function AgentFeedbackRow() {
   );
 }
 
+function AntigravityMemoryLimitField({
+  value,
+  disabled,
+  onCommit,
+}: {
+  readonly value: number;
+  readonly disabled: boolean;
+  readonly onCommit: (limitMb: number, options: { readonly onFailed: () => void }) => void;
+}) {
+  const gt = useGT();
+  const [field, setField] = useState({
+    saved: value,
+    draft: value as number | null,
+    committed: value,
+    revision: 0,
+  });
+  if (field.saved !== value) {
+    setField({ ...field, saved: value, draft: value, committed: value });
+  }
+
+  return (
+    <NumberField
+      value={field.draft}
+      min={0}
+      step={256}
+      disabled={disabled}
+      size="sm"
+      className="w-36"
+      onValueChange={(draft) => setField((current) => ({ ...current, draft }))}
+      onValueCommitted={(next) => {
+        if (next === null) {
+          setField((current) => ({ ...current, draft: current.saved }));
+          return;
+        }
+        const limitMb = clampAntigravityMemoryRecycleLimitMb(next);
+        if (limitMb === field.committed) {
+          setField((current) => ({ ...current, draft: limitMb }));
+          return;
+        }
+        const revision = field.revision + 1;
+        setField((current) => ({ ...current, draft: limitMb, committed: limitMb, revision }));
+        onCommit(limitMb, {
+          onFailed: () =>
+            setField((current) =>
+              current.revision !== revision
+                ? current
+                : {
+                    ...current,
+                    committed: current.saved,
+                    draft: current.draft === limitMb ? current.saved : current.draft,
+                  },
+            ),
+        });
+      }}
+    >
+      <NumberFieldGroup>
+        <NumberFieldDecrement aria-label={gt`Decrease Antigravity memory limit`} />
+        <NumberFieldInput
+          aria-label={gt`Antigravity harness memory limit (MB)`}
+          onKeyDown={commitNumberFieldOnEnter}
+        />
+        <NumberFieldIncrement aria-label={gt`Increase Antigravity memory limit`} />
+      </NumberFieldGroup>
+    </NumberField>
+  );
+}
+
 export function MaintenanceSettingsPanel() {
   const setting = useSearchableSetting();
   const gt = useGT();
@@ -2708,6 +2789,36 @@ export function MaintenanceSettingsPanel() {
                 updateSettings({ keepAwakeWhileAgentsWork: Boolean(checked) })
               }
               aria-label={gt`Keep awake while agents work`}
+            />
+          }
+        />
+        <SettingsRow
+          serverScoped
+          settingKeys={["antigravityMemoryRecycleLimitMb"]}
+          {...setting("antigravity-memory-recycle-limit")}
+          description={gt`Automatically recycle idle or yieldable Antigravity harness processes above this memory limit (RSS + swap) without killing background jobs. 0 disables automatic recycling.`}
+          resetAction={
+            hasServerTargets &&
+            settings.antigravityMemoryRecycleLimitMb !==
+              DEFAULT_UNIFIED_SETTINGS.antigravityMemoryRecycleLimitMb ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset Antigravity harness memory limit to default`}
+                onClick={() =>
+                  updateSettings({
+                    antigravityMemoryRecycleLimitMb:
+                      DEFAULT_UNIFIED_SETTINGS.antigravityMemoryRecycleLimitMb,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <AntigravityMemoryLimitField
+              value={settings.antigravityMemoryRecycleLimitMb}
+              disabled={!hasServerTargets}
+              onCommit={(limitMb, options) =>
+                updateSettings({ antigravityMemoryRecycleLimitMb: limitMb }, options)
+              }
             />
           }
         />

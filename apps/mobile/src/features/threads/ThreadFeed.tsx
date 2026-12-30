@@ -2762,6 +2762,7 @@ function renderFeedEntry(
       presentation.forkDisruption !== undefined
     ) {
       const kind = presentation.forkDisruption.kind;
+      const reason = presentation.forkDisruption.reason;
       const yieldState =
         kind === "yield" ? props.forkDisruptionState.byYieldMessageId.get(message.id) : undefined;
       const continued = yieldState?.continued === true;
@@ -2776,8 +2777,8 @@ function renderFeedEntry(
       return (
         <>
           <ThreadContextDivider
-            label={props.m(forkDisruptionTimelineLabelKey({ kind, continued, active }))}
-            icon="arrow.triangle.branch"
+            label={props.m(forkDisruptionTimelineLabelKey({ kind, reason, continued, active }))}
+            icon={reason === "memory-recycle" ? "arrow.clockwise" : "arrow.triangle.branch"}
             iconColor={iconSubtleColor}
             active={active}
           />

@@ -322,6 +322,7 @@ const sameEntryRow = (
   left.data.showAssistantMeta === right.data.showAssistantMeta &&
   left.data.compactionActive === right.data.compactionActive &&
   left.data.forkDisruption?.kind === right.data.forkDisruption?.kind &&
+  left.data.forkDisruption?.reason === right.data.forkDisruption?.reason &&
   left.data.forkDisruption?.continued === right.data.forkDisruption?.continued &&
   left.data.forkDisruption?.active === right.data.forkDisruption?.active &&
   left.data.foldLoadFailed === right.data.foldLoadFailed &&
@@ -1886,19 +1887,31 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
           : null;
       const forkDisruption =
         message !== null && forkPresentation?.forkDisruption !== undefined
-          ? forkPresentation.forkDisruption.kind === "continue"
-            ? { kind: "continue" as const, continued: false, active: false }
-            : (() => {
-                const yieldState = forkDisruptionState.byYieldMessageId.get(message.id);
-                const continued = yieldState?.continued === true;
-                const active =
-                  !continued &&
-                  forkDisruptionState.openYieldMessageId === message.id &&
-                  (message.projectedItem?.item.status === "pending" ||
-                    message.projectedItem?.item.status === "running" ||
-                    (unsettledRunId !== null && message.runId === unsettledRunId));
-                return { kind: "yield" as const, continued, active };
-              })()
+          ? (() => {
+              const reason = forkPresentation.forkDisruption.reason;
+              if (forkPresentation.forkDisruption.kind === "continue") {
+                return {
+                  kind: "continue" as const,
+                  ...(reason === undefined ? {} : { reason }),
+                  continued: false,
+                  active: false,
+                };
+              }
+              const yieldState = forkDisruptionState.byYieldMessageId.get(message.id);
+              const continued = yieldState?.continued === true;
+              const active =
+                !continued &&
+                forkDisruptionState.openYieldMessageId === message.id &&
+                (message.projectedItem?.item.status === "pending" ||
+                  message.projectedItem?.item.status === "running" ||
+                  (unsettledRunId !== null && message.runId === unsettledRunId));
+              return {
+                kind: "yield" as const,
+                ...(reason === undefined ? {} : { reason }),
+                continued,
+                active,
+              };
+            })()
           : undefined;
       return {
         type: entryCellType(entry),

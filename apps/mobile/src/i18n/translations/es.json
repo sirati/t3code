@@ -14938,5 +14938,22 @@
   "233b6031315c1deb": "Hilo interrumpido para bifurcar · Continuado",
   "c714e1a0864afa51": "Continuado tras bifurcar",
   "f96abb0e50e1c725": "Interrumpiendo hilo para bifurcar",
-  "da8861c624616ffa": "Continuando tras bifurcar"
+  "da8861c624616ffa": "Continuando tras bifurcar",
+  "208d6ea565aaf7af": "Reducir límite de memoria de Antigravity",
+  "d76f2c84f062aca3": "Editar límite de memoria del harness de Antigravity",
+  "f980cbd8a645ac81": "Aumentar límite de memoria de Antigravity",
+  "a11352ac52199199": "Desactivado",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Límite de memoria del harness de Antigravity (MB)",
+  "a9319115203ef126": "0 desactiva el reciclaje automático.",
+  "37c38c31cb15628a": ["Restablecer límite de memoria a ", ["limitMb"], " MB"],
+  "465be721bf0fe201": "límite de memoria de antigravity",
+  "399bd96575fd08a8": "reciclar harness",
+  "24407c882bf468a3": "Límite de memoria del harness de Antigravity (MB)",
+  "63f7108725706c92": "Reciclando harness (límite de memoria)…",
+  "086a5448ed2566d8": "Harness reciclado",
+  "b0d4e15b5a6376e8": "Harness reciclado · Continuado",
+  "639e5a24157c934d": "Continuado tras reciclar el harness",
+  "9bff670421466b1a": "Reciclando harness (límite de memoria)",
+  "07c18b1eab9a9fac": "Continuando tras reciclar el harness"
 }

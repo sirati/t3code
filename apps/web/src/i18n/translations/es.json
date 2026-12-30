@@ -24199,5 +24199,18 @@
       "i": 1,
       "v": "v"
     }
-  ]
+  ],
+  "208d6ea565aaf7af": "Reducir límite de memoria de Antigravity",
+  "f980cbd8a645ac81": "Aumentar límite de memoria de Antigravity",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Límite de memoria del harness de Antigravity (MB)",
+  "94111b87dbd92ba5": "Recicla automáticamente procesos inactivos o pausables del harness de Antigravity que superen este límite de memoria (RSS + swap) sin detener tareas en segundo plano. 0 desactiva el reciclaje automático.",
+  "ada4356bed96a36a": "Restablecer límite de memoria del harness de Antigravity al valor predeterminado",
+  "1a58a9f36afeccc1": "antigravity agy harness memoria rss swap reciclar reiniciar limite ram mb",
+  "63f7108725706c92": "Reciclando harness (límite de memoria)…",
+  "086a5448ed2566d8": "Harness reciclado",
+  "b0d4e15b5a6376e8": "Harness reciclado · Continuado",
+  "639e5a24157c934d": "Continuado tras reciclar el harness",
+  "9bff670421466b1a": "Reciclando harness (límite de memoria)",
+  "07c18b1eab9a9fac": "Continuando tras reciclar el harness"
 }

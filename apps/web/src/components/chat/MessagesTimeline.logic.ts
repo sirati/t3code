@@ -11,6 +11,7 @@ import {
 } from "@t3tools/client-runtime/worktree-setup";
 import {
   deriveForkDisruptionTimelineState,
+  type ForkDisruptionReason,
   IDLE_COMPACTING_LABELS,
   IDLE_COMPACTION_TITLES,
   resolveUserMessagePresentation,
@@ -717,9 +718,10 @@ type MessagesTimelineRowContent =
       groupedWithPrevious?: boolean;
       /** Set when the message above is a steer too, so the label shows once. */
       continuesSteer?: boolean;
-      /** Set for cache-preserving fork yield/continue messages rendered as a system divider. */
+      /** Set for cache-preserving fork or harness recycle yield/continue messages rendered as a system divider. */
       forkDisruption?: {
         readonly kind: "yield" | "continue";
+        readonly reason?: ForkDisruptionReason | undefined;
         readonly continued: boolean;
         readonly active: boolean;
         readonly continueMessageId?: string | undefined;
@@ -1992,8 +1994,14 @@ export function deriveMessagesTimelineRows(
     if (presentation.attribution !== "fork-disruption" || !presentation.forkDisruption) {
       return undefined;
     }
+    const reason = presentation.forkDisruption.reason;
     if (presentation.forkDisruption.kind === "continue") {
-      return { kind: "continue", continued: false, active: false };
+      return {
+        kind: "continue",
+        ...(reason === undefined ? {} : { reason }),
+        continued: false,
+        active: false,
+      };
     }
     const yieldState = forkDisruptionState.byYieldMessageId.get(entry.message.id);
     const continued = yieldState?.continued === true;
@@ -2006,6 +2014,7 @@ export function deriveMessagesTimelineRows(
         (input.isWorking && unsettledRunId !== null && entry.message.runId === unsettledRunId));
     return {
       kind: "yield",
+      ...(reason === undefined ? {} : { reason }),
       continued,
       active,
       ...(yieldState?.continueMessageId === undefined

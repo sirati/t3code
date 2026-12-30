@@ -13,6 +13,8 @@ import {
   forkDisruptionTimelineLabelKey,
   isForkContinueMessage,
   isForkYieldMessage,
+  isMemoryRecycleContinueMessage,
+  isMemoryRecycleYieldMessage,
   resolveUserMessageFileCards,
   resolveUserMessageGrouping,
   resolveUserMessagePresentation,
@@ -384,5 +386,121 @@ describe("fork disruption detection and timeline melting", () => {
     ).toBe("Continued after fork");
     expect(forkDisruptionQueuedLabelKey("continue")).toBe("Continuing after fork");
     expect(forkDisruptionQueuedLabelKey("yield")).toBe("Disrupting thread to fork");
+  });
+
+  it("detects and melts memory-recycle yield/continue messages separately from fork messages", () => {
+    const yieldMessage = {
+      id: "memory-recycle:yield-msg:abc123",
+      role: "user",
+      text: "Please yield (end your turn) at the next clean boundary so T3 Code can recycle your Antigravity harness process (currently using 2.1 GiB memory).",
+      createdBy: "system" as const,
+      creationSource: "server" as const,
+      createdAt: "2026-04-01T10:05:00.000Z",
+    };
+    const continueMessage = {
+      id: "memory-recycle:continue-msg:abc123",
+      role: "user",
+      text: "continue",
+      createdBy: "system" as const,
+      creationSource: "server" as const,
+      createdAt: "2026-04-01T10:05:10.000Z",
+    };
+
+    expect(isMemoryRecycleYieldMessage(yieldMessage)).toBe(true);
+    expect(isMemoryRecycleYieldMessage({ ...yieldMessage, role: "assistant" })).toBe(false);
+    expect(isMemoryRecycleContinueMessage(continueMessage)).toBe(true);
+    expect(
+      isMemoryRecycleContinueMessage({
+        id: "user-1",
+        role: "user",
+        text: "continue",
+        createdBy: "user",
+      }),
+    ).toBe(false);
+
+    expect(resolveUserMessagePresentation(yieldMessage)).toEqual({
+      text: yieldMessage.text,
+      attribution: "fork-disruption",
+      scheduledTaskId: undefined,
+      forkDisruption: { kind: "yield", reason: "memory-recycle" },
+    });
+    expect(resolveUserMessagePresentation(continueMessage)).toEqual({
+      text: "continue",
+      attribution: "fork-disruption",
+      scheduledTaskId: undefined,
+      forkDisruption: { kind: "continue", reason: "memory-recycle" },
+    });
+
+    const state = deriveForkDisruptionTimelineState([
+      yieldMessage,
+      {
+        id: "assistant-1",
+        role: "assistant",
+        text: "Yielding now.",
+        createdAt: "2026-04-01T10:05:04.000Z",
+      },
+      continueMessage,
+    ]);
+    expect(state.byYieldMessageId.get(yieldMessage.id)).toEqual({
+      continued: true,
+      continueMessageId: continueMessage.id,
+      continueCreatedAt: "2026-04-01T10:05:10.000Z",
+    });
+    expect(state.absorbedContinueMessageIds.has(continueMessage.id)).toBe(true);
+    expect(state.openYieldMessageId).toBeNull();
+
+    // A fork continue never absorbs an open memory-recycle yield, and vice versa.
+    const mixed = deriveForkDisruptionTimelineState([
+      yieldMessage,
+      {
+        id: "cache-fork:continue-msg:orphan",
+        role: "user",
+        text: RESUME_AFTER_FORK_PROMPT,
+        createdBy: "system",
+        creationSource: "server",
+      },
+    ]);
+    expect(mixed.byYieldMessageId.get(yieldMessage.id)).toEqual({ continued: false });
+    expect(mixed.absorbedContinueMessageIds.has("cache-fork:continue-msg:orphan")).toBe(false);
+    expect(mixed.openYieldMessageId).toBe(yieldMessage.id);
+
+    expect(
+      forkDisruptionTimelineLabelKey({
+        kind: "yield",
+        reason: "memory-recycle",
+        continued: false,
+        active: true,
+      }),
+    ).toBe("Recycling harness (memory limit)…");
+    expect(
+      forkDisruptionTimelineLabelKey({
+        kind: "yield",
+        reason: "memory-recycle",
+        continued: false,
+        active: false,
+      }),
+    ).toBe("Recycled harness");
+    expect(
+      forkDisruptionTimelineLabelKey({
+        kind: "yield",
+        reason: "memory-recycle",
+        continued: true,
+        active: false,
+      }),
+    ).toBe("Recycled harness · Continued");
+    expect(
+      forkDisruptionTimelineLabelKey({
+        kind: "continue",
+        reason: "memory-recycle",
+        continued: false,
+        active: false,
+      }),
+    ).toBe("Continued after harness recycle");
+    expect(forkDisruptionQueuedLabelKey("yield", "memory-recycle")).toBe(
+      "Recycling harness (memory limit)",
+    );
+    expect(forkDisruptionQueuedLabelKey("continue", "memory-recycle")).toBe(
+      "Continuing after harness recycle",
+    );
   });
 });

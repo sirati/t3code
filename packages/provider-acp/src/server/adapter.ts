@@ -1444,9 +1444,14 @@ function acpUserMcpServers(
           name: server.name,
           command: resolveCommand(server.name, server.transport.command),
           args: [...server.transport.args],
-          env: Object.entries(mcpServerVariableRecord(server.transport.env)).map(
-            ([name, value]) => ({ name, value }),
-          ),
+          env: [
+            ...Object.entries(mcpServerVariableRecord(server.transport.env))
+              .filter(([name]) => name !== "T3CODE_MCP_SERVER")
+              .map(([name, value]) => ({ name, value })),
+            // Marks stdio MCP children so PortScanner and ProviderMemoryRecycleService distinguish
+            // them from user dev servers and background jobs (PortScanner.AGENT_MCP_SERVER_ENV).
+            { name: "T3CODE_MCP_SERVER", value: "1" },
+          ],
         }
       : {
           type: "http" as const,
@@ -1519,6 +1524,7 @@ export function acpMcpContext(
           value: server.transport.type === "http" ? server.transport.url : "",
         },
         { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
+        { name: "T3CODE_MCP_SERVER", value: "1" },
       ],
     })),
   ];
@@ -1533,6 +1539,7 @@ export function acpMcpContext(
           { name: "ELECTRON_RUN_AS_NODE", value: "1" },
           { name: "T3_ACP_MCP_ENDPOINT", value: session.endpoint },
           { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
+          { name: "T3CODE_MCP_SERVER", value: "1" },
           ...(bridgeToolExposure === undefined
             ? []
             : [{ name: "T3_ACP_MCP_TOOL_EXPOSURE", value: bridgeToolExposure }]),

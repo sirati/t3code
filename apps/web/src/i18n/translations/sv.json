@@ -24032,5 +24032,18 @@
       "i": 1,
       "v": "v"
     }
-  ]
+  ],
+  "208d6ea565aaf7af": "Minska minnesgräns för Antigravity",
+  "f980cbd8a645ac81": "Öka minnesgräns för Antigravity",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Minnesgräns för Antigravity-harness (MB)",
+  "94111b87dbd92ba5": "Startar automatiskt om inaktiva eller avbrytbara Antigravity-harnessprocesser över denna minnesgräns (RSS + swap) utan att stoppa bakgrundsjobb. 0 inaktiverar automatisk omstart.",
+  "ada4356bed96a36a": "Återställ minnesgräns för Antigravity-harness till standard",
+  "1a58a9f36afeccc1": "antigravity agy harness minne rss swap omstart återvinn gräns ram mb",
+  "63f7108725706c92": "Startar om harness (minnesgräns)…",
+  "086a5448ed2566d8": "Startade om harness",
+  "b0d4e15b5a6376e8": "Startade om harness · Fortsatte",
+  "639e5a24157c934d": "Fortsatte efter omstart av harness",
+  "9bff670421466b1a": "Startar om harness (minnesgräns)",
+  "07c18b1eab9a9fac": "Fortsätter efter omstart av harness"
 }

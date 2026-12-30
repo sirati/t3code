@@ -3847,6 +3847,7 @@ describe("AcpAdapter", () => {
             { name: "ELECTRON_RUN_AS_NODE", value: "1" },
             { name: "T3_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:43123/mcp" },
             { name: "T3_ACP_MCP_AUTHORIZATION", value: "Bearer target-thread-token" },
+            { name: "T3CODE_MCP_SERVER", value: "1" },
           ],
         },
       ]);

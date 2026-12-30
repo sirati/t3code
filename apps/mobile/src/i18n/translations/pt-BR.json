@@ -14922,5 +14922,22 @@
   "233b6031315c1deb": "Thread interrompida para fazer fork · Continuada",
   "c714e1a0864afa51": "Continuada após o fork",
   "f96abb0e50e1c725": "Interrompendo thread para fazer fork",
-  "da8861c624616ffa": "Continuando após o fork"
+  "da8861c624616ffa": "Continuando após o fork",
+  "208d6ea565aaf7af": "Diminuir limite de memória do Antigravity",
+  "d76f2c84f062aca3": "Editar limite de memória do harness do Antigravity",
+  "f980cbd8a645ac81": "Aumentar limite de memória do Antigravity",
+  "a11352ac52199199": "Desativado",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Limite de memória do harness do Antigravity (MB)",
+  "a9319115203ef126": "0 desativa a reciclagem automática.",
+  "37c38c31cb15628a": ["Redefinir limite de memória para ", ["limitMb"], " MB"],
+  "465be721bf0fe201": "limite de memória antigravity",
+  "399bd96575fd08a8": "reciclar harness",
+  "24407c882bf468a3": "Limite de memória do harness do Antigravity (MB)",
+  "63f7108725706c92": "Reciclando harness (limite de memória)…",
+  "086a5448ed2566d8": "Harness reciclado",
+  "b0d4e15b5a6376e8": "Harness reciclado · Continuado",
+  "639e5a24157c934d": "Continuado após reciclar o harness",
+  "9bff670421466b1a": "Reciclando harness (limite de memória)",
+  "07c18b1eab9a9fac": "Continuando após reciclar o harness"
 }

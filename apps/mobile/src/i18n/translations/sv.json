@@ -14781,5 +14781,22 @@
   "233b6031315c1deb": "Avbröt tråd för att forka · Fortsatte",
   "c714e1a0864afa51": "Fortsatte efter fork",
   "f96abb0e50e1c725": "Avbryter tråd för att forka",
-  "da8861c624616ffa": "Fortsätter efter fork"
+  "da8861c624616ffa": "Fortsätter efter fork",
+  "208d6ea565aaf7af": "Minska minnesgräns för Antigravity",
+  "d76f2c84f062aca3": "Redigera minnesgräns för Antigravity-harness",
+  "f980cbd8a645ac81": "Öka minnesgräns för Antigravity",
+  "a11352ac52199199": "Av",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Minnesgräns för Antigravity-harness (MB)",
+  "a9319115203ef126": "0 inaktiverar automatisk omstart.",
+  "37c38c31cb15628a": ["Återställ minnesgräns till ", ["limitMb"], " MB"],
+  "465be721bf0fe201": "minnesgräns för antigravity",
+  "399bd96575fd08a8": "starta om harness",
+  "24407c882bf468a3": "Minnesgräns för Antigravity-harness (MB)",
+  "63f7108725706c92": "Startar om harness (minnesgräns)…",
+  "086a5448ed2566d8": "Startade om harness",
+  "b0d4e15b5a6376e8": "Startade om harness · Fortsatte",
+  "639e5a24157c934d": "Fortsatte efter omstart av harness",
+  "9bff670421466b1a": "Startar om harness (minnesgräns)",
+  "07c18b1eab9a9fac": "Fortsätter efter omstart av harness"
 }

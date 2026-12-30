@@ -575,6 +575,14 @@ export interface SessionKeeperShape {
   ) => ReattachedKeptTurns | undefined;
   /** Whether a registered session's keeper pass-through is still alive and answering probes. */
   readonly isSessionAlive: (providerSessionId: ProviderSessionId) => Effect.Effect<boolean>;
+  /** Registered keeper process metadata for a live session, if any. */
+  readonly getRegisteredSessionProcess?: (providerSessionId: ProviderSessionId) =>
+    | {
+        readonly pid: number;
+        readonly unit: string | undefined;
+        readonly socket: string;
+      }
+    | undefined;
 }
 
 export class SessionKeeper extends Context.Service<SessionKeeper, SessionKeeperShape>()(
@@ -1433,6 +1441,15 @@ const make = Effect.gen(function* () {
         return sessions.get(providerSessionId) === session;
       });
     }),
+    getRegisteredSessionProcess: (providerSessionId) => {
+      const session = sessions.get(providerSessionId);
+      if (session === undefined) return undefined;
+      return {
+        pid: session.pid,
+        unit: session.unit,
+        socket: session.socket,
+      };
+    },
     offerLegacyContinuation,
     resumeKept: Effect.forEach(
       [...kept.values()]

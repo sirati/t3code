@@ -40,6 +40,46 @@ describe("IndexedDB thread cache", () => {
       yield* cache.saveThread(environmentId, { snapshotSequence: 12, projection });
       expect(yield* sequenceAfter(11)).toEqual(Option.some(12));
       expect(yield* sequenceAfter(13)).toEqual(Option.some(13));
+
+      // Oversized snapshots evict an older disk entry while leaving a newer one intact.
+      const oversizedProjection = {
+        ...projection,
+        thread: { ...projection.thread, title: "x".repeat(4 * 1024 * 1024 + 1024) },
+      };
+      expect(
+        yield* cache.saveThreadIfNewer(
+          environmentId,
+          { snapshotSequence: 14, projection: oversizedProjection },
+          () => false,
+        ),
+      ).toBe(false);
+      expect(yield* cache.loadThread(environmentId, projection.thread.id)).toEqual(
+        Option.some({ snapshotSequence: 13, projection }),
+      );
+      expect(
+        yield* cache.saveThreadIfNewer(
+          environmentId,
+          { snapshotSequence: 14, projection: oversizedProjection },
+          () => true,
+        ),
+      ).toBe(false);
+      expect(yield* cache.loadThread(environmentId, projection.thread.id)).toEqual(Option.none());
+
+      yield* cache.saveThread(environmentId, { snapshotSequence: 16, projection });
+      expect(
+        yield* cache.saveThreadIfNewer(
+          environmentId,
+          { snapshotSequence: 14, projection: oversizedProjection },
+          () => true,
+        ),
+      ).toBe(false);
+      expect(
+        Option.map(
+          yield* cache.loadThread(environmentId, projection.thread.id),
+          (snapshot) => snapshot.snapshotSequence,
+        ),
+      ).toEqual(Option.some(16));
+
       yield* cache.clear(environmentId);
     }).pipe(Effect.provide(ConnectionStorage.layer)),
   );

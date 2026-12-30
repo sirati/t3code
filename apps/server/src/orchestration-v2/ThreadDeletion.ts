@@ -2,6 +2,7 @@ import type {
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
   OrchestrationV2ThreadProjection,
+  ProviderSessionId,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -28,6 +29,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     | "providerSessions"
   >;
   readonly attachmentIds: ReadonlyArray<string>;
+  readonly sharedSessionIds?: ReadonlySet<ProviderSessionId>;
   readonly now: DateTime.Utc;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
 }): Effect.fn.Return<ThreadDeletionPlan, IdAllocator.IdAllocatorV2Error> {
@@ -219,6 +221,26 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
   for (const session of projection.providerSessions) {
     // An errored session can still own a reusable live runtime.
     if (session.status === "stopped") continue;
+    const stopSession =
+      session.status !== "error" &&
+      !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+      !(input.sharedSessionIds?.has(session.id) ?? false);
+    if (stopSession) {
+      yield* emitEvent({
+        type: "provider-session.updated",
+        threadId: command.threadId,
+        driver: session.driver,
+        providerInstanceId: session.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...session,
+          status: "stopped",
+          ...(session.extensionStatuses === undefined ? {} : { extensionStatuses: [] }),
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+    }
     yield* emitEvent({
       type: "provider-session.detached",
       threadId: command.threadId,

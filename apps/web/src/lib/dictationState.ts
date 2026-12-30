@@ -63,6 +63,8 @@ export const dictationState = createStore<{
   cancel: null,
 }));
 
+export type DictationStateSnapshot = ReturnType<typeof dictationState.getState>;
+
 export const dictationTargetIdForDraft = (draftKey: string) => `draft:${draftKey}`;
 
 export const dictationTargetIdForCitation = (scope: string, citationKey: string) =>

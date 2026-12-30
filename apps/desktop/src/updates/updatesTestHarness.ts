@@ -12,6 +12,7 @@ import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopNetworkCost from "../app/DesktopNetworkCost.ts";
+import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -19,6 +20,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopSshEnvironment from "../ssh/DesktopSshEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
+import * as DesktopExternalUpdates from "./DesktopExternalUpdates.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
 
@@ -52,6 +54,8 @@ export interface UpdatesHarnessOptions {
   /** Adds a WSL backend beside the primary, as on a Windows host with WSL enabled. */
   readonly wslBackend?: boolean;
   readonly metered?: boolean;
+  readonly files?: Readonly<Record<string, string>>;
+  readonly existingPaths?: ReadonlyArray<string>;
 }
 
 export function makeHarness(options: UpdatesHarnessOptions = {}) {
@@ -128,6 +132,19 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
           }),
       ).pipe(Effect.asVoid),
   } satisfies ElectronUpdater.ElectronUpdater["Service"]);
+
+  const layerApp = Layer.mock(ElectronApp.ElectronApp, {
+    on: (eventName, listener) =>
+      Effect.acquireRelease(
+        Effect.sync(() =>
+          addListener(eventName, listener as unknown as (...args: readonly unknown[]) => void),
+        ),
+        () =>
+          Effect.sync(() =>
+            removeListener(eventName, listener as unknown as (...args: readonly unknown[]) => void),
+          ),
+      ).pipe(Effect.asVoid),
+  });
 
   const layerPowerMonitor = Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor, {
     onSimpleEvent: (eventName, listener) =>
@@ -271,6 +288,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
 
   const updateRestartMarkers = new Set<string>();
   const updateMarkerContents = new Map<string, string>();
+  const extraFiles = new Map<string, string>(Object.entries(options.files ?? {}));
+  const extraExistingPaths = new Set<string>(options.existingPaths ?? []);
   const installRecords = new Map<string, string>();
   const deletedFiles = new Set<string>();
   let previousInstallRecord = options.installRecord;
@@ -291,25 +310,31 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
               pathOrDescriptor: path,
             }),
           ),
-    readFileString: (path) => {
+    readFileString: Effect.fn("readFileString")(function* (path) {
       const marker = updateMarkerContents.get(path);
-      if (marker !== undefined) return Effect.succeed(marker);
+      if (marker !== undefined) return marker;
+      const extraFile = extraFiles.get(path);
+      if (extraFile !== undefined) return extraFile;
       const installRecord = isInstallRecord(path)
         ? (installRecords.get(path) ?? previousInstallRecord)
         : undefined;
-      if (installRecord !== undefined) return Effect.succeed(installRecord);
-      return path === "/missing/resources/package-type" && options.packageType !== undefined
-        ? Effect.succeed(options.packageType)
-        : Effect.fail(
-            PlatformError.systemError({
-              module: "FileSystem",
-              method: "readFileString",
-              _tag: "NotFound",
-              pathOrDescriptor: path,
-            }),
-          );
-    },
-    exists: (path) => Effect.succeed(!deletedFiles.has(path)),
+      if (installRecord !== undefined) return installRecord;
+      if (path === "/missing/resources/package-type" && options.packageType !== undefined) {
+        return options.packageType;
+      }
+      return yield* PlatformError.systemError({
+        module: "FileSystem",
+        method: "readFileString",
+        _tag: "NotFound",
+        pathOrDescriptor: path,
+      });
+    }),
+    exists: (path) =>
+      Effect.succeed(
+        extraExistingPaths.size > 0
+          ? extraExistingPaths.has(path) || extraFiles.has(path) || !deletedFiles.has(path)
+          : !deletedFiles.has(path),
+      ),
     makeDirectory: () => Effect.void,
     writeFileString: (path, data) =>
       Effect.sync(() => {
@@ -335,6 +360,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   });
 
   const layer = DesktopUpdates.layer.pipe(
+    Layer.provideMerge(DesktopExternalUpdates.layer),
     Layer.provide(Layer.succeed(HostProcess.UserId, 1000)),
     Layer.provide(layerFileSystem),
     Layer.provide(DesktopUpdatePolicy.layerTest(options.policy)),
@@ -345,6 +371,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
         }),
       }),
     ),
+    Layer.provideMerge(layerApp),
     Layer.provideMerge(layerUpdater),
     Layer.provideMerge(layerPowerMonitor),
     Layer.provideMerge(layerWindow),
@@ -367,6 +394,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
 
   return {
     layer,
+    extraFiles,
+    extraExistingPaths,
     checkCount: () => checkCount,
     handoffCount: () => handoffCount,
     quitAndInstalls: () => quitAndInstallCount,

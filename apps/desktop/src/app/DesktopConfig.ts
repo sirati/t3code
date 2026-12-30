@@ -58,6 +58,8 @@ export const DesktopConfig = Config.all({
     Config.withDefault("http/json"),
   ),
   desktopLauncherPath: trimmedString("T3CODE_DESKTOP_LAUNCHER_PATH"),
+  externalRuntimeManifestPath: trimmedString("T3CODE_EXTERNAL_RUNTIME_MANIFEST"),
+  bootedBuildId: trimmedString("T3CODE_BOOTED_BUILD_ID"),
   appImagePath: trimmedString("APPIMAGE"),
   disableAutoUpdate: optionalBoolean("T3CODE_DISABLE_AUTO_UPDATE"),
   mockUpdates: optionalBoolean("T3CODE_DESKTOP_MOCK_UPDATES"),

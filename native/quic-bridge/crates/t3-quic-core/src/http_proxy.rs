@@ -78,7 +78,7 @@ const FRAME_ERROR_CLOSE: u8 = 0x05;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_META_BYTES: usize = 512 * 1024;
 const CHUNK_PROMOTE_READ_TIMEOUT: Duration = Duration::from_millis(40);
-const IO_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const IO_CHUNK_BYTES: usize = 64 * 1024;
 
 pub async fn bridge_quic_and_tcp(
     mut send: quinn::SendStream,
@@ -226,13 +226,13 @@ pub async fn bridge_quic_and_tcp_metered(
 }
 
 #[derive(Debug, Clone)]
-struct ParsedHttpHead {
+pub(crate) struct ParsedHttpHead {
     raw: Vec<u8>,
     method: Option<String>,
     path: Option<String>,
-    status_code: Option<u16>,
-    content_length: Option<u64>,
-    is_chunked: bool,
+    pub(crate) status_code: Option<u16>,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) is_chunked: bool,
     is_upgrade: bool,
     is_sse: bool,
     expect_continue: bool,
@@ -283,7 +283,7 @@ fn is_http_request_prefix(buf: &[u8]) -> bool {
     METHODS.iter().any(|m| buf.starts_with(m))
 }
 
-fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
+pub(crate) fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
     let text = std::str::from_utf8(&raw).ok()?;
     let mut lines = text.split("\r\n");
     let first_line = lines.next()?;
@@ -430,7 +430,7 @@ fn inject_quic_bulk_request_header(raw_head: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn read_http_head<R: AsyncRead + Unpin>(
+pub(crate) async fn read_http_head<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> io::Result<Option<Vec<u8>>> {
     let mut head = Vec::with_capacity(1024);
@@ -670,7 +670,7 @@ async fn forward_framed_chunks_to_async<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn read_u8(recv: &mut quinn::RecvStream) -> io::Result<u8> {
+pub(crate) async fn read_u8(recv: &mut quinn::RecvStream) -> io::Result<u8> {
     let mut b = [0u8; 1];
     recv.read_exact(&mut b)
         .await
@@ -678,7 +678,7 @@ async fn read_u8(recv: &mut quinn::RecvStream) -> io::Result<u8> {
     Ok(b[0])
 }
 
-async fn read_u32(recv: &mut quinn::RecvStream) -> io::Result<u32> {
+pub(crate) async fn read_u32(recv: &mut quinn::RecvStream) -> io::Result<u32> {
     let mut b = [0u8; 4];
     recv.read_exact(&mut b)
         .await
@@ -686,7 +686,7 @@ async fn read_u32(recv: &mut quinn::RecvStream) -> io::Result<u32> {
     Ok(u32::from_be_bytes(b))
 }
 
-async fn read_u64(recv: &mut quinn::RecvStream) -> io::Result<u64> {
+pub(crate) async fn read_u64(recv: &mut quinn::RecvStream) -> io::Result<u64> {
     let mut b = [0u8; 8];
     recv.read_exact(&mut b)
         .await
@@ -2510,13 +2510,13 @@ pub struct RpcStreamResponseHead {
     pub headers: HashMap<String, String>,
 }
 
-fn sanitize_http_header_value(raw: &str) -> String {
+pub(crate) fn sanitize_http_header_value(raw: &str) -> String {
     raw.chars()
         .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
         .collect()
 }
 
-fn parse_http_response_headers(raw_head: &[u8]) -> HashMap<String, String> {
+pub(crate) fn parse_http_response_headers(raw_head: &[u8]) -> HashMap<String, String> {
     let mut headers = HashMap::new();
     let Ok(text) = std::str::from_utf8(raw_head) else {
         return headers;
@@ -2644,6 +2644,18 @@ async fn write_rpc_chunk_if_alive(send: &mut quinn::SendStream, data: &[u8]) -> 
     send.write_all(&len.to_be_bytes()).await?;
     send.write_all(data).await?;
     Ok(())
+}
+
+const RECV_FIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Wait briefly for the peer's half-close FIN before dropping `recv` so Quinn does not emit a
+/// `STOP_SENDING` frame that makes browser WebTransport `writer.close()` reject on fast replies.
+pub(crate) async fn drain_recv_fin(recv: &mut quinn::RecvStream) {
+    let _ = tokio::time::timeout(RECV_FIN_DRAIN_TIMEOUT, async {
+        let mut scratch = [0u8; 64];
+        while matches!(recv.read(&mut scratch).await, Ok(Some(_))) {}
+    })
+    .await;
 }
 
 /// Server-side handler for `STREAM_KIND_RPC_STREAM (0x07)`.
@@ -2815,17 +2827,28 @@ pub async fn handle_server_rpc_stream(
         return;
     }
 
-    if !response_has_no_body(Some("POST"), Some(status)) {
+    forward_http_response_body_chunks(&mut send, &mut reader, &parsed_resp, "POST").await;
+    drain_recv_fin(&mut recv).await;
+}
+
+pub(crate) async fn forward_http_response_body_chunks(
+    send: &mut quinn::SendStream,
+    reader: &mut BufReader<TcpStream>,
+    parsed_resp: &ParsedHttpHead,
+    req_method: &str,
+) {
+    let status = parsed_resp.status_code.unwrap_or(502);
+    if !response_has_no_body(Some(req_method), Some(status)) {
         if parsed_resp.is_chunked {
             loop {
                 let next_chunk = tokio::select! {
                     biased;
                     _ = send.stopped() => return,
-                    res = read_next_http_chunk(&mut reader) => res,
+                    res = read_next_http_chunk(reader) => res,
                 };
                 match next_chunk {
                     Ok(Some(data)) => {
-                        if write_rpc_chunk_if_alive(&mut send, &data).await.is_err() {
+                        if write_rpc_chunk_if_alive(send, &data).await.is_err() {
                             return;
                         }
                     }
@@ -2849,10 +2872,7 @@ pub async fn handle_server_rpc_stream(
                     Ok(0) => break,
                     Ok(n) => {
                         remaining -= n as u64;
-                        if write_rpc_chunk_if_alive(&mut send, &buf[..n])
-                            .await
-                            .is_err()
-                        {
+                        if write_rpc_chunk_if_alive(send, &buf[..n]).await.is_err() {
                             return;
                         }
                     }
@@ -2873,10 +2893,7 @@ pub async fn handle_server_rpc_stream(
                 match read_res {
                     Ok(0) => break,
                     Ok(n) => {
-                        if write_rpc_chunk_if_alive(&mut send, &buf[..n])
-                            .await
-                            .is_err()
-                        {
+                        if write_rpc_chunk_if_alive(send, &buf[..n]).await.is_err() {
                             return;
                         }
                     }
@@ -2999,10 +3016,18 @@ mod tests {
                 .as_nanos()
         ));
         let identity = crate::tls::load_or_create_server_identity(&cert_dir).unwrap();
+        let wt_certs = crate::tls::WebTransportCertManager::load_or_create(
+            &cert_dir,
+            crate::transport::default_crypto_provider(),
+        )
+        .unwrap();
         let fp = crate::tls::decode_fingerprint_hex(&identity.fingerprint_sha256).unwrap();
-        let server_cfg =
-            crate::transport::build_interactive_server_config(&identity, crate::transport::DEFAULT_ALPN)
-                .unwrap();
+        let server_cfg = crate::transport::build_interactive_server_config(
+            &identity,
+            wt_certs,
+            crate::transport::DEFAULT_ALPN,
+        )
+        .unwrap();
         let client_tls =
             crate::transport::build_interactive_client_tls(fp, crate::transport::DEFAULT_ALPN)
                 .unwrap();

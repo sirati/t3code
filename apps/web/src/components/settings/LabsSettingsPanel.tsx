@@ -10,6 +10,7 @@ import { T, useGT, useMessages } from "gt-react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
+import { getBrowserWebTransportManager } from "~/connection/quicPlatform";
 import {
   updateClientSettings,
   useClientSettings,
@@ -45,7 +46,9 @@ export function LabsSettingsPanel() {
         <BackgroundCompactionRow />
         {isElectron && !isMacPlatform(navigator.platform) ? <KeepRunningInTrayRow /> : null}
         <DeleteOldToolCallsRow />
-        {window.desktopBridge?.quic !== undefined ? <QuicTransportRow /> : null}
+        {window.desktopBridge?.quic !== undefined || getBrowserWebTransportManager() !== null ? (
+          <QuicTransportRow />
+        ) : null}
       </SettingsSection>
       <HiddenSettingsSection />
     </SettingsPageContainer>

@@ -55,7 +55,7 @@ import {
 import {
   canUpgradeLeaseToQuic,
   checkQuicUpgrade,
-  isLoopbackHttpBaseUrl,
+  isQuicActive,
   QUIC_UPGRADE_INITIAL_CHECK_DELAY_MS,
 } from "./quicRoutePolicy.ts";
 
@@ -1191,8 +1191,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         const connected =
           exit !== undefined &&
           Exit.isSuccess(exit) &&
-          (upgradeOptions?.requireQuicLoopback !== true ||
-            isLoopbackHttpBaseUrl(exit.value.lease.prepared.httpBaseUrl));
+          (upgradeOptions?.requireQuicLoopback !== true || isQuicActive(exit.value.lease.prepared));
         // A resume already replacing this session keeps its own replacement.
         if (live && connected && replacement === undefined) {
           replacement = dial;

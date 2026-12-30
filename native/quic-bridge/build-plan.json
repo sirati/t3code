@@ -1,28 +1,28 @@
 {
   "version": 2,
   "roots": [
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-mobile#0.2.0",
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-node#0.2.0",
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-server#0.2.0"
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-mobile#0.2.0",
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-node#0.2.0",
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-server#0.2.0"
   ],
   "workspaceMembers": {
-    "t3-quic-core": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
-    "t3-quic-mobile": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-mobile#0.2.0",
-    "t3-quic-node": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-node#0.2.0",
-    "t3-quic-server": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-server#0.2.0"
+    "t3-quic-core": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
+    "t3-quic-mobile": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-mobile#0.2.0",
+    "t3-quic-node": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-node#0.2.0",
+    "t3-quic-server": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-server#0.2.0"
   },
-  "cargoLockHash": "43ab72fe9dbdc277efbb92f6d6c14203362f19b8ed690323f77318d1a7c73607",
-  "inputsHash": "edd85076bc36c817ab0942e7cb03569baa00024c4f15df657fefa6ded2f7dd39",
+  "cargoLockHash": "9d3525665d4db0d724d4e640fe2623e86b0de2c936a88ed55a231b03107d8314",
+  "inputsHash": "09fcb8fcf850d249bf55a063823412cccedd257ff01235bbd9ef4b210c3a6827",
   "manifestHashes": {
-    "Cargo.toml": "8b3a4a52a5a9c15ffab31abaa5335778f22043d4792aba162c4253da5a22f003",
-    "crates/t3-quic-core/Cargo.toml": "2508c0f72937a3b8cc3f55eb3dd192c71a25f330118ff1e094a50b50d4ec9e22",
+    "Cargo.toml": "067caab4942c73f007a07a9e8d3dca03584a7d1a9b836f5823ad928695ee20be",
+    "crates/t3-quic-core/Cargo.toml": "875f29dd91661584d318a905ad7970dc2667c0c8c22def58487f40b8c5cbe01d",
     "crates/t3-quic-mobile/Cargo.toml": "aab837ea20286fb734ea894178311a75943c3162e76970c26745eecec695b06c",
     "crates/t3-quic-node/Cargo.toml": "385674fdbca8df35caa0bf79bc5e03cb3b1849d55fc797e480349abbe4b6662a",
     "crates/t3-quic-server/Cargo.toml": "420c6e83b08588ab2419da9614ff2adf54b740a31681b2642b8fba7ab44fb469"
   },
   "crates": {
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0": {
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0": {
       "crateName": "t3-quic-core",
       "version": "0.2.0",
       "edition": "2024",
@@ -40,6 +40,10 @@
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.2",
           "externCrateName": "bytes"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#http@1.6.0",
+          "externCrateName": "http"
         },
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#oxbulk-core@0.1.1",
@@ -94,8 +98,24 @@
           "externCrateName": "tempfile"
         },
         {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.21",
+          "externCrateName": "thiserror"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#time@0.3.55",
+          "externCrateName": "time"
+        },
+        {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.54.2",
           "externCrateName": "tokio"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#url@2.5.9",
+          "externCrateName": "url"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#web-transport-proto@0.2.8",
+          "externCrateName": "web_transport_proto"
         }
       ],
       "buildDependencies": [],
@@ -108,7 +128,7 @@
       "links": null,
       "license": "MIT"
     },
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-mobile#0.2.0": {
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-mobile#0.2.0": {
       "crateName": "t3-quic-mobile",
       "version": "0.2.0",
       "edition": "2024",
@@ -120,7 +140,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -148,7 +168,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -171,7 +191,7 @@
       "links": null,
       "license": "MIT"
     },
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-node#0.2.0": {
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-node#0.2.0": {
       "crateName": "t3-quic-node",
       "version": "0.2.0",
       "edition": "2024",
@@ -183,7 +203,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -225,7 +245,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -252,7 +272,7 @@
       "links": null,
       "license": "MIT"
     },
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-server#0.2.0": {
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-server#0.2.0": {
       "crateName": "t3-quic-server",
       "version": "0.2.0",
       "edition": "2024",
@@ -264,7 +284,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -302,7 +322,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -1121,6 +1141,43 @@
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/traits"
     },
+    "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7": {
+      "crateName": "displaydoc",
+      "version": "0.2.7",
+      "edition": "2021",
+      "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": true,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["proc-macro"],
+      "links": null,
+      "authors": ["Jane Lusby <jlusby@yaah.dev>"],
+      "description": "A derive macro for implementing the display Trait via a doc comment and string interpolation ",
+      "homepage": "https://github.com/yaahc/displaydoc",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/yaahc/displaydoc"
+    },
     "registry+https://github.com/rust-lang/crates.io-index#dunce@1.0.5": {
       "crateName": "dunce",
       "version": "1.0.5",
@@ -1281,6 +1338,34 @@
       "description": "A fast, non-cryptographic, minimally DoS-resistant hashing algorithm.",
       "license": "Zlib",
       "repository": "https://github.com/orlp/foldhash"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#form_urlencoded@1.2.3": {
+      "crateName": "form_urlencoded",
+      "version": "1.2.3",
+      "edition": "2018",
+      "sha256": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["alloc", "std"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#percent-encoding@2.3.2",
+          "externCrateName": "percent_encoding"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "Parser and serializer for the application/x-www-form-urlencoded syntax, as used by HTML forms.",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url"
     },
     "registry+https://github.com/rust-lang/crates.io-index#futures-channel@0.3.34": {
       "crateName": "futures-channel",
@@ -1737,6 +1822,404 @@
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-random/getrandom"
     },
+    "registry+https://github.com/rust-lang/crates.io-index#http@1.6.0": {
+      "crateName": "http",
+      "version": "1.6.0",
+      "edition": "2021",
+      "sha256": "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["default", "std"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.2",
+          "externCrateName": "bytes"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#itoa@1.0.19",
+          "externCrateName": "itoa"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": [
+        "Alex Crichton <alex@alexcrichton.com>",
+        "Carl Lerche <me@carllerche.com>",
+        "Sean McArthur <sean@seanmonstar.com>"
+      ],
+      "description": "A set of types for representing HTTP requests and responses. ",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/hyperium/http"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_collections@2.4.0": {
+      "crateName": "icu_collections",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#potential_utf@0.1.6",
+          "externCrateName": "potential_utf"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#utf8_iter@1.1.0",
+          "externCrateName": "utf8_iter"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4",
+          "externCrateName": "yoke"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Collection of API for use in ICU libraries.",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_locale_core@2.4.0": {
+      "crateName": "icu_locale_core",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["zerovec"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#litemap@0.8.3",
+          "externCrateName": "litemap"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#tinystr@0.8.5",
+          "externCrateName": "tinystr"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#writeable@0.6.4",
+          "externCrateName": "writeable"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "API for managing Unicode Language and Locale Identifiers",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_normalizer@2.4.0": {
+      "crateName": "icu_normalizer",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["compiled_data"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_collections@2.4.0",
+          "externCrateName": "icu_collections"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_normalizer_data@2.4.0",
+          "externCrateName": "icu_normalizer_data"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_provider@2.4.0",
+          "externCrateName": "icu_provider"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.7",
+          "externCrateName": "smallvec"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "API for normalizing text into Unicode Normalization Forms",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_normalizer_data@2.4.0": {
+      "crateName": "icu_normalizer_data",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Data for the icu_normalizer crate",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_properties@2.4.0": {
+      "crateName": "icu_properties",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["compiled_data"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_collections@2.4.0",
+          "externCrateName": "icu_collections"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_locale_core@2.4.0",
+          "externCrateName": "icu_locale_core"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_properties_data@2.4.0",
+          "externCrateName": "icu_properties_data"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_provider@2.4.0",
+          "externCrateName": "icu_provider"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerotrie@0.2.5",
+          "externCrateName": "zerotrie"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Definitions for Unicode properties",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_properties_data@2.4.0": {
+      "crateName": "icu_properties_data",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Data for the icu_properties crate",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_provider@2.4.0": {
+      "crateName": "icu_provider",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["baked"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_locale_core@2.4.0",
+          "externCrateName": "icu_locale_core"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#writeable@0.6.4",
+          "externCrateName": "writeable"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4",
+          "externCrateName": "yoke"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerotrie@0.2.5",
+          "externCrateName": "zerotrie"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Trait and struct definitions for the ICU data provider",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#idna@1.1.0": {
+      "crateName": "idna",
+      "version": "1.1.0",
+      "edition": "2018",
+      "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["alloc", "compiled_data", "std"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#idna_adapter@1.2.2",
+          "externCrateName": "idna_adapter"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.7",
+          "externCrateName": "smallvec"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#utf8_iter@1.1.0",
+          "externCrateName": "utf8_iter"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "IDNA (Internationalizing Domain Names in Applications) and Punycode.",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url/"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#idna_adapter@1.2.2": {
+      "crateName": "idna_adapter",
+      "version": "1.2.2",
+      "edition": "2024",
+      "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["compiled_data"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_normalizer@2.4.0",
+          "externCrateName": "icu_normalizer"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_properties@2.4.0",
+          "externCrateName": "icu_properties"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "Back end adapter for idna",
+      "homepage": "https://docs.rs/crate/idna_adapter/latest",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/hsivonen/idna_adapter"
+    },
     "registry+https://github.com/rust-lang/crates.io-index#inout@0.1.4": {
       "crateName": "inout",
       "version": "0.1.4",
@@ -2053,6 +2536,41 @@
       "description": "Generated bindings for Linux's userspace API",
       "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "repository": "https://github.com/sunfishcode/linux-raw-sys"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#litemap@0.8.3": {
+      "crateName": "litemap",
+      "version": "0.8.3",
+      "edition": "2021",
+      "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "crateTests": [
+        {
+          "name": "serde",
+          "path": "tests/serde.rs",
+          "requiredFeatures": ["serde"]
+        },
+        {
+          "name": "store",
+          "path": "tests/store.rs",
+          "requiredFeatures": ["testing"]
+        }
+      ],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "A key-value Map implementation based on a flat, sorted Vec.",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35": {
       "crateName": "log",
@@ -2516,6 +3034,29 @@
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/sirati/quinn-bulk"
     },
+    "registry+https://github.com/rust-lang/crates.io-index#percent-encoding@2.3.2": {
+      "crateName": "percent-encoding",
+      "version": "2.3.2",
+      "edition": "2018",
+      "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["alloc", "std"],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "Percent encoding and decoding",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url/"
+    },
     "registry+https://github.com/rust-lang/crates.io-index#pin-project-lite@0.2.19": {
       "crateName": "pin-project-lite",
       "version": "0.2.19",
@@ -2618,6 +3159,35 @@
       "description": "Portable atomic types including support for 128-bit atomics, atomic float, etc. ",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/taiki-e/portable-atomic"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#potential_utf@0.1.6": {
+      "crateName": "potential_utf",
+      "version": "0.1.6",
+      "edition": "2021",
+      "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["zerovec"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Unvalidated string and character types",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#powerfmt@0.2.1": {
       "crateName": "powerfmt",
@@ -3786,6 +4356,30 @@
       "license": "MIT",
       "repository": "https://github.com/tokio-rs/slab"
     },
+    "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.7": {
+      "crateName": "smallvec",
+      "version": "1.16.7",
+      "edition": "2018",
+      "sha256": "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["const_generics"],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The Servo Project Developers"],
+      "description": "'Small vector' optimization: store up to a small number of items on the stack",
+      "homepage": "https://smallvec.rs",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/smallvec/smallvec"
+    },
     "registry+https://github.com/rust-lang/crates.io-index#socket2@0.6.7": {
       "crateName": "socket2",
       "version": "0.6.7",
@@ -3817,6 +4411,29 @@
       "homepage": "https://github.com/rust-lang/socket2",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-lang/socket2"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#stable_deref_trait@1.2.1": {
+      "crateName": "stable_deref_trait",
+      "version": "1.2.1",
+      "edition": "2015",
+      "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Robert Grosse <n210241048576@gmail.com>"],
+      "description": "An unsafe marker trait for types like Box and Rc that dereference to a stable address even when moved, and hence can be used with libraries such as owning_ref and rental. ",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/storyyeller/stable_deref_trait"
     },
     "registry+https://github.com/rust-lang/crates.io-index#subtle@2.6.1": {
       "crateName": "subtle",
@@ -3909,6 +4526,7 @@
         "parsing",
         "printing",
         "proc-macro",
+        "visit",
         "visit-mut"
       ],
       "dependencies": [
@@ -3937,6 +4555,42 @@
       "description": "Parser for Rust source code",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/syn"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#synstructure@0.14.0": {
+      "crateName": "synstructure",
+      "version": "0.14.0",
+      "edition": "2018",
+      "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["default", "proc-macro"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Nika Layzell <nika@thelayzells.com>"],
+      "description": "Helper methods and macros for custom derives",
+      "license": "MIT",
+      "repository": "https://github.com/mystor/synstructure"
     },
     "registry+https://github.com/rust-lang/crates.io-index#tempfile@3.27.0": {
       "crateName": "tempfile",
@@ -4175,6 +4829,45 @@
       "homepage": "https://time-rs.github.io",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/time-rs/time"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#tinystr@0.8.5": {
+      "crateName": "tinystr",
+      "version": "0.8.5",
+      "edition": "2021",
+      "sha256": "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["zerovec"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "crateTests": [
+        {
+          "name": "serde",
+          "path": "tests/serde.rs",
+          "requiredFeatures": ["serde"]
+        }
+      ],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "A small ASCII-only bounded length string representation.",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#tinyvec@1.13.3": {
       "crateName": "tinyvec",
@@ -4550,6 +5243,95 @@
       "license": "ISC",
       "repository": "https://github.com/briansmith/untrusted"
     },
+    "registry+https://github.com/rust-lang/crates.io-index#url@2.5.9": {
+      "crateName": "url",
+      "version": "2.5.9",
+      "edition": "2018",
+      "sha256": "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["default", "std"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#form_urlencoded@1.2.3",
+          "externCrateName": "form_urlencoded"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#idna@1.1.0",
+          "externCrateName": "idna"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#percent-encoding@2.3.2",
+          "externCrateName": "percent_encoding"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "URL library for Rust, based on the WHATWG URL Standard",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#utf8_iter@1.1.0": {
+      "crateName": "utf8_iter",
+      "version": "1.1.0",
+      "edition": "2021",
+      "sha256": "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#utf_types@1.0.0",
+          "externCrateName": "utf_types"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Henri Sivonen <hsivonen@hsivonen.fi>"],
+      "description": "Iterator by char over potentially-invalid UTF-8 in &[u8]",
+      "homepage": "https://docs.rs/utf8_iter/",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/hsivonen/utf8_iter"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#utf_types@1.0.0": {
+      "crateName": "utf_types",
+      "version": "1.0.0",
+      "edition": "2021",
+      "sha256": "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Henri Sivonen <hsivonen@hsivonen.fi>"],
+      "description": "Types for UTF-8 and UTF-16 code units and code unit sequences",
+      "homepage": "https://docs.rs/utf_types/",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/hsivonen/utf_types"
+    },
     "registry+https://github.com/rust-lang/crates.io-index#version_check@0.9.5": {
       "crateName": "version_check",
       "version": "0.9.5",
@@ -4572,6 +5354,69 @@
       "description": "Tiny crate to check the version of the installed/running rustc.",
       "license": "MIT/Apache-2.0",
       "repository": "https://github.com/SergioBenitez/version_check"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#web-transport-proto@0.2.8": {
+      "crateName": "web-transport-proto",
+      "version": "0.2.8",
+      "edition": "2021",
+      "sha256": "974fa1e325e6cc5327de8887f189a441fcff4f8eedcd31ec87f0ef0cc5283fbc",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.2",
+          "externCrateName": "bytes"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#http@1.6.0",
+          "externCrateName": "http"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.21",
+          "externCrateName": "thiserror"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#url@2.5.9",
+          "externCrateName": "url"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Luke Curley"],
+      "description": "WebTransport core protocol",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/kixelated/web-transport"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#writeable@0.6.4": {
+      "crateName": "writeable",
+      "version": "0.6.4",
+      "edition": "2021",
+      "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "A more efficient alternative to fmt::Display",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#yasna@0.6.0": {
       "crateName": "yasna",
@@ -4602,6 +5447,82 @@
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/qnighy/yasna.rs"
     },
+    "registry+https://github.com/rust-lang/crates.io-index#yoke-derive@0.8.4": {
+      "crateName": "yoke-derive",
+      "version": "0.8.4",
+      "edition": "2021",
+      "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#synstructure@0.14.0",
+          "externCrateName": "synstructure"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": true,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["proc-macro"],
+      "links": null,
+      "authors": ["Manish Goregaokar <manishsmail@gmail.com>"],
+      "description": "Custom derive for the yoke crate",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4": {
+      "crateName": "yoke",
+      "version": "0.8.4",
+      "edition": "2021",
+      "sha256": "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["derive", "zerofrom"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#stable_deref_trait@1.2.1",
+          "externCrateName": "stable_deref_trait"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke-derive@0.8.4",
+          "externCrateName": "yoke_derive"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Manish Goregaokar <manishsmail@gmail.com>"],
+      "description": "Abstraction allowing borrowed data to be carried along with the backing data it borrows from",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
     "registry+https://github.com/rust-lang/crates.io-index#zerocopy@0.8.66": {
       "crateName": "zerocopy",
       "version": "0.8.66",
@@ -4630,6 +5551,74 @@
       "description": "Zerocopy makes zero-cost memory manipulation effortless. We write 'unsafe' so you don't have to.",
       "license": "BSD-2-Clause OR Apache-2.0 OR MIT",
       "repository": "https://github.com/google/zerocopy"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerofrom-derive@0.1.8": {
+      "crateName": "zerofrom-derive",
+      "version": "0.1.8",
+      "edition": "2021",
+      "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#synstructure@0.14.0",
+          "externCrateName": "synstructure"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": true,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["proc-macro"],
+      "links": null,
+      "authors": ["Manish Goregaokar <manishsmail@gmail.com>"],
+      "description": "Custom derive for the zerofrom crate",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8": {
+      "crateName": "zerofrom",
+      "version": "0.1.8",
+      "edition": "2021",
+      "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["derive"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom-derive@0.1.8",
+          "externCrateName": "zerofrom_derive"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "ZeroFrom trait for constructing",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2": {
       "crateName": "zeroize",
@@ -4694,6 +5683,137 @@
       "description": "Custom derive support for zeroize",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/RustCrypto/utils"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerotrie@0.2.5": {
+      "crateName": "zerotrie",
+      "version": "0.2.5",
+      "edition": "2021",
+      "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["yoke", "zerofrom"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4",
+          "externCrateName": "yoke"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "crateTests": [
+        {
+          "name": "asciitrie_test",
+          "path": "tests/asciitrie_test.rs",
+          "requiredFeatures": ["alloc", "litemap"]
+        },
+        {
+          "name": "builder_test",
+          "path": "tests/builder_test.rs",
+          "requiredFeatures": ["alloc", "litemap"]
+        },
+        {
+          "name": "dense_test",
+          "path": "tests/dense_test.rs",
+          "requiredFeatures": ["alloc", "dense"]
+        },
+        {
+          "name": "locale_aux_test",
+          "path": "tests/locale_aux_test.rs",
+          "requiredFeatures": ["alloc", "litemap"]
+        }
+      ],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "A data structure that efficiently maps strings to integers",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerovec-derive@0.11.7": {
+      "crateName": "zerovec-derive",
+      "version": "0.11.7",
+      "edition": "2021",
+      "sha256": "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": true,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["proc-macro"],
+      "links": null,
+      "authors": ["Manish Goregaokar <manishsmail@gmail.com>"],
+      "description": "Custom derive for the zerovec crate",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9": {
+      "crateName": "zerovec",
+      "version": "0.11.9",
+      "edition": "2021",
+      "sha256": "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["derive", "yoke"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4",
+          "externCrateName": "yoke"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec-derive@0.11.7",
+          "externCrateName": "zerovec_derive"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Zero-copy vector backed by a byte array",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#zmij@1.0.23": {
       "crateName": "zmij",

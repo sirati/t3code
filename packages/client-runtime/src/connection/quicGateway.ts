@@ -1,6 +1,7 @@
 import type { QuicTransportCapability } from "@t3tools/contracts/environment";
 import type { QuicRedundancyMode, QuicTransportClass } from "@t3tools/contracts/quicTransport";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -14,6 +15,7 @@ export interface PinnedQuicTunnelEnsureInput {
   readonly remoteHost: string;
   readonly quicPort: number;
   readonly fingerprintSha256: string;
+  readonly webTransportFingerprintSha256?: string;
   readonly alpn?: string;
   readonly redundancyMode?: QuicRedundancyMode;
   readonly originHttpBaseUrl: string;
@@ -63,6 +65,7 @@ function sameQuicPin(a: QuicTransportCapability, b: QuicTransportCapability): bo
   return (
     a.port === b.port &&
     a.fingerprintSha256 === b.fingerprintSha256 &&
+    a.webTransportFingerprintSha256 === b.webTransportFingerprintSha256 &&
     a.alpn === b.alpn &&
     a.quicRpcStreams === b.quicRpcStreams
   );
@@ -78,6 +81,9 @@ function quicRpcStreamsOption(
 ): { readonly quicRpcStreams?: boolean } {
   if (ensured.quicRpcStreams === false || ensured.negotiatedAlpn === "t3-quic/1") {
     return { quicRpcStreams: false };
+  }
+  if (ensured.quicRpcStreams === true) {
+    return { quicRpcStreams: true };
   }
   return cap.quicRpcStreams === true ? { quicRpcStreams: true } : {};
 }
@@ -98,6 +104,10 @@ function toTunneledEndpoint(
 export function createPinnedQuicTunnelGateway(deps: PinnedQuicGatewayDependencies) {
   const httpLayer = deps.httpLayer ?? FetchHttpClient.layer;
   const savedPins = new Map<string, QuicTransportCapability>();
+  const recentlyFailedPins = new Map<
+    string,
+    { readonly cap: QuicTransportCapability; readonly atMs: number }
+  >();
   const inFlightPinRefreshes = new Set<string>();
   let hydrated = false;
 
@@ -168,6 +178,9 @@ export function createPinnedQuicTunnelGateway(deps: PinnedQuicGatewayDependencie
             remoteHost,
             quicPort: cap.port,
             fingerprintSha256: cap.fingerprintSha256,
+            ...(cap.webTransportFingerprintSha256 === undefined
+              ? {}
+              : { webTransportFingerprintSha256: cap.webTransportFingerprintSha256 }),
             alpn: cap.alpn,
             redundancyMode,
             originHttpBaseUrl: httpBaseUrl,
@@ -199,8 +212,10 @@ export function createPinnedQuicTunnelGateway(deps: PinnedQuicGatewayDependencie
       }
       const direct = yield* ctx.dial(saved);
       if (direct === null) {
+        recentlyFailedPins.set(pinKey, { cap: saved, atMs: yield* Clock.currentTimeMillis });
         return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
       }
+      recentlyFailedPins.delete(pinKey);
       yield* refreshQuicPin(pinKey, direct.localHttpBaseUrl, saved);
       return Option.some(toTunneledEndpoint(ctx.remoteHost, saved, direct));
     }),
@@ -215,12 +230,21 @@ export function createPinnedQuicTunnelGateway(deps: PinnedQuicGatewayDependencie
       yield* hydratePins;
       const pinKey = canonicalQuicPinKey(input.httpBaseUrl);
       const saved = savedPins.get(pinKey);
-      if (saved !== undefined) {
+      const recentFail = recentlyFailedPins.get(pinKey);
+      const nowMs = yield* Clock.currentTimeMillis;
+      const skipSavedDial =
+        saved !== undefined &&
+        recentFail !== undefined &&
+        nowMs - recentFail.atMs < 5_000 &&
+        sameQuicPin(saved, recentFail.cap);
+      if (saved !== undefined && !skipSavedDial) {
         const direct = yield* ctx.dial(saved);
         if (direct !== null) {
+          recentlyFailedPins.delete(pinKey);
           yield* refreshQuicPin(pinKey, direct.localHttpBaseUrl, saved);
           return Option.some(toTunneledEndpoint(ctx.remoteHost, saved, direct));
         }
+        recentlyFailedPins.set(pinKey, { cap: saved, atMs: yield* Clock.currentTimeMillis });
       }
 
       const descriptor = yield* fetchRemoteEnvironmentDescriptor({

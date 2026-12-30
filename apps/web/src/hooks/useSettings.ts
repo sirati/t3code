@@ -26,6 +26,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { ensureLocalApi } from "~/localApi";
+import { syncBrowserWebTransportSettings } from "~/connection/quicPlatform";
 import { subscribeBrowserClientSettingsWrites } from "~/clientPersistenceStorage";
 import {
   getThemeDefinition,
@@ -87,6 +88,7 @@ function getClientSettingsSnapshot(): ClientSettings {
 
 function replaceClientSettingsSnapshot(settings: ClientSettings): void {
   clientSettingsSnapshot = settings;
+  syncBrowserWebTransportSettings(settings);
   emitClientSettingsChange();
 }
 

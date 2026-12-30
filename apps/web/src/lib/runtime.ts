@@ -9,6 +9,7 @@ import * as PrimaryEnvironmentHttpClient from "../environments/primary/httpClien
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 
 import * as Dpop from "../cloud/dpop";
+import { wrapFetchWithBrowserWebTransport } from "../connection/quicPlatform";
 import * as ManagedRelayLayer from "../cloud/managedRelayLayer";
 import {
   relayTracingConsent,
@@ -21,7 +22,9 @@ function configuredRelayUrl(): string {
   return resolveCloudPublicConfig().relayUrl ?? "http://relay.invalid";
 }
 
-const layerHttpClient = layerRemoteHttpClient((input, init) => globalThis.fetch(input, init));
+const layerHttpClient = layerRemoteHttpClient(
+  wrapFetchWithBrowserWebTransport((input, init) => globalThis.fetch(input, init)),
+);
 const layerRelayTracing = RelayTracing.layer(
   resolveRelayTracingConfig(),
   {

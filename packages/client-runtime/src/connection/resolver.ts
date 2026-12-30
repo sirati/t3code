@@ -48,7 +48,7 @@ import {
   orchestrationProtocolCompatibilityError,
 } from "./compatibility.ts";
 import { credentialConnectionId } from "./routes.ts";
-import { resolveBearerWithQuic } from "./quicRoutePolicy.ts";
+import { isLoopbackHttpBaseUrl, resolveBearerWithQuic } from "./quicRoutePolicy.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 
 export class ConnectionResolver extends Context.Service<
@@ -79,34 +79,67 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
   const auth = yield* ClientCapabilities.PrimaryEnvironmentAuth;
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const quicGateway = yield* ClientCapabilities.QuicTunnelGateway;
 
   return Effect.fn("clientRuntime.connection.broker.primary")(function* (
     target: PrimaryConnectionTarget,
   ) {
+    const tunneled = !isLoopbackHttpBaseUrl(target.httpBaseUrl)
+      ? yield* quicGateway.resolvePinned !== undefined
+          ? quicGateway
+              .resolvePinned({
+                httpBaseUrl: target.httpBaseUrl,
+                wsBaseUrl: target.wsBaseUrl,
+              })
+              .pipe(
+                Effect.filterOrElse(Option.isSome, () =>
+                  quicGateway.resolve({
+                    httpBaseUrl: target.httpBaseUrl,
+                    wsBaseUrl: target.wsBaseUrl,
+                  }),
+                ),
+              )
+          : quicGateway.resolve({
+              httpBaseUrl: target.httpBaseUrl,
+              wsBaseUrl: target.wsBaseUrl,
+            })
+      : Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+    const httpBaseUrl = Option.isSome(tunneled) ? tunneled.value.httpBaseUrl : target.httpBaseUrl;
+    const wsBaseUrl = Option.isSome(tunneled) ? tunneled.value.wsBaseUrl : target.wsBaseUrl;
+    const quicRpc =
+      Option.isSome(tunneled) &&
+      tunneled.value.tunnelKey !== undefined &&
+      tunneled.value.quicRpcStreams !== false
+        ? { tunnelKey: tunneled.value.tunnelKey, httpBaseUrl: tunneled.value.httpBaseUrl }
+        : undefined;
+
     const bearerToken = yield* auth.bearerToken;
     if (Option.isNone(bearerToken)) {
-      const url = rpcSocketUrl(target.wsBaseUrl);
+      const url = rpcSocketUrl(wsBaseUrl);
       yield* appendClientAnalyticsParams(url, presentation.metadata, "direct");
       return {
         environmentId: target.environmentId,
         label: target.label,
-        httpBaseUrl: target.httpBaseUrl,
+        httpBaseUrl,
         socketUrl: url.toString(),
         httpAuthorization: null,
         target,
+        ...(quicRpc === undefined ? {} : { quicRpc }),
       } satisfies PreparedConnection;
     }
 
     const authorized = yield* remote.authorizeBearer({
       expectedEnvironmentId: target.environmentId,
-      httpBaseUrl: target.httpBaseUrl,
-      wsBaseUrl: target.wsBaseUrl,
+      httpBaseUrl,
+      wsBaseUrl,
       bearerToken: bearerToken.value,
       connectionMethod: "direct",
+      ...(Option.isSome(tunneled) ? { tunneled: true } : {}),
     });
     return {
       ...authorized,
       target,
+      ...(quicRpc === undefined ? {} : { quicRpc }),
     } satisfies PreparedConnection;
   });
 });

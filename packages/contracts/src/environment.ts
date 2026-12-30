@@ -94,6 +94,7 @@ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 export const QuicTransportCapability = Schema.Struct({
   port: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })),
   fingerprintSha256: TrimmedNonEmptyString,
+  webTransportFingerprintSha256: Schema.optionalKey(TrimmedNonEmptyString),
   alpn: TrimmedNonEmptyString,
   adaptiveRedundancy: Schema.Boolean,
   bulkSidecar: Schema.optionalKey(Schema.Boolean),

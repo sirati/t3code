@@ -815,6 +815,29 @@ describe("HostResources pressure on Linux", () => {
     ),
   );
 
+  it.effect(
+    "suppresses severe agents-slice PSI spikes when both host and agents slice have memory headroom",
+    () =>
+      Effect.gen(function* () {
+        expect((yield* readPressure).memory).toBe("none");
+        expect((yield* readPressure).memory).toBe("severe");
+      }).pipe(
+        Effect.provide(
+          pressured({
+            "/proc/meminfo": ["MemTotal: 95000000 kB\nMemAvailable: 60000000 kB\n"],
+            "/sys/fs/cgroup/agents/memory.pressure": ["full avg10=28.00\n"],
+            "/sys/fs/cgroup/agents/memory.high": [`${92 * GiB}\n`],
+            "/sys/fs/cgroup/agents/memory.max": [`${94 * GiB}\n`],
+            "/sys/fs/cgroup/agents/memory.current": [`${29 * GiB}\n`, `${88 * GiB}\n`],
+            "/sys/fs/cgroup/agents/memory.stat": [
+              `inactive_file ${4 * GiB}\n`,
+              `inactive_file ${GiB}\n`,
+            ],
+          }),
+        ),
+      ),
+  );
+
   // Host I/O PSI counts threads parked on io_uring as stalled while the disk is idle.
   it.effect("grades the agents' I/O pressure, not the host's", () =>
     Effect.gen(function* () {

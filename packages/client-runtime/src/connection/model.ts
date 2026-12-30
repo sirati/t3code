@@ -173,6 +173,7 @@ export interface DirectDpopConnection {
 export interface PreparedQuicRpc {
   readonly tunnelKey: string;
   readonly httpBaseUrl: string;
+  readonly quicChannelPool?: boolean;
 }
 
 export interface PreparedConnection {

@@ -131,6 +131,7 @@ export interface QuicTunneledEndpoint {
   readonly wsBaseUrl: string;
   readonly tunnelKey?: string;
   readonly quicRpcStreams?: boolean;
+  readonly quicChannelPool?: boolean;
 }
 
 export class QuicRpcTransportError extends Schema.TaggedError<QuicRpcTransportError>()(

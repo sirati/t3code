@@ -2,6 +2,7 @@
 
 pub mod bulk;
 pub mod bulk_dcid;
+pub mod channel_pool;
 pub mod client;
 pub mod http_proxy;
 pub mod preview_video;

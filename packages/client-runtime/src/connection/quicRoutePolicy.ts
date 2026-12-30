@@ -184,6 +184,7 @@ export const resolveBearerWithQuic = Effect.fnUntraced(function* (input: {
     tunneled: boolean,
     quicTunnelKey?: string,
     quicRpcEligible?: boolean,
+    quicChannelPoolEligible?: boolean,
   ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
 }): Effect.fn.Return<PreparedConnection, ConnectionAttemptError> {
   const { entry, profile, quicGateway, httpClient, remote, credentials, authorizeWithEndpoint } =
@@ -224,6 +225,7 @@ export const resolveBearerWithQuic = Effect.fnUntraced(function* (input: {
       true,
       tunneled.tunnelKey,
       tunneled.quicRpcStreams !== false,
+      tunneled.quicChannelPool === true,
     ).pipe(
       // Only fall back to direct TCP when direct TCP is actually reachable; if TCP already
       // failed or does not answer a bounded probe, preserve the QUIC error without stalling.

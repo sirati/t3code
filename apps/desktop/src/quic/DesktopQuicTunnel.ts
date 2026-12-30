@@ -446,6 +446,7 @@ export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(functio
       return {
         ...decoded,
         quicRpcStreams: nativeRpcSupported,
+        quicChannelPool: nativeRpcSupported && decoded.quicChannelPool === true,
       };
     }),
     getTunnelStatuses: Effect.fn("DesktopQuicTunnel.getTunnelStatuses")(function* (options?: {

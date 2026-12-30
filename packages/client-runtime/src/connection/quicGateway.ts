@@ -29,6 +29,7 @@ export interface PinnedQuicTunnelEnsureResult {
   readonly localWsBaseUrl: string;
   readonly negotiatedAlpn?: string;
   readonly quicRpcStreams?: boolean;
+  readonly quicChannelPool?: boolean;
 }
 
 export interface PinnedQuicPreferences {
@@ -67,7 +68,8 @@ function sameQuicPin(a: QuicTransportCapability, b: QuicTransportCapability): bo
     a.fingerprintSha256 === b.fingerprintSha256 &&
     a.webTransportFingerprintSha256 === b.webTransportFingerprintSha256 &&
     a.alpn === b.alpn &&
-    a.quicRpcStreams === b.quicRpcStreams
+    a.quicRpcStreams === b.quicRpcStreams &&
+    a.quicChannelPool === b.quicChannelPool
   );
 }
 
@@ -88,6 +90,24 @@ function quicRpcStreamsOption(
   return cap.quicRpcStreams === true ? { quicRpcStreams: true } : {};
 }
 
+function quicChannelPoolOption(
+  ensured: PinnedQuicTunnelEnsureResult,
+  cap: QuicTransportCapability,
+): { readonly quicChannelPool?: boolean } {
+  if (
+    ensured.negotiatedAlpn === "t3-quic/1" ||
+    ensured.quicRpcStreams === false ||
+    ensured.quicChannelPool === false ||
+    cap.quicChannelPool === false
+  ) {
+    return { quicChannelPool: false };
+  }
+  if (ensured.quicChannelPool === true) {
+    return { quicChannelPool: cap.quicChannelPool === true };
+  }
+  return {};
+}
+
 function toTunneledEndpoint(
   remoteHost: string,
   cap: QuicTransportCapability,
@@ -98,6 +118,7 @@ function toTunneledEndpoint(
     wsBaseUrl: ensured.localWsBaseUrl,
     tunnelKey: ensured.tunnelKey ?? quicTunnelKey(remoteHost, cap),
     ...quicRpcStreamsOption(ensured, cap),
+    ...quicChannelPoolOption(ensured, cap),
   };
 }
 

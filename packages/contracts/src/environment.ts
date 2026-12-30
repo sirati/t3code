@@ -102,6 +102,7 @@ export const QuicTransportCapability = Schema.Struct({
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 16 })),
   ),
   quicRpcStreams: Schema.optionalKey(Schema.Boolean),
+  quicChannelPool: Schema.optionalKey(Schema.Boolean),
 });
 export type QuicTransportCapability = typeof QuicTransportCapability.Type;
 

@@ -187,6 +187,9 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
             ...(typeof entry.quicRpcStreams === "boolean"
               ? { quicRpcStreams: entry.quicRpcStreams }
               : {}),
+            ...(typeof entry.quicChannelPool === "boolean"
+              ? { quicChannelPool: entry.quicChannelPool }
+              : {}),
           };
         }
       }

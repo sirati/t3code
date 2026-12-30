@@ -188,6 +188,7 @@ const ready = {
   alpn: "t3-quic/2",
   adaptiveRedundancy: true,
   quicRpcStreams: true,
+  quicChannelPool: true,
   reattached: false,
 };
 process.stdout.write(JSON.stringify(ready) + "\\n");
@@ -228,6 +229,7 @@ setTimeout(() => process.exit(0), 5000);
         const initial = yield* service.getAdvertisedTransport;
         assert.strictEqual(initial?.fingerprintSha256, FAKE_FINGERPRINT);
         assert.strictEqual(initial?.webTransportFingerprintSha256, FAKE_WT_FINGERPRINT_1);
+        assert.strictEqual(initial?.quicChannelPool, true);
 
         const rotated = yield* service.advertisedTransportChanges.pipe(
           Stream.filter(

@@ -153,6 +153,7 @@ describe("DesktopQuicTunnel", () => {
 
         expect(result?.localHttpBaseUrl).toBe("http://127.0.0.1:41234");
         expect(result?.quicRpcStreams).toBe(false);
+        expect(result?.quicChannelPool).toBe(false);
         expect(payloads).toHaveLength(1);
         expect(payloads[0]?.disabledClasses).toEqual([]);
         expect(typeof payloads[0]?.directFallbackAddr).toBe("string");
@@ -176,6 +177,7 @@ describe("DesktopQuicTunnel", () => {
               rttMs: 12,
               redundancyFactor: 1,
               negotiatedAlpn: "t3-quic/2",
+              quicChannelPool: true,
             }),
           getTunnelStatuses: async () => "[]",
           migrateTunnels: () => {},
@@ -259,6 +261,7 @@ describe("DesktopQuicTunnel", () => {
         }).pipe(Effect.provide(layer), Effect.scoped);
 
         expect(ensured?.quicRpcStreams).toBe(true);
+        expect(ensured?.quicChannelPool).toBe(true);
         expect(streamId).toBe(42);
         expect(openedPayloads).toHaveLength(1);
         expect(openedPayloads[0]?.lane).toBe("rpc-actions");

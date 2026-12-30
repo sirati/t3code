@@ -32,6 +32,10 @@ use crate::bulk::{
     client_bind_bulk_sidecar, client_recv_bulk_bind_ack, client_send_bulk_bind_req,
 };
 use crate::bulk_dcid::BulkDcidRegistration;
+use crate::channel_pool::{
+    ActivePooledRequestMap, ClientPooledChannel, PooledSendError, QuicChannelDispatch,
+    SessionPooledChannelMap, evict_pooled_channel, shutdown_pooled_channels,
+};
 use crate::http_proxy::{
     DirectDownloadProgress, DirectDownloadProgressSnapshot, DirectFileDownloadResult,
     QuicClientSession, ReconnectPrefetchCache, ReconnectPrefetchRequest, STREAM_KIND_CONTROL,
@@ -127,6 +131,7 @@ pub struct TunnelEnsureResult {
     pub bulk_pipeline_depth: u32,
     /// ALPN the server picked for the interactive session (`t3-quic/2` or legacy `t3-quic/1`).
     pub negotiated_alpn: String,
+    pub quic_channel_pool: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -138,6 +143,8 @@ pub struct QuicRpcStreamOpenRequest {
     #[serde(default)]
     pub headers: HashMap<String, String>,
     pub body: String,
+    #[serde(default)]
+    pub channel: Option<QuicChannelDispatch>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,6 +166,8 @@ pub enum QuicRpcStreamEvent {
         error: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reclaim_required: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
     TunnelClosed {
@@ -169,16 +178,16 @@ pub enum QuicRpcStreamEvent {
 }
 
 pub type RpcEventCallback = Arc<dyn Fn(QuicRpcStreamEvent) + Send + Sync>;
-type SharedRpcEventCallback = Arc<std::sync::RwLock<Option<RpcEventCallback>>>;
+pub(crate) type SharedRpcEventCallback = Arc<std::sync::RwLock<Option<RpcEventCallback>>>;
 
-fn emit_rpc_event(slot: &SharedRpcEventCallback, event: QuicRpcStreamEvent) {
+pub(crate) fn emit_rpc_event(slot: &SharedRpcEventCallback, event: QuicRpcStreamEvent) {
     let cb = slot.read().ok().and_then(|guard| guard.clone());
     if let Some(cb) = cb {
         cb(event);
     }
 }
 
-fn drain_valid_utf8(pending: &mut Vec<u8>) -> Option<String> {
+pub(crate) fn drain_valid_utf8(pending: &mut Vec<u8>) -> Option<String> {
     if pending.is_empty() {
         return None;
     }
@@ -281,6 +290,7 @@ struct SessionHandle {
     bulk: Option<Arc<BulkPlane>>,
     video_router: Option<Arc<PreviewVideoRouter>>,
     semantic_metrics: Arc<SemanticMetricsAtomic>,
+    pooled_channels: SessionPooledChannelMap,
 }
 
 enum TunnelActorMsg {
@@ -382,6 +392,7 @@ pub struct QuicClientManager {
     rpc_event_callback: SharedRpcEventCallback,
     next_rpc_stream_id: Arc<AtomicU64>,
     active_rpc_streams: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    active_pooled_requests: ActivePooledRequestMap,
 }
 
 impl QuicClientManager {
@@ -400,6 +411,7 @@ impl QuicClientManager {
             rpc_event_callback,
             next_rpc_stream_id: Arc::new(AtomicU64::new(1)),
             active_rpc_streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_pooled_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -467,12 +479,149 @@ impl QuicClientManager {
                 let _ = cancel_tx.send(());
             }
         }
+        let pooled: Vec<(Arc<ClientPooledChannel>, u32)> = self
+            .active_pooled_requests
+            .lock()
+            .map(|mut guard| guard.drain().map(|(_, pair)| pair).collect())
+            .unwrap_or_default();
+        for (channel, msg_id) in pooled {
+            channel.cancel_request(msg_id);
+        }
         let _ = self.tx.try_send(ManagerMsg::CloseAll);
     }
 
+    async fn open_pooled_rpc_stream(
+        &self,
+        req: QuicRpcStreamOpenRequest,
+        dispatch: QuicChannelDispatch,
+    ) -> Result<u64, String> {
+        let affiliation = dispatch.to_affiliation()?;
+        let channel_id = dispatch.channel_id;
+        let mut session = self
+            .resolve_session(Some(req.tunnel_key.clone()), None, None)
+            .await?;
+        if !session.is_v2 {
+            return Err(
+                "QUIC tunnel negotiated legacy t3-quic/1 without multi-stream RPC".to_string(),
+            );
+        }
+
+        let body_bytes = req.body.as_bytes().to_vec();
+
+        // Fast path: reuse an existing live pooled channel stream for this connection generation.
+        let cached_channel = session
+            .pooled_channels
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&channel_id).cloned())
+            .filter(|ch| ch.is_alive());
+
+        if let Some(ch) = cached_channel {
+            let attempt_stream_id = self.next_rpc_stream_id.fetch_add(1, Ordering::Relaxed);
+            match ch
+                .send_request(
+                    attempt_stream_id,
+                    req.lane,
+                    dispatch.claim,
+                    affiliation.clone(),
+                    req.path.clone(),
+                    req.headers.clone(),
+                    body_bytes.clone(),
+                )
+                .await
+            {
+                Ok(()) => return Ok(attempt_stream_id),
+                Err(PooledSendError::Local(msg)) => return Err(msg),
+                Err(PooledSendError::Transport(_)) => {
+                    evict_pooled_channel(&session.pooled_channels, channel_id, &ch);
+                }
+            }
+        }
+
+        // Open a fresh pooled bidi stream on the current session (or reconnect once if stale).
+        let (send, recv) = match session.conn.open_bi().await {
+            Ok(pair) => pair,
+            Err(_) => {
+                let stale_id = session.conn.stable_id();
+                let refreshed = self
+                    .resolve_session(Some(req.tunnel_key.clone()), None, Some(stale_id))
+                    .await?;
+                if !refreshed.is_v2 {
+                    return Err(
+                        "QUIC tunnel negotiated legacy t3-quic/1 without multi-stream RPC"
+                            .to_string(),
+                    );
+                }
+                session = refreshed;
+                session
+                    .conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| format!("failed to open pooled QUIC channel stream: {e}"))?
+            }
+        };
+
+        let fresh = ClientPooledChannel::spawn(
+            channel_id,
+            send,
+            recv,
+            session.conn.clone(),
+            session.tunnel_key.clone(),
+            Arc::clone(&session.pooled_channels),
+            Arc::clone(&self.active_pooled_requests),
+            Arc::clone(&session.semantic_metrics),
+            Arc::clone(&self.rpc_event_callback),
+        );
+
+        let selected = {
+            let mut duplicate_to_close: Option<Arc<ClientPooledChannel>> = None;
+            let winner = if let Ok(mut guard) = session.pooled_channels.lock() {
+                if let Some(existing) = guard.get(&channel_id)
+                    && existing.is_alive()
+                {
+                    duplicate_to_close = Some(Arc::clone(&fresh));
+                    Arc::clone(existing)
+                } else {
+                    guard.insert(channel_id, Arc::clone(&fresh));
+                    Arc::clone(&fresh)
+                }
+            } else {
+                Arc::clone(&fresh)
+            };
+            if let Some(dup) = duplicate_to_close {
+                dup.shutdown();
+            }
+            winner
+        };
+
+        let fresh_stream_id = self.next_rpc_stream_id.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = selected
+            .send_request(
+                fresh_stream_id,
+                req.lane,
+                true,
+                affiliation,
+                req.path,
+                req.headers,
+                body_bytes,
+            )
+            .await
+        {
+            if matches!(err, PooledSendError::Transport(_)) {
+                evict_pooled_channel(&session.pooled_channels, channel_id, &selected);
+            }
+            return Err(err.into_message());
+        }
+        Ok(fresh_stream_id)
+    }
+
     /// Open a dedicated logical QUIC bidirectional stream (`STREAM_KIND_RPC_STREAM = 0x07`)
-    /// directly on the live `quinn::Connection` with exact `RpcLane` priority isolation.
-    pub async fn open_rpc_stream(&self, req: QuicRpcStreamOpenRequest) -> Result<u64, String> {
+    /// or send on a pooled affiliated channel (`STREAM_KIND_CHANNEL_POOL = 0x0A`) directly on
+    /// the live `quinn::Connection`.
+    pub async fn open_rpc_stream(&self, mut req: QuicRpcStreamOpenRequest) -> Result<u64, String> {
+        if let Some(dispatch) = req.channel.take() {
+            return self.open_pooled_rpc_stream(req, dispatch).await;
+        }
         let session = self
             .resolve_session(Some(req.tunnel_key.clone()), None, None)
             .await?;
@@ -553,6 +702,7 @@ impl QuicClientManager {
                             stream_id,
                             error: msg.clone(),
                             status: None,
+                            reclaim_required: None,
                         },
                     );
                     if active_conn.close_reason().is_some() {
@@ -624,6 +774,7 @@ impl QuicClientManager {
                                 stream_id,
                                 error: msg.clone(),
                                 status: None,
+                                reclaim_required: None,
                             },
                         );
                         if active_conn.close_reason().is_some() {
@@ -644,9 +795,18 @@ impl QuicClientManager {
         Ok(stream_id)
     }
 
-    /// Immediately cancel an active QUIC RPC stream, resetting its QUIC stream so the server
-    /// aborts only that single RPC fiber.
+    /// Immediately cancel an active QUIC RPC stream, sending `FRAME_CANCEL` on pooled channels
+    /// or resetting the QUIC stream for legacy `0x07` streams so the server aborts only that fiber.
     pub fn close_rpc_stream(&self, stream_id: u64) {
+        let pooled = self
+            .active_pooled_requests
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&stream_id));
+        if let Some((channel, msg_id)) = pooled {
+            channel.cancel_request(msg_id);
+            return;
+        }
         let cancel_tx = self
             .active_rpc_streams
             .lock()
@@ -1192,6 +1352,7 @@ async fn spawn_tunnel(
         bulk_sidecar: bulk_ready_now,
         bulk_pipeline_depth: bulk_depth_now,
         negotiated_alpn: negotiated_alpn(&initial_conn),
+        quic_channel_pool: initial_is_v2,
     };
 
     let initial_bulk_snap = bulk_metrics.snapshot(bulk_ready_now, bulk_depth_now as usize);
@@ -1383,6 +1544,8 @@ async fn spawn_tunnel(
         let mut current_is_v2 = initial_is_v2;
         let mut current_bulk = initial_bulk;
         let mut current_video_router = initial_video_router;
+        let mut current_pooled_channels: SessionPooledChannelMap =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
         let mut _current_dcid_reg = initial_dcid_reg;
         let mut current_remote = remote_addr;
         let mut session_gen: u64 = 1;
@@ -1697,6 +1860,7 @@ async fn spawn_tunnel(
                                     bulk,
                                     video_router: current_video_router.clone(),
                                     semantic_metrics: Arc::clone(&actor_semantic_metrics),
+                                    pooled_channels: Arc::clone(&current_pooled_channels),
                                 }));
                             } else if backing_off {
                                 let _ = reply.send(Err(last_reconnect_error
@@ -1741,6 +1905,11 @@ async fn spawn_tunnel(
                                         }
                                         was_connected = true;
                                         feeder_handle.abort();
+                                        let old_pooled = std::mem::replace(
+                                            &mut current_pooled_channels,
+                                            Arc::new(std::sync::Mutex::new(HashMap::new())),
+                                        );
+                                        shutdown_pooled_channels(&old_pooled);
                                         current_conn = dial.conn;
                                         current_is_v2 = is_v2_connection(&current_conn);
                                         if current_is_v2 {
@@ -1790,6 +1959,7 @@ async fn spawn_tunnel(
                                             bulk: None,
                                             video_router: current_video_router.clone(),
                                             semantic_metrics: Arc::clone(&actor_semantic_metrics),
+                                            pooled_channels: Arc::clone(&current_pooled_channels),
                                         }));
                                     }
                                     Err(err) => {
@@ -1810,6 +1980,9 @@ async fn spawn_tunnel(
                                                 video_router: current_video_router.clone(),
                                                 semantic_metrics: Arc::clone(
                                                     &actor_semantic_metrics,
+                                                ),
+                                                pooled_channels: Arc::clone(
+                                                    &current_pooled_channels,
                                                 ),
                                             }));
                                         } else {
@@ -1869,6 +2042,7 @@ async fn spawn_tunnel(
                 error: Some("tunnel shutdown".to_string()),
             },
         );
+        shutdown_pooled_channels(&current_pooled_channels);
         feeder_handle.abort();
         if let Some(plane) = current_bulk {
             plane.connection().close(0u32.into(), b"shutdown");
@@ -4113,6 +4287,7 @@ mod tests {
                 path: "/api/rpc/quic?mode=stalled".into(),
                 headers: HashMap::new(),
                 body: "{\"tag\":\"read\"}".into(),
+                channel: None,
             })
             .await
             .expect("open stalled read stream");
@@ -4124,6 +4299,7 @@ mod tests {
                 path: "/api/rpc/quic?mode=thread".into(),
                 headers: HashMap::new(),
                 body: "{\"tag\":\"thread\"}".into(),
+                channel: None,
             })
             .await
             .expect("open thread stream");
@@ -4156,6 +4332,7 @@ mod tests {
                 path: "/api/rpc/quic?mode=action".into(),
                 headers: action_headers,
                 body: "{\"ok\":true}".into(),
+                channel: None,
             })
             .await
             .expect("open action stream");
@@ -4388,6 +4565,7 @@ mod tests {
                     path: "/api/rpc/quic?orchestrationProtocol=2".into(),
                     headers: HashMap::new(),
                     body: format!("{{\"lane\":\"{}\"}}\n", lane.as_str()),
+                    channel: None,
                 })
                 .await
                 .expect("open lane stream");

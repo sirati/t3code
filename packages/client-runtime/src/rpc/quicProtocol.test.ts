@@ -63,6 +63,15 @@ const TestRpcGroup = RpcGroup.make(
     success: Schema.Struct({ chunk: Schema.String }),
     stream: true,
   }),
+  Rpc.make("orchestration.getTurnDiff", {
+    payload: Schema.Struct({ threadId: Schema.String }),
+    success: Schema.Struct({ diff: Schema.String }),
+  }),
+  Rpc.make("orchestration.subscribeThread", {
+    payload: Schema.Struct({ threadId: Schema.String }),
+    success: Schema.Struct({ delta: Schema.String }),
+    stream: true,
+  }),
 );
 
 const PREPARED_QUIC_CONNECTION: PreparedConnection = {
@@ -449,6 +458,160 @@ describe("makeProtocolQuicStreams", () => {
         const failExit = yield* Effect.exit(client[WS_METHODS.serverProbe]({}));
         expect(Exit.isFailure(failExit)).toBe(true);
         yield* Deferred.await(disconnected);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "routes pooled RPC channels by affiliation, retries once on reclaimRequired, and falls back when disabled",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeQuicTransport();
+        const pooledConnection: PreparedConnection = {
+          ...PREPARED_QUIC_CONNECTION,
+          quicRpc: {
+            tunnelKey: TUNNEL_KEY,
+            httpBaseUrl: "https://papa.example.ts.net",
+            quicChannelPool: true,
+          },
+        };
+
+        const protocolLayer = Layer.effect(
+          RpcClient.Protocol,
+          makeProtocolQuicStreams({
+            connection: pooledConnection,
+            tunnelKey: TUNNEL_KEY,
+            transport: fake.transport,
+            signer: Option.none(),
+            remoteAuthorization: Option.none(),
+            hooks: { onConnect: Effect.void, onDisconnect: Effect.void },
+          }),
+        );
+        const protocolContext = yield* Layer.build(protocolLayer);
+        const client = yield* RpcClient.make(TestRpcGroup).pipe(Effect.provide(protocolContext));
+
+        // 1. Global control RPC goes to channel 0 with claim: true, then warm reuse claim: false
+        const g1Fiber = yield* Effect.forkChild(client[WS_METHODS.serverProbe]({}));
+        yield* fake.awaitOpenedCount(1);
+        const g1 = fake.opened[0]!;
+        expect(g1.request.channel).toEqual({
+          channelId: 0,
+          scope: "global",
+          purpose: "control",
+          claim: true,
+          priority: 115,
+        });
+        fake.emit({ kind: "open", streamId: g1.streamId, status: 200 });
+        fake.emitNdjson(g1.streamId, {
+          _tag: "Exit",
+          requestId: g1.decodedBody.id,
+          exit: { _tag: "Success", value: { ok: true } },
+        });
+        fake.emit({ kind: "end", streamId: g1.streamId });
+        expect(yield* Fiber.join(g1Fiber)).toEqual({ ok: true });
+
+        // 2. Chat history RPC on thread-A claims channel 32, then second call reuses channel 32
+        const h1Fiber = yield* Effect.forkChild(
+          client["orchestration.getTurnDiff"]({ threadId: "thread-A" }),
+        );
+        yield* fake.awaitOpenedCount(2);
+        const h1 = fake.opened[1]!;
+        expect(h1.request.channel).toEqual({
+          channelId: 32,
+          scope: "chat",
+          purpose: "history",
+          threadId: "thread-A",
+          claim: true,
+          priority: 60,
+        });
+        fake.emit({ kind: "open", streamId: h1.streamId, status: 200 });
+        fake.emitNdjson(h1.streamId, {
+          _tag: "Exit",
+          requestId: h1.decodedBody.id,
+          exit: { _tag: "Success", value: { diff: "diff-1" } },
+        });
+        fake.emit({ kind: "end", streamId: h1.streamId });
+        expect(yield* Fiber.join(h1Fiber)).toEqual({ diff: "diff-1" });
+
+        // 3. Hot reuse hits reclaimRequired before RESP_HEAD -> transparently retries ONCE with claim: true
+        const h2Fiber = yield* Effect.forkChild(
+          client["orchestration.getTurnDiff"]({ threadId: "thread-A" }),
+        );
+        yield* fake.awaitOpenedCount(3);
+        const h2Attempt1 = fake.opened[2]!;
+        expect(h2Attempt1.request.channel?.channelId).toBe(32);
+        expect(h2Attempt1.request.channel?.claim).toBe(false);
+
+        fake.emit({
+          kind: "error",
+          streamId: h2Attempt1.streamId,
+          error: "channel unaffiliated",
+          reclaimRequired: true,
+        });
+
+        yield* fake.awaitOpenedCount(4);
+        const h2Attempt2 = fake.opened[3]!;
+        expect(h2Attempt2.request.channel?.channelId).toBe(32);
+        expect(h2Attempt2.request.channel?.claim).toBe(true);
+        fake.emit({ kind: "open", streamId: h2Attempt2.streamId, status: 200 });
+        fake.emitNdjson(h2Attempt2.streamId, {
+          _tag: "Exit",
+          requestId: h2Attempt2.decodedBody.id,
+          exit: { _tag: "Success", value: { diff: "diff-2" } },
+        });
+        fake.emit({ kind: "end", streamId: h2Attempt2.streamId });
+        expect(yield* Fiber.join(h2Fiber)).toEqual({ diff: "diff-2" });
+
+        // 4. Never retries after RESP_HEAD (open) has already arrived (non-idempotent invariant)
+        const h3Fiber = yield* Effect.forkChild(
+          client["orchestration.getTurnDiff"]({ threadId: "thread-A" }),
+        );
+        yield* fake.awaitOpenedCount(5);
+        const h3 = fake.opened[4]!;
+        fake.emit({ kind: "open", streamId: h3.streamId, status: 200 });
+        fake.emit({
+          kind: "error",
+          streamId: h3.streamId,
+          error: "late error",
+          reclaimRequired: true,
+        });
+        const h3Exit = yield* Fiber.await(h3Fiber);
+        expect(Exit.isFailure(h3Exit)).toBe(true);
+        expect(fake.opened).toHaveLength(5);
+
+        // 5. Concurrent subscriptions on different chats get distinct channelIds; interrupting one spares the other
+        const subAQueue = yield* Queue.unbounded<string>();
+        const subBQueue = yield* Queue.unbounded<string>();
+        const subAFiber = yield* client["orchestration.subscribeThread"]({
+          threadId: "thread-A",
+        }).pipe(
+          Stream.runForEach((item) => Queue.offer(subAQueue, item.delta)),
+          Effect.forkChild,
+        );
+        const subBFiber = yield* client["orchestration.subscribeThread"]({
+          threadId: "thread-B",
+        }).pipe(
+          Stream.runForEach((item) => Queue.offer(subBQueue, item.delta)),
+          Effect.forkChild,
+        );
+        yield* fake.awaitOpenedCount(7);
+        const subA = fake.opened[5]!;
+        const subB = fake.opened[6]!;
+        expect(subA.request.channel?.scope).toBe("chat");
+        expect(subB.request.channel?.scope).toBe("chat");
+        expect(subA.request.channel?.channelId).not.toBe(subB.request.channel?.channelId);
+
+        fake.emit({ kind: "open", streamId: subA.streamId, status: 200 });
+        fake.emit({ kind: "open", streamId: subB.streamId, status: 200 });
+        yield* Fiber.interrupt(subAFiber);
+        expect(fake.closedStreamIds).toEqual([subA.streamId]);
+
+        fake.emitNdjson(subB.streamId, {
+          _tag: "Chunk",
+          requestId: subB.decodedBody.id,
+          values: [{ delta: "still-alive" }],
+        });
+        expect(yield* Queue.take(subBQueue)).toBe("still-alive");
+        yield* Fiber.interrupt(subBFiber);
       }).pipe(Effect.scoped),
   );
 });

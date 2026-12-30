@@ -97,12 +97,68 @@ export const QUIC_RPC_LANE_PRIORITIES: Readonly<Record<QuicRpcLane, number>> = {
   "rpc-telemetry": 35,
 };
 
+const QUIC_GLOBAL_CHANNEL_COUNT = 32 as const;
+export const QUIC_CHAT_CHANNEL_POOL_BASE = 32 as const;
+export const QUIC_CHAT_CHANNEL_POOL_SIZE = 512 as const;
+export const QUIC_CHANNEL_IDLE_UNAFFILIATION_MS = 30_000 as const;
+export const QUIC_CHANNEL_PROACTIVE_CLAIM_MS = 25_000 as const;
+
+const QUIC_GLOBAL_CHANNEL_PURPOSES = ["control", "config", "shell", "reads", "telemetry"] as const;
+export const QuicGlobalChannelPurpose = Schema.Literals(QUIC_GLOBAL_CHANNEL_PURPOSES);
+export type QuicGlobalChannelPurpose = typeof QuicGlobalChannelPurpose.Type;
+
+const QUIC_CHAT_CHANNEL_PURPOSES = ["control", "stream", "ports", "history"] as const;
+export const QuicChatChannelPurpose = Schema.Literals(QUIC_CHAT_CHANNEL_PURPOSES);
+export type QuicChatChannelPurpose = typeof QuicChatChannelPurpose.Type;
+
+export const QUIC_GLOBAL_PURPOSE_PRIORITIES: Readonly<Record<QuicGlobalChannelPurpose, number>> = {
+  control: 115,
+  config: 100,
+  shell: 95,
+  reads: 60,
+  telemetry: 35,
+};
+
+export const QUIC_CHAT_PURPOSE_PRIORITIES: Readonly<Record<QuicChatChannelPurpose, number>> = {
+  control: 115,
+  stream: 90,
+  ports: 85,
+  history: 60,
+};
+
+export const QuicChannelDispatchSchema = Schema.Union([
+  Schema.Struct({
+    channelId: Schema.Int.check(
+      Schema.isBetween({ minimum: 0, maximum: QUIC_GLOBAL_CHANNEL_COUNT - 1 }),
+    ),
+    scope: Schema.Literal("global"),
+    purpose: QuicGlobalChannelPurpose,
+    claim: Schema.Boolean,
+    priority: Schema.Int,
+  }),
+  Schema.Struct({
+    channelId: Schema.Int.check(
+      Schema.isBetween({
+        minimum: QUIC_CHAT_CHANNEL_POOL_BASE,
+        maximum: QUIC_CHAT_CHANNEL_POOL_BASE + QUIC_CHAT_CHANNEL_POOL_SIZE - 1,
+      }),
+    ),
+    scope: Schema.Literal("chat"),
+    purpose: QuicChatChannelPurpose,
+    threadId: TrimmedNonEmptyString,
+    claim: Schema.Boolean,
+    priority: Schema.Int,
+  }),
+]);
+export type QuicChannelDispatch = typeof QuicChannelDispatchSchema.Type;
+
 export const QuicRpcStreamOpenRequestSchema = Schema.Struct({
   tunnelKey: Schema.String.check(Schema.isNonEmpty()),
   lane: QuicRpcLane,
   path: Schema.String.check(Schema.isNonEmpty()),
   headers: Schema.Record(Schema.String, Schema.String),
   body: Schema.String,
+  channel: Schema.optionalKey(QuicChannelDispatchSchema),
 });
 export type QuicRpcStreamOpenRequest = typeof QuicRpcStreamOpenRequestSchema.Type;
 
@@ -127,6 +183,7 @@ export const QuicRpcStreamEventSchema = Schema.Union([
     streamId: Schema.Number,
     error: Schema.String,
     status: Schema.optionalKey(Schema.Int),
+    reclaimRequired: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.Struct({
     kind: Schema.Literal("tunnel_closed"),
@@ -202,6 +259,134 @@ export function classifyRpcLane(method: string): QuicRpcLane {
     return "rpc-actions";
   }
   return "rpc-reads";
+}
+
+export type QuicRpcChannelAffiliation =
+  | {
+      readonly scope: "global";
+      readonly purpose: QuicGlobalChannelPurpose;
+      readonly lane: QuicRpcLane;
+    }
+  | {
+      readonly scope: "chat";
+      readonly purpose: QuicChatChannelPurpose;
+      readonly threadId: string;
+      readonly lane: QuicRpcLane;
+    };
+
+const MAX_CHANNEL_THREAD_ID_UTF8_BYTES = 256;
+const channelUtf8Encoder = new TextEncoder();
+
+const EXPLICIT_GLOBAL_CHANNEL_PURPOSES: Readonly<Record<string, QuicGlobalChannelPurpose>> = {
+  "orchestration.subscribeShell": "shell",
+  "orchestration.getArchivedShellSnapshot": "shell",
+  "orchestration.searchThreads": "shell",
+  "orchestration.getOlderSettledThreads": "shell",
+  "workspaceProfiles.subscribeThreadStates": "config",
+  "agentCity.routeMessage": "control",
+  "server.reportClientActivity": "telemetry",
+};
+
+const CHAT_STREAM_CHANNEL_METHODS = new Set([
+  "orchestration.subscribeThread",
+  "peerLinks.subscribeThread",
+  "orchestration.subscribeCommandOutput",
+  "orchestration.subscribePromptSuggestion",
+  "agentCity.postboxSubscribe",
+]);
+
+const CHAT_HISTORY_CHANNEL_METHODS = new Set([
+  "orchestration.getTurnDiff",
+  "orchestration.getFullThreadDiff",
+  "orchestration.getThreadProjection",
+  "orchestration.getTurnItem",
+  "orchestration.searchThread",
+  "orchestration.searchThreadStream",
+  "orchestration.getThreadFamily",
+  "peerLinks.threadHistoryPage",
+  "peerLinks.threadItem",
+  "agentCity.postboxGetState",
+]);
+
+function normalizeChannelThreadId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  if (channelUtf8Encoder.encode(trimmed).byteLength > MAX_CHANNEL_THREAD_ID_UTF8_BYTES) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function extractRpcChannelThreadId(payload: unknown): string | undefined {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return undefined;
+  }
+  const record = payload as Readonly<Record<string, unknown>>;
+  const direct =
+    normalizeChannelThreadId(record.threadId) ??
+    normalizeChannelThreadId(record.ownerThreadId) ??
+    normalizeChannelThreadId(record.toThreadId);
+  if (direct !== undefined) return direct;
+  const command = record.command;
+  if (command !== null && typeof command === "object" && !Array.isArray(command)) {
+    return normalizeChannelThreadId((command as Readonly<Record<string, unknown>>).threadId);
+  }
+  return undefined;
+}
+
+function globalPurposeForLane(lane: QuicRpcLane): QuicGlobalChannelPurpose {
+  switch (lane) {
+    case "rpc-config":
+      return "config";
+    case "rpc-shell":
+      return "shell";
+    case "rpc-reads":
+      return "reads";
+    case "rpc-telemetry":
+      return "telemetry";
+    case "rpc-actions":
+    case "rpc-thread":
+    case "rpc-terminal":
+      return "control";
+  }
+}
+
+/**
+ * Classify an RPC method and payload into either a reserved global channel purpose
+ * or a per-chat `(threadId, purpose)` channel affiliation.
+ */
+export function classifyRpcChannelAffiliation(
+  method: string,
+  payload: unknown,
+): QuicRpcChannelAffiliation {
+  const lane = classifyRpcLane(method);
+  const explicitGlobal = EXPLICIT_GLOBAL_CHANNEL_PURPOSES[method];
+  if (explicitGlobal !== undefined) {
+    return { scope: "global", purpose: explicitGlobal, lane };
+  }
+  const threadId = extractRpcChannelThreadId(payload);
+  if (threadId === undefined) {
+    return { scope: "global", purpose: globalPurposeForLane(lane), lane };
+  }
+  if (CHAT_STREAM_CHANNEL_METHODS.has(method) || lane === "rpc-thread") {
+    return { scope: "chat", purpose: "stream", threadId, lane };
+  }
+  if (
+    method.startsWith("terminal.") ||
+    method.startsWith("preview.") ||
+    method.startsWith("device.")
+  ) {
+    return { scope: "chat", purpose: "ports", threadId, lane };
+  }
+  if (
+    CHAT_HISTORY_CHANNEL_METHODS.has(method) ||
+    lane === "rpc-reads" ||
+    lane === "rpc-telemetry"
+  ) {
+    return { scope: "chat", purpose: "history", threadId, lane };
+  }
+  return { scope: "chat", purpose: "control", threadId, lane };
 }
 
 const ALREADY_COMPRESSED_MIME_PREFIXES = ["image/", "video/", "audio/"] as const;
@@ -356,6 +541,7 @@ export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
   bulkPipelineDepth: Schema.optionalKey(Schema.Int),
   negotiatedAlpn: Schema.optionalKey(Schema.String),
   quicRpcStreams: Schema.optionalKey(Schema.Boolean),
+  quicChannelPool: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopQuicTunnelEnsureResult = typeof DesktopQuicTunnelEnsureResultSchema.Type;
 

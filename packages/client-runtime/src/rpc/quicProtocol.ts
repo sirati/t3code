@@ -3,12 +3,16 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
 } from "@t3tools/contracts/environment";
 import {
+  classifyRpcChannelAffiliation,
   classifyRpcLane,
   QUIC_RPC_STREAM_PATH,
   QUIC_RPC_TICKET_HEADER,
+  type QuicChannelDispatch,
+  type QuicRpcChannelAffiliation,
   type QuicRpcLane,
   type QuicRpcStreamEvent,
 } from "@t3tools/contracts/quicTransport";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -26,6 +30,7 @@ import type * as RemoteEnvironmentAuthorization from "../authorization/service.t
 import type { PreparedConnection } from "../connection/model.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import type * as ManagedRelay from "../relay/managedRelay.ts";
+import { QuicChannelPool } from "./quicChannelPool.ts";
 
 const WS_ONLY_QUERY_PARAMS = new Set([
   "wsTicket",
@@ -46,6 +51,11 @@ const SKIP_SOCKET_HEADERS = new Set([
 
 const MAX_ERROR_BODY_CHARS = 4_096;
 
+interface RetryPayload {
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
 interface ActiveQuicStream {
   readonly clientId: number;
   readonly requestKey: string;
@@ -54,9 +64,14 @@ interface ActiveQuicStream {
   readonly lane: QuicRpcLane;
   readonly streamId: number;
   readonly parser: RpcSerialization.Parser;
+  readonly channel?: QuicChannelDispatch;
+  readonly affiliation?: QuicRpcChannelAffiliation;
   status: number | undefined;
   receivedExit: boolean;
   errorBody: string;
+  reclaimRetried: boolean;
+  retryPayload: RetryPayload | undefined;
+  poolReleased: boolean;
 }
 
 export interface MakeProtocolQuicStreamsOptions {
@@ -120,7 +135,11 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
       const activeByStreamId = new Map<number, ActiveQuicStream>();
       const earlyEventsByStreamId = new Map<number, Array<QuicRpcStreamEvent>>();
       const cancelledRequestKeys = new Set<string>();
+      const inFlightRetries = new Map<string, Fiber.Fiber<void>>();
       const activeClientIds = new Set<number>();
+      const channelPool =
+        options.connection.quicRpc?.quicChannelPool === true ? new QuicChannelPool() : null;
+      const protocolScope = yield* Effect.scope;
       let disconnectNotified = false;
       let closed = false;
 
@@ -151,6 +170,13 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
           return options.hooks.onDisconnect;
         });
 
+      const releasePoolSlot = (entry: ActiveQuicStream) => {
+        if (channelPool !== null && entry.channel !== undefined && !entry.poolReleased) {
+          entry.poolReleased = true;
+          channelPool.release(entry.channel.channelId, entry.requestKey);
+        }
+      };
+
       const removeStream = (entry: ActiveQuicStream) => {
         if (activeByStreamId.get(entry.streamId) === entry) {
           activeByStreamId.delete(entry.streamId);
@@ -158,6 +184,7 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
         if (activeByRequestKey.get(entry.requestKey) === entry) {
           activeByRequestKey.delete(entry.requestKey);
         }
+        releasePoolSlot(entry);
       };
 
       const failStream = (entry: ActiveQuicStream, message: string, cause?: unknown) => {
@@ -169,6 +196,113 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
         });
       };
 
+      const scheduleReclaimRetry = Effect.fnUntraced(function* (
+        entry: ActiveQuicStream,
+        retryPayload: RetryPayload,
+        affiliation: QuicRpcChannelAffiliation,
+      ) {
+        if (channelPool === null) return;
+        const nowMs = yield* Clock.currentTimeMillis;
+        const acquired = channelPool.acquire(affiliation, entry.requestKey, nowMs);
+        const retryChannel: QuicChannelDispatch = { ...acquired, claim: true };
+        let retryReleased = false;
+        const releaseRetry = () => {
+          if (!retryReleased) {
+            retryReleased = true;
+            channelPool.release(retryChannel.channelId, entry.requestKey);
+          }
+        };
+
+        let finished = false;
+        const retryEffect = Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const openFiber = yield* Effect.forkIn(
+              options.transport.openStream({
+                tunnelKey: options.tunnelKey,
+                lane: entry.lane,
+                path: rpcPath,
+                headers: retryPayload.headers,
+                body: retryPayload.body,
+                channel: retryChannel,
+              }),
+              protocolScope,
+              { startImmediately: true },
+            );
+            const exit = yield* restore(Fiber.await(openFiber)).pipe(
+              Effect.onInterrupt(() => {
+                releaseRetry();
+                return Fiber.await(openFiber).pipe(
+                  Effect.flatMap((lateExit) =>
+                    Exit.isSuccess(lateExit)
+                      ? options.transport.closeStream(lateExit.value).pipe(Effect.ignore)
+                      : Effect.void,
+                  ),
+                  Effect.forkIn(protocolScope),
+                );
+              }),
+            );
+            if (Exit.isFailure(exit)) {
+              releaseRetry();
+              if (!closed && !cancelledRequestKeys.has(entry.requestKey)) {
+                yield* writeResponse(entry.clientId, {
+                  _tag: "ClientProtocolError",
+                  error: makeRpcDefectError(
+                    `Failed to reopen QUIC channel stream (${entry.tag}): ${exit.cause}`,
+                    exit.cause,
+                  ),
+                  requestIds: [entry.rawRequestId],
+                });
+              }
+              return;
+            }
+            const newStreamId = exit.value;
+            if (closed) {
+              releaseRetry();
+              yield* options.transport.closeStream(newStreamId).pipe(Effect.ignore);
+              return;
+            }
+            const retryEntry: ActiveQuicStream = {
+              clientId: entry.clientId,
+              requestKey: entry.requestKey,
+              rawRequestId: entry.rawRequestId,
+              tag: entry.tag,
+              lane: entry.lane,
+              streamId: newStreamId,
+              parser: serialization.makeUnsafe(),
+              channel: retryChannel,
+              affiliation,
+              status: undefined,
+              receivedExit: false,
+              errorBody: "",
+              reclaimRetried: true,
+              retryPayload: undefined,
+              poolReleased: false,
+            };
+            const done = yield* Deferred.make<void>();
+            if (!Queue.offerUnsafe(eventQueue, { _tag: "Register", entry: retryEntry, done })) {
+              releaseRetry();
+              yield* options.transport.closeStream(newStreamId).pipe(Effect.ignore);
+              return;
+            }
+            yield* Deferred.await(done);
+          }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              finished = true;
+              inFlightRetries.delete(entry.requestKey);
+            }),
+          ),
+        );
+
+        const retryFiber = yield* Effect.forkIn(retryEffect, protocolScope, {
+          startImmediately: true,
+        });
+        if (!finished) {
+          inFlightRetries.set(entry.requestKey, retryFiber);
+        }
+      });
+
       const handleStreamEvent = Effect.fnUntraced(function* (
         entry: ActiveQuicStream,
         event: Exclude<QuicRpcStreamEvent, { readonly kind: "tunnel_closed" }>,
@@ -176,9 +310,18 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
         switch (event.kind) {
           case "open": {
             entry.status = event.status;
+            // Clear retry payload as soon as RESP_HEAD arrives; non-idempotent retries are never
+            // attempted once the server has accepted and forwarded the request.
+            entry.retryPayload = undefined;
+            if (channelPool !== null && entry.channel !== undefined) {
+              channelPool.touch(entry.channel.channelId, yield* Clock.currentTimeMillis);
+            }
             return;
           }
           case "data": {
+            if (channelPool !== null && entry.channel !== undefined) {
+              channelPool.touch(entry.channel.channelId, yield* Clock.currentTimeMillis);
+            }
             if (entry.status !== undefined && entry.status >= 400) {
               if (entry.errorBody.length < MAX_ERROR_BODY_CHARS) {
                 entry.errorBody += event.data.slice(
@@ -214,6 +357,9 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
             return;
           }
           case "end": {
+            if (channelPool !== null && entry.channel !== undefined) {
+              channelPool.touch(entry.channel.channelId, yield* Clock.currentTimeMillis);
+            }
             if (entry.status !== undefined && entry.status >= 400) {
               const detail = entry.errorBody.trim();
               const msg =
@@ -234,6 +380,33 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
             return;
           }
           case "error": {
+            if (
+              event.reclaimRequired === true &&
+              channelPool !== null &&
+              entry.channel !== undefined &&
+              entry.affiliation !== undefined &&
+              !entry.reclaimRetried &&
+              entry.status === undefined &&
+              entry.retryPayload !== undefined &&
+              !closed
+            ) {
+              const retryPayload = entry.retryPayload;
+              const affiliation = entry.affiliation;
+              const oldChannelId = entry.channel.channelId;
+              entry.retryPayload = undefined;
+              entry.reclaimRetried = true;
+              removeStream(entry);
+              channelPool.markUnaffiliated(oldChannelId);
+              yield* scheduleReclaimRetry(entry, retryPayload, affiliation);
+              return;
+            }
+            if (channelPool !== null && entry.channel !== undefined) {
+              if (event.reclaimRequired === true) {
+                channelPool.markUnaffiliated(entry.channel.channelId);
+              } else if (event.status === undefined) {
+                channelPool.markStreamClosed(entry.channel.channelId);
+              }
+            }
             yield* failStream(entry, `QUIC RPC stream error (${entry.tag}): ${event.error}`, event);
             return;
           }
@@ -246,6 +419,7 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
           try {
             if (closed || cancelledRequestKeys.delete(entry.requestKey)) {
               earlyEventsByStreamId.delete(entry.streamId);
+              releasePoolSlot(entry);
               yield* options.transport.closeStream(entry.streamId).pipe(Effect.ignore);
               return;
             }
@@ -271,12 +445,18 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
 
         if (item._tag === "Unregister") {
           try {
+            const retryFiber = inFlightRetries.get(item.requestKey);
+            if (retryFiber !== undefined) {
+              inFlightRetries.delete(item.requestKey);
+              cancelledRequestKeys.add(item.requestKey);
+              yield* Fiber.interrupt(retryFiber).pipe(Effect.forkIn(protocolScope));
+            }
             const entry = activeByRequestKey.get(item.requestKey);
             if (entry !== undefined) {
               removeStream(entry);
               earlyEventsByStreamId.delete(entry.streamId);
               yield* options.transport.closeStream(entry.streamId).pipe(Effect.ignore);
-            } else if (!closed) {
+            } else if (!closed && retryFiber === undefined) {
               cancelledRequestKeys.add(item.requestKey);
             }
           } finally {
@@ -293,6 +473,12 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
           activeByRequestKey.clear();
           earlyEventsByStreamId.clear();
           cancelledRequestKeys.clear();
+          const retries = Array.from(inFlightRetries.values());
+          inFlightRetries.clear();
+          channelPool?.reset();
+          for (const retryFiber of retries) {
+            yield* Fiber.interrupt(retryFiber).pipe(Effect.forkIn(protocolScope));
+          }
           const message = event.error
             ? `QUIC tunnel closed: ${event.error}`
             : "QUIC tunnel closed.";
@@ -350,7 +536,15 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
           activeByRequestKey.clear();
           earlyEventsByStreamId.clear();
           cancelledRequestKeys.clear();
+          const retries = Array.from(inFlightRetries.values());
+          inFlightRetries.clear();
+          channelPool?.reset();
           Queue.shutdownUnsafe(eventQueue);
+          yield* Effect.forEach(
+            retries,
+            (retryFiber) => Fiber.interrupt(retryFiber).pipe(Effect.ignore),
+            { concurrency: "unbounded", discard: true },
+          );
           yield* Effect.forEach(
             streamIds,
             (streamId) => options.transport.closeStream(streamId).pipe(Effect.ignore),
@@ -452,8 +646,6 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
         return headers;
       });
 
-      const protocolScope = yield* Effect.scope;
-
       const send: RpcClient.Protocol["Service"]["send"] = Effect.fnUntraced(
         function* (clientId, request) {
           activeClientIds.add(clientId);
@@ -484,7 +676,29 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
               : encoded === undefined
                 ? ""
                 : new TextDecoder().decode(encoded);
+          // Build auth/DPoP headers BEFORE acquiring a channel slot so async header construction
+          // cannot reorder channel claims against wire writes.
           const headers = yield* buildRequestHeaders();
+          if (closed) {
+            return yield* makeRpcDefectError("QUIC RPC protocol is closed.");
+          }
+
+          const requestKey = String(request.id);
+          const affiliation =
+            channelPool !== null
+              ? classifyRpcChannelAffiliation(request.tag, request.payload)
+              : undefined;
+          const channel =
+            channelPool !== null && affiliation !== undefined
+              ? channelPool.acquire(affiliation, requestKey, yield* Clock.currentTimeMillis)
+              : undefined;
+          let slotReleased = false;
+          const releaseAcquiredSlot = () => {
+            if (channelPool !== null && channel !== undefined && !slotReleased) {
+              slotReleased = true;
+              channelPool.release(channel.channelId, requestKey);
+            }
+          };
 
           const streamId = yield* Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
@@ -495,25 +709,28 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
                   path: rpcPath,
                   headers,
                   body,
+                  ...(channel === undefined ? {} : { channel }),
                 }),
                 protocolScope,
                 { startImmediately: true },
               );
               const exit = yield* restore(Fiber.await(openFiber)).pipe(
-                Effect.onInterrupt(() =>
+                Effect.onInterrupt(() => {
+                  releaseAcquiredSlot();
                   // If the caller interrupts while native openStream is in flight over IPC,
                   // close the native stream once it resolves so it never leaks.
-                  Fiber.await(openFiber).pipe(
+                  return Fiber.await(openFiber).pipe(
                     Effect.flatMap((lateExit) =>
                       Exit.isSuccess(lateExit)
                         ? options.transport.closeStream(lateExit.value).pipe(Effect.ignore)
                         : Effect.void,
                     ),
                     Effect.forkIn(protocolScope),
-                  ),
-                ),
+                  );
+                }),
               );
               if (Exit.isFailure(exit)) {
+                releaseAcquiredSlot();
                 return yield* Effect.failCause(exit.cause).pipe(
                   Effect.mapError((cause) =>
                     makeRpcDefectError(
@@ -528,11 +745,11 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
           );
 
           if (closed) {
+            releaseAcquiredSlot();
             yield* options.transport.closeStream(streamId).pipe(Effect.ignore);
             return yield* makeRpcDefectError("QUIC RPC protocol is closed.");
           }
 
-          const requestKey = String(request.id);
           const entry: ActiveQuicStream = {
             clientId,
             requestKey,
@@ -541,12 +758,18 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
             lane,
             streamId,
             parser,
+            ...(channel === undefined ? {} : { channel }),
+            ...(affiliation === undefined ? {} : { affiliation }),
             status: undefined,
             receivedExit: false,
             errorBody: "",
+            reclaimRetried: false,
+            retryPayload: channel !== undefined ? { headers, body } : undefined,
+            poolReleased: false,
           };
           const done = yield* Deferred.make<void>();
           if (!Queue.offerUnsafe(eventQueue, { _tag: "Register", entry, done })) {
+            releaseAcquiredSlot();
             yield* options.transport.closeStream(streamId).pipe(Effect.ignore);
             return yield* makeRpcDefectError("QUIC RPC protocol is closed.");
           }

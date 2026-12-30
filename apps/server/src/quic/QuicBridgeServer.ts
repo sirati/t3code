@@ -47,6 +47,7 @@ interface ServerReadyMessage {
   readonly bulkSidecar?: boolean;
   readonly bulkPipelineDepth?: number;
   readonly quicRpcStreams?: boolean;
+  readonly quicChannelPool?: boolean;
   readonly binaryHash?: string;
   readonly pid?: number;
   readonly protocolVersion?: number;
@@ -532,6 +533,7 @@ const make = Effect.gen(function* () {
         ? { bulkPipelineDepth: ready.bulkPipelineDepth }
         : {}),
       ...(ready.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
+      ...(ready.quicChannelPool === true ? { quicChannelPool: true } : {}),
     });
     child.once("exit", () => {
       detachStdout();
@@ -549,6 +551,7 @@ const make = Effect.gen(function* () {
         alpn: ready.alpn,
         adaptiveRedundancy: ready.adaptiveRedundancy,
         quicRpcStreams: ready.quicRpcStreams === true,
+        quicChannelPool: ready.quicChannelPool === true,
         ...(typeof ready.binaryHash === "string" && ready.binaryHash.length > 0
           ? { binaryHash: ready.binaryHash.slice(0, 12) }
           : {}),

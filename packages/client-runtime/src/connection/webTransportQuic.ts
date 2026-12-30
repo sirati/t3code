@@ -2,8 +2,12 @@
 import {
   type DesktopQuicTelemetrySample,
   type DesktopQuicTunnelStatus,
+  QUIC_CHANNEL_PROACTIVE_CLAIM_MS,
   QUIC_RPC_LANES,
   QUIC_RPC_TICKET_HEADER,
+  type QuicChannelDispatch,
+  type QuicChatChannelPurpose,
+  type QuicGlobalChannelPurpose,
   type QuicRpcLane,
   type QuicRpcStreamEvent,
   type QuicRpcStreamOpenRequest,
@@ -22,6 +26,34 @@ import { FAST_SAMPLE_INTERVAL_MS } from "./quicTelemetry.ts";
 export const STREAM_KIND_RPC_STREAM = 0x07 as const;
 export const STREAM_KIND_WT_HTTP = 0x08 as const;
 export const STREAM_KIND_WT_PING = 0x09 as const;
+export const STREAM_KIND_CHANNEL_POOL = 0x0a as const;
+
+const CHANNEL_POOL_VERSION = 0x01;
+const CHANNEL_FRAME_HEADER_BYTES = 10;
+const CHANNEL_FRAME_REQ = 0x01;
+const CHANNEL_FRAME_CANCEL = 0x02;
+const CHANNEL_RESP_HEAD = 0x81;
+const CHANNEL_RESP_CHUNK = 0x82;
+const CHANNEL_RESP_END = 0x83;
+const CHANNEL_RESP_ERR = 0x84;
+const CHANNEL_FLAG_CLAIM = 0x01;
+const CHANNEL_ERR_UNAFFILIATED = 0x02;
+const MAX_CHANNEL_FRAME_BYTES = 16 * 1024 * 1024 + 64 * 1024 + 512;
+
+const GLOBAL_PURPOSE_WIRE_BYTES: Readonly<Record<QuicGlobalChannelPurpose, number>> = {
+  control: 0,
+  config: 1,
+  shell: 2,
+  reads: 3,
+  telemetry: 4,
+};
+
+const CHAT_PURPOSE_WIRE_BYTES: Readonly<Record<QuicChatChannelPurpose, number>> = {
+  control: 0,
+  stream: 1,
+  ports: 2,
+  history: 3,
+};
 
 const WT_HTTP_RESPONSE_MODE_RAW = 0x00;
 const MAX_WT_META_BYTES = 64 * 1024;
@@ -299,6 +331,155 @@ export function encodeWtPingRequest(clientTsMs: number): Uint8Array<ArrayBuffer>
   out[0] = STREAM_KIND_WT_PING;
   view.setBigUint64(1, BigInt(Math.max(0, Math.trunc(clientTsMs))), false);
   return out;
+}
+
+export function encodeChannelPoolOpenPrefix(channelId: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(4));
+  const view = new DataView(out.buffer);
+  out[0] = STREAM_KIND_CHANNEL_POOL;
+  out[1] = CHANNEL_POOL_VERSION;
+  view.setUint16(2, channelId & 0xffff, false);
+  return out;
+}
+
+export function encodeChannelReqFrame(input: {
+  readonly msgId: number;
+  readonly channel: QuicChannelDispatch;
+  readonly claim: boolean;
+  readonly method?: string;
+  readonly path: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string | Uint8Array;
+}): Uint8Array<ArrayBuffer> {
+  const metaBytes = textEncoder.encode(
+    JSON.stringify({
+      ...(input.method === undefined ? {} : { method: input.method }),
+      path: input.path,
+      headers: input.headers,
+    }),
+  );
+  const bodyBytes = typeof input.body === "string" ? textEncoder.encode(input.body) : input.body;
+  const threadIdBytes =
+    input.claim && input.channel.scope === "chat"
+      ? textEncoder.encode(input.channel.threadId)
+      : null;
+  const claimHeaderBytes = input.claim ? 4 + (threadIdBytes?.byteLength ?? 0) : 0;
+  const payloadLen = claimHeaderBytes + 4 + metaBytes.byteLength + 4 + bodyBytes.byteLength;
+  const out = new Uint8Array(new ArrayBuffer(CHANNEL_FRAME_HEADER_BYTES + payloadLen));
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  out[offset++] = CHANNEL_FRAME_REQ;
+  out[offset++] = input.claim ? CHANNEL_FLAG_CLAIM : 0;
+  view.setUint32(offset, input.msgId >>> 0, false);
+  offset += 4;
+  view.setUint32(offset, payloadLen >>> 0, false);
+  offset += 4;
+
+  if (input.claim) {
+    if (input.channel.scope === "global") {
+      out[offset++] = 0x00;
+      out[offset++] = GLOBAL_PURPOSE_WIRE_BYTES[input.channel.purpose];
+      view.setUint16(offset, 0, false);
+      offset += 2;
+    } else {
+      const tidBytes = threadIdBytes!;
+      out[offset++] = 0x01;
+      out[offset++] = CHAT_PURPOSE_WIRE_BYTES[input.channel.purpose];
+      view.setUint16(offset, tidBytes.byteLength, false);
+      offset += 2;
+      out.set(tidBytes, offset);
+      offset += tidBytes.byteLength;
+    }
+  }
+
+  view.setUint32(offset, metaBytes.byteLength, false);
+  offset += 4;
+  out.set(metaBytes, offset);
+  offset += metaBytes.byteLength;
+  view.setUint32(offset, bodyBytes.byteLength, false);
+  offset += 4;
+  if (bodyBytes.byteLength > 0) {
+    out.set(bodyBytes, offset);
+  }
+  return out;
+}
+
+export function encodeChannelCancelFrame(msgId: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(CHANNEL_FRAME_HEADER_BYTES));
+  const view = new DataView(out.buffer);
+  out[0] = CHANNEL_FRAME_CANCEL;
+  out[1] = 0;
+  view.setUint32(2, msgId >>> 0, false);
+  view.setUint32(6, 0, false);
+  return out;
+}
+
+export type DecodedChannelRespFrame =
+  | {
+      readonly kind: "head";
+      readonly msgId: number;
+      readonly status: number;
+      readonly headers: Record<string, string>;
+    }
+  | {
+      readonly kind: "chunk";
+      readonly msgId: number;
+      readonly data: Uint8Array;
+    }
+  | {
+      readonly kind: "end";
+      readonly msgId: number;
+    }
+  | {
+      readonly kind: "error";
+      readonly msgId: number;
+      readonly errCode: number;
+      readonly httpStatus: number;
+      readonly message: string;
+    };
+
+export function decodeChannelRespFrame(
+  frameType: number,
+  msgId: number,
+  payload: Uint8Array,
+): DecodedChannelRespFrame {
+  switch (frameType) {
+    case CHANNEL_RESP_HEAD: {
+      if (payload.byteLength < 6) {
+        throw new Error("Truncated pooled channel RESP_HEAD payload");
+      }
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      const status = view.getUint16(0, false);
+      const headersLen = view.getUint32(2, false);
+      if (headersLen > MAX_WT_META_BYTES || payload.byteLength !== 6 + headersLen) {
+        throw new Error(`Invalid pooled channel RESP_HEAD headers length (${headersLen})`);
+      }
+      const headers = parseHeadersJson(payload.subarray(6, 6 + headersLen));
+      return { kind: "head", msgId, status, headers };
+    }
+    case CHANNEL_RESP_CHUNK:
+      return { kind: "chunk", msgId, data: payload };
+    case CHANNEL_RESP_END:
+      return { kind: "end", msgId };
+    case CHANNEL_RESP_ERR: {
+      if (payload.byteLength < 3) {
+        throw new Error("Truncated pooled channel RESP_ERR payload");
+      }
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      const errCode = payload[0]!;
+      const httpStatus = view.getUint16(1, false);
+      const message = new TextDecoder("utf-8").decode(payload.subarray(3));
+      return { kind: "error", msgId, errCode, httpStatus, message };
+    }
+    default:
+      throw new Error(`Unknown pooled channel response frame type: 0x${frameType.toString(16)}`);
+  }
+}
+
+function channelAffiliationKey(channel: QuicChannelDispatch): string {
+  return channel.scope === "global"
+    ? `global:${channel.purpose}`
+    : `chat:${channel.purpose}:${channel.threadId}`;
 }
 
 export function decodeWtPingResponse(bytes: Uint8Array): WtPingResponse {
@@ -673,11 +854,41 @@ interface SessionStatusRecord {
   readonly pendingSlowBatch: Array<DesktopQuicTelemetrySample>;
 }
 
+interface PendingPooledWtRequest {
+  readonly streamId: number;
+  readonly lane: QuicRpcLane;
+  readonly laneIdx: number;
+  readonly decoder: TextDecoder;
+  committed: boolean;
+}
+
+interface LivePooledWtChannel {
+  readonly channelId: number;
+  readonly writer: WritableStreamDefaultWriter<Uint8Array>;
+  readonly reader: BufferedStreamReader;
+  nextMsgId: number;
+  prefixWritten: boolean;
+  lastSentAffiliationKey: string | null;
+  lastSentAtMs: number | null;
+  writeChain: Promise<void>;
+  readonly pending: Map<number, PendingPooledWtRequest>;
+  closed: boolean;
+}
+
+interface ActivePooledRequestEntry {
+  readonly session: LiveWebTransportSession;
+  readonly channel: LivePooledWtChannel;
+  readonly msgId: number;
+  readonly laneIdx: number;
+}
+
 interface LiveWebTransportSession {
   readonly tunnelKey: string;
   readonly originKey: string;
   readonly wt: WebTransportLike;
   readonly status: SessionStatusRecord;
+  readonly pooledChannels: Map<number, LivePooledWtChannel>;
+  readonly pendingChannelOpens: Map<number, Promise<LivePooledWtChannel>>;
   pingTimer: ReturnType<typeof setInterval> | null;
   historyTimer: ReturnType<typeof setInterval> | null;
   closed: boolean;
@@ -941,6 +1152,7 @@ export class BrowserWebTransportManager {
   >();
   private readonly listeners = new Set<(event: QuicRpcStreamEvent) => void>();
   private readonly openRpcStreams = new Map<number, ActiveRpcStreamHandle>();
+  private readonly activePooledRequests = new Map<number, ActivePooledRequestEntry>();
   private readonly cookieTicketCache = new Map<string, CachedCookieTicket>();
   private readonly inFlightCookieTickets = new Map<string, Promise<string>>();
   private nextStreamId = 1;
@@ -1068,6 +1280,7 @@ export class BrowserWebTransportManager {
         localWsBaseUrl: originWsBaseUrl,
         negotiatedAlpn: WEBTRANSPORT_ALPN,
         quicRpcStreams: true,
+        quicChannelPool: true,
       };
     }
 
@@ -1196,6 +1409,8 @@ export class BrowserWebTransportManager {
       originKey: input.originKey,
       wt,
       status,
+      pooledChannels: new Map(),
+      pendingChannelOpens: new Map(),
       pingTimer: null,
       historyTimer: null,
       closed: false,
@@ -1247,6 +1462,7 @@ export class BrowserWebTransportManager {
       localWsBaseUrl: input.originWsBaseUrl,
       negotiatedAlpn: WEBTRANSPORT_ALPN,
       quicRpcStreams: true,
+      quicChannelPool: true,
     };
   }
 
@@ -1285,6 +1501,12 @@ export class BrowserWebTransportManager {
         this.closeRpcStreamHandle(streamId, handle);
       }
     }
+
+    for (const channel of Array.from(session.pooledChannels.values())) {
+      this.closePooledChannel(session, channel, error ?? "WebTransport session closed.", false);
+    }
+    session.pooledChannels.clear();
+    session.pendingChannelOpens.clear();
 
     try {
       session.wt.close();
@@ -1350,6 +1572,11 @@ export class BrowserWebTransportManager {
       openStream: (request) => this.openRpcStream(request),
       closeStream: (streamId) =>
         Effect.sync(() => {
+          const pooled = this.activePooledRequests.get(streamId);
+          if (pooled !== undefined) {
+            this.cancelPooledRequest(streamId, pooled);
+            return;
+          }
           const handle = this.openRpcStreams.get(streamId);
           if (handle !== undefined) {
             this.closeRpcStreamHandle(streamId, handle);
@@ -1373,6 +1600,301 @@ export class BrowserWebTransportManager {
     };
   }
 
+  private allocatePooledMsgId(channel: LivePooledWtChannel): number {
+    let next = channel.nextMsgId >>> 0;
+    if (next === 0) next = 1;
+    channel.nextMsgId = next === 0xffffffff ? 1 : next + 1;
+    return next;
+  }
+
+  private async getOrOpenPooledChannel(
+    session: LiveWebTransportSession,
+    channelId: number,
+  ): Promise<LivePooledWtChannel> {
+    const existing = session.pooledChannels.get(channelId);
+    if (existing !== undefined && !existing.closed) {
+      return existing;
+    }
+    const pendingOpen = session.pendingChannelOpens.get(channelId);
+    if (pendingOpen !== undefined) {
+      return pendingOpen;
+    }
+
+    const openPromise = (async () => {
+      const stream = await session.wt.createBidirectionalStream();
+      const channel: LivePooledWtChannel = {
+        channelId,
+        writer: stream.writable.getWriter(),
+        reader: new BufferedStreamReader(stream.readable.getReader()),
+        nextMsgId: 1,
+        prefixWritten: false,
+        lastSentAffiliationKey: null,
+        lastSentAtMs: null,
+        writeChain: Promise.resolve(),
+        pending: new Map(),
+        closed: false,
+      };
+      if (session.closed) {
+        void channel.writer.abort().catch(() => {});
+        void channel.reader.cancel().catch(() => {});
+        throw new Error(`WebTransport session ${session.tunnelKey} closed while opening channel.`);
+      }
+      session.pooledChannels.set(channelId, channel);
+      void this.pumpPooledChannel(session, channel);
+      return channel;
+    })().finally(() => {
+      if (session.pendingChannelOpens.get(channelId) === openPromise) {
+        session.pendingChannelOpens.delete(channelId);
+      }
+    });
+
+    session.pendingChannelOpens.set(channelId, openPromise);
+    return openPromise;
+  }
+
+  private closePooledChannel(
+    session: LiveWebTransportSession,
+    channel: LivePooledWtChannel,
+    reason: string,
+    emitErrors: boolean,
+  ): void {
+    if (channel.closed) return;
+    channel.closed = true;
+    if (session.pooledChannels.get(channel.channelId) === channel) {
+      session.pooledChannels.delete(channel.channelId);
+    }
+    const pendingEntries = Array.from(channel.pending.values());
+    channel.pending.clear();
+    for (const entry of pendingEntries) {
+      this.activePooledRequests.delete(entry.streamId);
+      const active = session.status.rpcLaneActiveStreams[entry.laneIdx] ?? 0;
+      session.status.rpcLaneActiveStreams[entry.laneIdx] = Math.max(0, active - 1);
+      if (emitErrors && entry.committed) {
+        this.emitEvent({
+          kind: "error",
+          streamId: entry.streamId,
+          error: reason,
+        });
+      }
+    }
+    void channel.writer.abort().catch(() => {});
+    void channel.reader.cancel().catch(() => {});
+  }
+
+  private cancelPooledRequest(streamId: number, entry: ActivePooledRequestEntry): void {
+    this.activePooledRequests.delete(streamId);
+    const removed = entry.channel.pending.delete(entry.msgId);
+    if (!removed) return;
+    const active = entry.session.status.rpcLaneActiveStreams[entry.laneIdx] ?? 0;
+    entry.session.status.rpcLaneActiveStreams[entry.laneIdx] = Math.max(0, active - 1);
+    if (entry.channel.closed) return;
+    const cancelFrame = encodeChannelCancelFrame(entry.msgId);
+    entry.channel.writeChain = entry.channel.writeChain
+      .then(async () => {
+        if (entry.channel.closed || !entry.channel.prefixWritten) return;
+        await entry.channel.writer.write(cancelFrame);
+      })
+      .catch((cause) => {
+        this.closePooledChannel(
+          entry.session,
+          entry.channel,
+          cause instanceof Error ? cause.message : String(cause),
+          true,
+        );
+      });
+  }
+
+  private async sendOnPooledChannel(
+    session: LiveWebTransportSession,
+    channel: LivePooledWtChannel,
+    streamId: number,
+    request: QuicRpcStreamOpenRequest,
+    dispatch: QuicChannelDispatch,
+  ): Promise<void> {
+    const laneIdx = rpcLaneToWireByte(request.lane);
+    const transportClass = rpcLaneToTransportClass(request.lane);
+    const classIdx = transportClassToWireByte(transportClass);
+    const msgId = this.allocatePooledMsgId(channel);
+
+    const pendingEntry: PendingPooledWtRequest = {
+      streamId,
+      lane: request.lane,
+      laneIdx,
+      decoder: new TextDecoder("utf-8"),
+      committed: false,
+    };
+    channel.pending.set(msgId, pendingEntry);
+    this.activePooledRequests.set(streamId, {
+      session,
+      channel,
+      msgId,
+      laneIdx,
+    });
+    session.status.rpcLaneStreams[laneIdx] = (session.status.rpcLaneStreams[laneIdx] ?? 0) + 1;
+    session.status.rpcLaneActiveStreams[laneIdx] =
+      (session.status.rpcLaneActiveStreams[laneIdx] ?? 0) + 1;
+    session.status.streamsByClass[classIdx] = (session.status.streamsByClass[classIdx] ?? 0) + 1;
+
+    const writePromise = channel.writeChain.then(async () => {
+      if (channel.closed || session.closed) {
+        throw new Error(`Pooled WebTransport channel ${channel.channelId} is closed.`);
+      }
+      const nowMs = this.now();
+      const affKey = channelAffiliationKey(dispatch);
+      const idleReclaim =
+        dispatch.scope === "chat" &&
+        channel.lastSentAtMs !== null &&
+        nowMs - channel.lastSentAtMs >= QUIC_CHANNEL_PROACTIVE_CLAIM_MS;
+      const mustClaim =
+        !channel.prefixWritten ||
+        dispatch.claim ||
+        channel.lastSentAffiliationKey !== affKey ||
+        idleReclaim;
+
+      const reqFrame = encodeChannelReqFrame({
+        msgId,
+        channel: dispatch,
+        claim: mustClaim,
+        method: "POST",
+        path: request.path,
+        headers: request.headers,
+        body: request.body,
+      });
+
+      if (!channel.prefixWritten) {
+        const prefix = encodeChannelPoolOpenPrefix(channel.channelId);
+        const coalesced = new Uint8Array(new ArrayBuffer(prefix.byteLength + reqFrame.byteLength));
+        coalesced.set(prefix, 0);
+        coalesced.set(reqFrame, prefix.byteLength);
+        await channel.writer.write(coalesced);
+        channel.prefixWritten = true;
+        this.recordRpcBytes(session.status, request.lane, coalesced.byteLength, 0);
+      } else {
+        await channel.writer.write(reqFrame);
+        this.recordRpcBytes(session.status, request.lane, reqFrame.byteLength, 0);
+      }
+      pendingEntry.committed = true;
+      channel.lastSentAffiliationKey = affKey;
+      channel.lastSentAtMs = nowMs;
+    });
+    channel.writeChain = writePromise.catch(() => {});
+
+    try {
+      await writePromise;
+    } catch (cause) {
+      if (channel.pending.delete(msgId)) {
+        this.activePooledRequests.delete(streamId);
+        const active = session.status.rpcLaneActiveStreams[laneIdx] ?? 0;
+        session.status.rpcLaneActiveStreams[laneIdx] = Math.max(0, active - 1);
+      }
+      this.closePooledChannel(
+        session,
+        channel,
+        cause instanceof Error ? cause.message : String(cause),
+        true,
+      );
+      throw cause;
+    }
+  }
+
+  private async pumpPooledChannel(
+    session: LiveWebTransportSession,
+    channel: LivePooledWtChannel,
+  ): Promise<void> {
+    try {
+      for (;;) {
+        const headerBytes = await channel.reader.readExact(CHANNEL_FRAME_HEADER_BYTES);
+        if (channel.closed) return;
+        const view = new DataView(
+          headerBytes.buffer,
+          headerBytes.byteOffset,
+          headerBytes.byteLength,
+        );
+        const frameType = headerBytes[0]!;
+        const msgId = view.getUint32(2, false);
+        const payloadLen = view.getUint32(6, false);
+        if (payloadLen > MAX_CHANNEL_FRAME_BYTES) {
+          throw new Error(`Pooled channel frame exceeds limit (${payloadLen} bytes)`);
+        }
+        const payload =
+          payloadLen > 0 ? await channel.reader.readExact(payloadLen) : new Uint8Array(0);
+        if (channel.closed) return;
+
+        const decoded = decodeChannelRespFrame(frameType, msgId, payload);
+        const wireBytes = CHANNEL_FRAME_HEADER_BYTES + payloadLen;
+        const pending = channel.pending.get(msgId);
+        if (pending === undefined) {
+          continue;
+        }
+        this.recordRpcBytes(session.status, pending.lane, 0, wireBytes);
+
+        switch (decoded.kind) {
+          case "head": {
+            if (decoded.status === 401 || decoded.status === 403) {
+              this.cookieTicketCache.delete(session.originKey);
+            }
+            this.emitEvent({
+              kind: "open",
+              streamId: pending.streamId,
+              status: decoded.status,
+              headers: decoded.headers,
+            });
+            break;
+          }
+          case "chunk": {
+            const text = pending.decoder.decode(decoded.data, { stream: true });
+            if (text.length > 0) {
+              this.emitEvent({
+                kind: "data",
+                streamId: pending.streamId,
+                data: text,
+              });
+            }
+            break;
+          }
+          case "end": {
+            channel.pending.delete(msgId);
+            this.activePooledRequests.delete(pending.streamId);
+            const active = session.status.rpcLaneActiveStreams[pending.laneIdx] ?? 0;
+            session.status.rpcLaneActiveStreams[pending.laneIdx] = Math.max(0, active - 1);
+            const tail = pending.decoder.decode();
+            if (tail.length > 0) {
+              this.emitEvent({
+                kind: "data",
+                streamId: pending.streamId,
+                data: tail,
+              });
+            }
+            this.emitEvent({ kind: "end", streamId: pending.streamId });
+            break;
+          }
+          case "error": {
+            channel.pending.delete(msgId);
+            this.activePooledRequests.delete(pending.streamId);
+            const active = session.status.rpcLaneActiveStreams[pending.laneIdx] ?? 0;
+            session.status.rpcLaneActiveStreams[pending.laneIdx] = Math.max(0, active - 1);
+            this.emitEvent({
+              kind: "error",
+              streamId: pending.streamId,
+              error: decoded.message,
+              ...(decoded.httpStatus > 0 ? { status: decoded.httpStatus } : {}),
+              ...(decoded.errCode === CHANNEL_ERR_UNAFFILIATED ? { reclaimRequired: true } : {}),
+            });
+            break;
+          }
+        }
+      }
+    } catch (cause) {
+      if (channel.closed) return;
+      this.closePooledChannel(
+        session,
+        channel,
+        cause instanceof Error ? cause.message : String(cause),
+        true,
+      );
+    }
+  }
+
   private openRpcStream(
     request: QuicRpcStreamOpenRequest,
   ): Effect.Effect<number, ClientCapabilities.QuicRpcTransportError> {
@@ -1381,6 +1903,28 @@ export class BrowserWebTransportManager {
         const session = this.sessionsByTunnelKey.get(request.tunnelKey);
         if (session === undefined || session.closed || !session.status.connected) {
           throw new Error(`No active WebTransport session for tunnel ${request.tunnelKey}.`);
+        }
+
+        if (request.channel !== undefined) {
+          const dispatch = request.channel;
+          const existing = session.pooledChannels.get(dispatch.channelId);
+          if (existing !== undefined && !existing.closed) {
+            const attemptStreamId = this.nextStreamId++;
+            try {
+              await this.sendOnPooledChannel(session, existing, attemptStreamId, request, dispatch);
+              return attemptStreamId;
+            } catch {
+              if (session.closed || !session.status.connected) {
+                throw new Error(
+                  `WebTransport session ${request.tunnelKey} closed while sending on channel ${dispatch.channelId}.`,
+                );
+              }
+            }
+          }
+          const freshStreamId = this.nextStreamId++;
+          const channel = await this.getOrOpenPooledChannel(session, dispatch.channelId);
+          await this.sendOnPooledChannel(session, channel, freshStreamId, request, dispatch);
+          return freshStreamId;
         }
 
         const encoded = encodeRpcStreamRequest({

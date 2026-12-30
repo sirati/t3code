@@ -592,6 +592,83 @@ describe("parallel QUIC + HTTP reconnect", () => {
           return yield* resolver.prepare(ENTRY);
         }).pipe(Effect.provide(makeWithRpcDescriptor(true, false)));
         expect(noServerSupport.quicRpc).toBeUndefined();
+
+        // Strict intersection for quicChannelPool: enabled ONLY when both client tunnel and server descriptor advertise it.
+        const descriptorWithPool: ExecutionEnvironmentDescriptor = {
+          ...descriptorWithRpcStreams,
+          capabilities: {
+            ...descriptorWithRpcStreams.capabilities,
+            quicTransport: {
+              ...descriptorWithRpcStreams.capabilities.quicTransport!,
+              quicChannelPool: true,
+            },
+          },
+        };
+        const makePoolCase = (clientPool: boolean | undefined, serverPool: boolean) => {
+          const activeDescriptor = serverPool ? descriptorWithPool : descriptorWithRpcStreams;
+          const poolHttpClient = HttpClient.make((req) =>
+            req.url.startsWith(REMOTE_HTTP)
+              ? Effect.never
+              : Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    req,
+                    new Response(encodeDescriptor(activeDescriptor), {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    }),
+                  ),
+                ),
+          );
+          return makeTestLayers({
+            httpClient: poolHttpClient,
+            descriptor: activeDescriptor,
+            quicGateway: {
+              resolvePinned: () =>
+                Effect.succeedSome({
+                  httpBaseUrl: QUIC_LOCAL_HTTP,
+                  wsBaseUrl: QUIC_LOCAL_WS,
+                  tunnelKey,
+                  quicRpcStreams: true,
+                  ...(clientPool === undefined ? {} : { quicChannelPool: clientPool }),
+                }),
+              resolve: () => Effect.succeedNone,
+            },
+            quicRpcTransport: {
+              available: true,
+              openStream: () => Effect.succeed(1),
+              closeStream: () => Effect.void,
+              subscribeEvents: () => () => {},
+            },
+          }).layer;
+        };
+
+        const bothPool = yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          return yield* resolver.prepare(ENTRY);
+        }).pipe(Effect.provide(makePoolCase(true, true)));
+        expect(bothPool.quicRpc).toEqual({
+          tunnelKey,
+          httpBaseUrl: QUIC_LOCAL_HTTP,
+          quicChannelPool: true,
+        });
+
+        const clientOnlyPool = yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          return yield* resolver.prepare(ENTRY);
+        }).pipe(Effect.provide(makePoolCase(true, false)));
+        expect(clientOnlyPool.quicRpc).toEqual({
+          tunnelKey,
+          httpBaseUrl: QUIC_LOCAL_HTTP,
+        });
+
+        const serverOnlyPool = yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          return yield* resolver.prepare(ENTRY);
+        }).pipe(Effect.provide(makePoolCase(undefined, true)));
+        expect(serverOnlyPool.quicRpc).toEqual({
+          tunnelKey,
+          httpBaseUrl: QUIC_LOCAL_HTTP,
+        });
       }),
   );
 

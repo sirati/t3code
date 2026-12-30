@@ -337,6 +337,7 @@ function projectedWorkEntryStatus(
     case "completed":
       return "completed";
     case "idle":
+    case "usage_limited":
       return "idle";
     case "failed":
       return "failed";

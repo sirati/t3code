@@ -1,7 +1,9 @@
+import * as DateTime from "effect/DateTime";
 import type {
   ModelSelection,
   OrchestrationV2TurnItemStatus,
   OrchestrationV2ThreadShell,
+  OrchestrationV2UsageLimitInfo,
   OrchestrationProjectShell,
   ServerProvider,
 } from "@t3tools/contracts";
@@ -18,7 +20,11 @@ export function subagentGroupSummary(
   resolve: M = mSource,
 ) {
   const active = members.some(
-    ({ status }) => status === "pending" || status === "running" || status === "waiting",
+    ({ status }) =>
+      status === "pending" ||
+      status === "running" ||
+      status === "waiting" ||
+      status === "usage_limited",
   );
   return {
     label: active
@@ -47,6 +53,7 @@ export function subagentGroupSummary(
 
 const SUBAGENT_STATUS_COUNTS = {
   working: ({ count }: { count: number }) => msg`${{ count }} working`,
+  limited: ({ count }: { count: number }) => msg`${{ count }} limited`,
   done: ({ count }: { count: number }) => msg`${{ count }} done`,
   failed: ({ count }: { count: number }) => msg`${{ count }} failed`,
   stopped: ({ count }: { count: number }) => msg`${{ count }} stopped`,
@@ -57,9 +64,10 @@ export function summarizeSubagentStatuses(
   statuses: ReadonlyArray<OrchestrationV2TurnItemStatus>,
   resolve: M = mSource,
 ): string {
-  const counts = { working: 0, done: 0, failed: 0, stopped: 0, idle: 0 };
+  const counts = { working: 0, limited: 0, done: 0, failed: 0, stopped: 0, idle: 0 };
   for (const status of statuses) {
     if (status === "pending" || status === "running" || status === "waiting") counts.working += 1;
+    else if (status === "usage_limited") counts.limited += 1;
     else if (status === "completed") counts.done += 1;
     else if (status === "failed") counts.failed += 1;
     else if (status === "idle") counts.idle += 1;
@@ -69,6 +77,49 @@ export function summarizeSubagentStatuses(
     .filter((key) => counts[key] > 0)
     .map((key) => resolve(SUBAGENT_STATUS_COUNTS[key]({ count: counts[key] })))
     .join(" · ");
+}
+
+export function usageLimitResumeAt(
+  usageLimit: OrchestrationV2UsageLimitInfo | null | undefined,
+): string | null {
+  return usageLimit?.resumeAt ?? usageLimit?.resetsAt ?? null;
+}
+
+export function formatCompactUsageLimitEta(
+  isoDate: string | null | undefined,
+  nowMs: number = DateTime.toEpochMillis(DateTime.nowUnsafe()),
+  locale?: string,
+): string | null {
+  if (!isoDate) return null;
+  const epochMs = Date.parse(isoDate);
+  if (!Number.isFinite(epochMs)) return null;
+  const dayFormatter = new Intl.DateTimeFormat("en-CA", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const sameDay = dayFormatter.format(epochMs) === dayFormatter.format(nowMs);
+  return sameDay
+    ? new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" }).format(epochMs)
+    : new Intl.DateTimeFormat(locale, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      }).format(epochMs);
+}
+
+export function subagentUsageLimitResumeLabel(formattedTime: string, resolve: M = mSource): string {
+  return resolve(msg`Resumes ${{ time: formattedTime }}`);
+}
+
+export function subagentUsageLimitedStatusLabel(
+  formattedTime: string | null,
+  resolve: M = mSource,
+): string {
+  return formattedTime !== null
+    ? resolve(msg`Usage limited · Resumes ${{ time: formattedTime }}`)
+    : resolve(msg({ context: "agent status" })`Usage limited`);
 }
 
 export function formatSubagentDisplayTitle(title: string): string {

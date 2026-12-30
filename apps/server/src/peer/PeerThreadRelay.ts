@@ -1,10 +1,12 @@
 import {
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
   type PeerLinkError,
   type PeerLinkSubscribeThreadInput,
   type PeerLinkThreadHistoryInput,
@@ -238,6 +240,7 @@ const make = Effect.gen(function* () {
         ...(input.acceptTextDeltas === true ? { textDeltas: "1" } : {}),
         ...(input.acceptCompactItemBodies === true ? { compactItemBodies: "1" } : {}),
         compactIds: "1",
+        [CLIENT_CAPABILITIES_QUERY_PARAM]: PROXY_LIMIT_RECOVERY_CAPABILITY,
       }).pipe(
         Effect.map(({ label, response }) =>
           response.stream.pipe(

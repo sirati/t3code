@@ -12461,39 +12461,6 @@
   "7f2677966de2725a": [["label"], " ワークフロー、", ["status"]],
   "f59949f88261d67a": "ワークフローを折りたたみます",
   "b176915355b94aa1": "現在のフェーズを開きます",
-  "c61cc5c2f6e0f609": [
-    ["title"],
-    " フェーズ、",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "完了",
-        "failed": "失敗",
-        "other": "キュー待ち",
-        "stopped": "停止",
-        "working": "作業中"
-      }
-    ],
-    "、",
-    ["count"],
-    " 件完了"
-  ],
-  "214c1d6ba0c990d9": [
-    ["title"],
-    " フェーズ、",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "完了",
-        "failed": "失敗",
-        "other": "キュー待ち",
-        "stopped": "停止",
-        "working": "作業中"
-      }
-    ]
-  ],
   "ad759f5617a56aad": "スレッドはまだ利用できません",
   "2a61b633ec5035a5": "エージェントはまだいません",
   "0ee67c40e79362f8": "作業フォルダーが見つかりません",
@@ -13989,5 +13956,46 @@
   "35191466396e93e0": ["今すぐ +", ["percent"], "%"],
   "eb1790e015a8b351": ["+", ["percent"], "% まもなくリセット"],
   "8e371011c030c973": [["duration"], "後に +", ["percent"], "%"],
-  "69b9a667f6add019": [["source"], "内の参照"]
+  "69b9a667f6add019": [["source"], "内の参照"],
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available",
+  "0f2b6eaef80ed06f": [["count"], " 件上限"],
+  "46119b67f9a0235a": [["time"], " に再開"],
+  "9d9ae0f46ac61032": ["使用量上限 · ", ["time"], " に再開"],
+  "7aaea3d4e704503f": "使用量上限",
+  "fb810accb7015d16": [
+    ["title"],
+    " フェーズ、",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "完了",
+        "failed": "失敗",
+        "limited": "使用量上限",
+        "other": "キュー待ち",
+        "stopped": "停止",
+        "working": "作業中"
+      }
+    ],
+    "、",
+    ["count"],
+    " 件完了"
+  ],
+  "46c26ef34789082c": [
+    ["title"],
+    " フェーズ、",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "完了",
+        "failed": "失敗",
+        "limited": "使用量上限",
+        "other": "キュー待ち",
+        "stopped": "停止",
+        "working": "作業中"
+      }
+    ]
+  ]
 }

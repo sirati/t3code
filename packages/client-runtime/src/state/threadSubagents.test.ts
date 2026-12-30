@@ -679,4 +679,77 @@ describe("deriveThreadSubagentsOverview", () => {
     expect(overview.primaryRows.map((row) => row.childThreadId)).toEqual(["child-turn-2"]);
     expect(overview.earlierCount).toBe(1);
   });
+
+  it("preserves usage_limited status and ETA, and reconciles back to running once the child resumes", () => {
+    const parentId = ThreadId.make("thread-1");
+    const childId = ThreadId.make("child-usage-limited");
+    const resumeAt = "2026-06-20T05:00:00.000Z";
+    const limitedSubagent = subagent({
+      id: "limited-worker",
+      childThreadId: childId,
+      status: "usage_limited",
+      usageLimit: {
+        resumeAt,
+        resetsAt: resumeAt,
+        source: "cliproxy",
+        reason: "Antigravity quota reached.",
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+        budgetBucket: "gemini_pro",
+      },
+      updatedAt: at("2026-06-20T01:00:00.000Z"),
+    });
+    const waitingShell = {
+      id: childId,
+      status: "failed",
+      activityRunStatus: null,
+      lastErrorClass: "usage_limit",
+      lastError: "Antigravity quota reached.",
+      usageLimitResetAt: resumeAt,
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      },
+      limitRecovery: {
+        runId: RunId.make("run-child-1"),
+        resetAt: resumeAt,
+        source: "cliproxy",
+        budgetBucket: "gemini_pro",
+        autoResume: true,
+      },
+      lineage: {
+        rootThreadId: parentId,
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+      },
+      updatedAt: at("2026-06-20T01:00:00.000Z"),
+      createdAt: at("2026-06-20T00:00:00.000Z"),
+    } as unknown as OrchestrationV2ThreadShell;
+
+    const limitedOverview = deriveThreadSubagentsOverview({
+      currentThreadId: parentId,
+      projection: { runs: [finishedRun], subagents: [limitedSubagent] },
+      shells: [waitingShell],
+    });
+    expect(limitedOverview.liveCount).toBe(1);
+    expect(limitedOverview.settledCount).toBe(0);
+    expect(limitedOverview.rows[0]?.status).toBe("usage_limited");
+    expect(limitedOverview.rows[0]?.usageLimit?.resumeAt).toBe(resumeAt);
+
+    const resumedShell = {
+      ...waitingShell,
+      status: "running",
+      activityRunStatus: "running",
+      activityRunStartedAt: at("2026-06-20T05:00:05.000Z"),
+      updatedAt: at("2026-06-20T05:00:05.000Z"),
+    } as unknown as OrchestrationV2ThreadShell;
+    const resumedOverview = deriveThreadSubagentsOverview({
+      currentThreadId: parentId,
+      projection: { runs: [finishedRun], subagents: [limitedSubagent] },
+      shells: [resumedShell],
+    });
+    expect(resumedOverview.rows[0]?.status).toBe("running");
+    expect(resumedOverview.rows[0]?.usageLimit).toBeNull();
+  });
 });

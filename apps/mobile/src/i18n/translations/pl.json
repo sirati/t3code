@@ -14166,41 +14166,6 @@
   "7f2677966de2725a": ["Workflow ", ["label"], ", ", ["status"]],
   "f59949f88261d67a": "Zwija workflow",
   "b176915355b94aa1": "Otwiera bieżącą fazę",
-  "c61cc5c2f6e0f609": [
-    "Faza ",
-    ["title"],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "ukończona",
-        "failed": "nieudana",
-        "other": "w kolejce",
-        "stopped": "zatrzymana",
-        "working": "działa"
-      }
-    ],
-    ", ",
-    ["count"],
-    " ukończonych"
-  ],
-  "214c1d6ba0c990d9": [
-    "Faza ",
-    ["title"],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "ukończona",
-        "failed": "nieudana",
-        "other": "w kolejce",
-        "stopped": "zatrzymana",
-        "working": "działa"
-      }
-    ]
-  ],
   "ad759f5617a56aad": "Jego wątek nie jest jeszcze dostępny",
   "2a61b633ec5035a5": "Brak agentów",
   "0ee67c40e79362f8": "Brak folderu roboczego",
@@ -15880,5 +15845,48 @@
   "35191466396e93e0": ["+", ["percent"], "% teraz"],
   "eb1790e015a8b351": ["+", ["percent"], "% resetuje się za chwilę"],
   "8e371011c030c973": ["+", ["percent"], "% za ", ["duration"]],
-  "69b9a667f6add019": ["Odwołanie w ", ["source"]]
+  "69b9a667f6add019": ["Odwołanie w ", ["source"]],
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available",
+  "0f2b6eaef80ed06f": [["count"], " z limitem"],
+  "46119b67f9a0235a": ["Wznawia się ", ["time"]],
+  "9d9ae0f46ac61032": ["Limit użycia · Wznawia się ", ["time"]],
+  "7aaea3d4e704503f": "Limit użycia",
+  "fb810accb7015d16": [
+    "Faza ",
+    ["title"],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "ukończona",
+        "failed": "nieudana",
+        "limited": "limit użycia",
+        "other": "w kolejce",
+        "stopped": "zatrzymana",
+        "working": "działa"
+      }
+    ],
+    ", ",
+    ["count"],
+    " ukończonych"
+  ],
+  "46c26ef34789082c": [
+    "Faza ",
+    ["title"],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "ukończona",
+        "failed": "nieudana",
+        "limited": "limit użycia",
+        "other": "w kolejce",
+        "stopped": "zatrzymana",
+        "working": "działa"
+      }
+    ]
+  ]
 }

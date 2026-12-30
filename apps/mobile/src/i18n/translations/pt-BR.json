@@ -13121,41 +13121,6 @@
   "7f2677966de2725a": ["Workflow ", ["label"], ", ", ["status"]],
   "f59949f88261d67a": "Recolhe o workflow",
   "b176915355b94aa1": "Abre a fase atual",
-  "c61cc5c2f6e0f609": [
-    "Fase ",
-    ["title"],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "concluída",
-        "failed": "com falha",
-        "other": "na fila",
-        "stopped": "parada",
-        "working": "em andamento"
-      }
-    ],
-    ", ",
-    ["count"],
-    " concluídas"
-  ],
-  "214c1d6ba0c990d9": [
-    "Fase ",
-    ["title"],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "concluída",
-        "failed": "com falha",
-        "other": "na fila",
-        "stopped": "parada",
-        "working": "em andamento"
-      }
-    ]
-  ],
   "ad759f5617a56aad": "A thread dele ainda não está disponível",
   "2a61b633ec5035a5": "Nenhum agente ainda",
   "0ee67c40e79362f8": "Pasta de trabalho ausente",
@@ -14748,5 +14713,48 @@
   "35191466396e93e0": ["+", ["percent"], "% agora"],
   "eb1790e015a8b351": ["+", ["percent"], "% Renova em instantes"],
   "8e371011c030c973": ["+", ["percent"], "% em ", ["duration"]],
-  "69b9a667f6add019": ["Referência em ", ["source"]]
+  "69b9a667f6add019": ["Referência em ", ["source"]],
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available",
+  "0f2b6eaef80ed06f": [["count"], " limitados"],
+  "46119b67f9a0235a": ["Retoma ", ["time"]],
+  "9d9ae0f46ac61032": ["Limite de uso · Retoma ", ["time"]],
+  "7aaea3d4e704503f": "Limite de uso",
+  "fb810accb7015d16": [
+    "Fase ",
+    ["title"],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "concluída",
+        "failed": "com falha",
+        "limited": "com limite de uso",
+        "other": "na fila",
+        "stopped": "parada",
+        "working": "em andamento"
+      }
+    ],
+    ", ",
+    ["count"],
+    " concluídas"
+  ],
+  "46c26ef34789082c": [
+    "Fase ",
+    ["title"],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "concluída",
+        "failed": "com falha",
+        "limited": "com limite de uso",
+        "other": "na fila",
+        "stopped": "parada",
+        "working": "em andamento"
+      }
+    ]
+  ]
 }

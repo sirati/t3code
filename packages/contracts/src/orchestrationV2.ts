@@ -510,10 +510,29 @@ export const OrchestrationV2ProviderCapabilities = Schema.Struct({
 });
 export type OrchestrationV2ProviderCapabilities = typeof OrchestrationV2ProviderCapabilities.Type;
 
+const CliproxyRecoveryId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{16}$/));
+
+export const OrchestrationV2UsageLimitSource = Schema.Literals(["provider", "cliproxy", "backoff"]);
+export type OrchestrationV2UsageLimitSource = typeof OrchestrationV2UsageLimitSource.Type;
+
+export const OrchestrationV2UsageLimitInfo = Schema.Struct({
+  resumeAt: Schema.NullOr(IsoDateTime),
+  resetsAt: Schema.NullOr(IsoDateTime),
+  source: OrchestrationV2UsageLimitSource,
+  reason: Schema.String,
+  providerInstanceId: ProviderInstanceId,
+  model: Schema.NullOr(Schema.String),
+  budgetBucket: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+});
+export type OrchestrationV2UsageLimitInfo = typeof OrchestrationV2UsageLimitInfo.Type;
+
 export const OrchestrationV2LimitRecovery = Schema.Struct({
   requestId: Schema.optional(CommandId),
   runId: RunId,
-  resetAt: IsoDateTime,
+  resetAt: Schema.NullOr(IsoDateTime),
+  proxyRecoveryId: Schema.optional(CliproxyRecoveryId),
+  source: Schema.optional(OrchestrationV2UsageLimitSource),
+  budgetBucket: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   autoResume: Schema.Boolean,
   snooze: Schema.optional(Schema.Boolean),
 });
@@ -521,7 +540,10 @@ export type OrchestrationV2LimitRecovery = typeof OrchestrationV2LimitRecovery.T
 
 export const OrchestrationV2LimitRecoveryUpdate = Schema.Struct({
   runId: RunId,
-  resetAt: IsoDateTime,
+  resetAt: Schema.NullOr(IsoDateTime),
+  proxyRecoveryId: Schema.optional(CliproxyRecoveryId),
+  source: Schema.optional(OrchestrationV2UsageLimitSource),
+  budgetBucket: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   autoResume: Schema.optional(Schema.Boolean),
   snooze: Schema.optional(Schema.Boolean),
 }).check(
@@ -1067,6 +1089,7 @@ export const OrchestrationV2ExecutionNode = Schema.Struct({
     "pending",
     "running",
     "waiting",
+    "usage_limited",
     "completed",
     "interrupted",
     "failed",
@@ -1202,11 +1225,13 @@ export const OrchestrationV2Subagent = Schema.Struct({
     "pending",
     "running",
     "waiting",
+    "usage_limited",
     "completed",
     "failed",
     "cancelled",
     "interrupted",
   ]),
+  usageLimit: Schema.optional(Schema.NullOr(OrchestrationV2UsageLimitInfo)),
   /**
    * An `idle` provider-native child that is still alive and waits to be woken, such as an
    * Antigravity swarm worker on `swarm_wait`. It stays `idle` so it holds neither its run nor its
@@ -1235,7 +1260,12 @@ export function orchestrationV2SubagentDisplayStatus(
 export function isOrchestrationV2WorkActive(
   status: OrchestrationV2ExecutionNode["status"],
 ): boolean {
-  return status === "pending" || status === "running" || status === "waiting";
+  return (
+    status === "pending" ||
+    status === "running" ||
+    status === "waiting" ||
+    status === "usage_limited"
+  );
 }
 
 export const OrchestrationV2CheckpointScope = Schema.Struct({
@@ -1947,6 +1977,7 @@ export const OrchestrationV2TurnItemStatus = Schema.Literals([
   "pending",
   "running",
   "waiting",
+  "usage_limited",
   "completed",
   "failed",
   "cancelled",
@@ -1996,6 +2027,7 @@ export const OrchestrationV2ProviderFailure = Schema.Struct({
   retryable: Schema.NullOr(Schema.Boolean),
   resetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   verificationUrl: Schema.optionalKey(GoogleAccountVerificationUrl),
+  proxyRecoveryId: Schema.optional(CliproxyRecoveryId),
 });
 export type OrchestrationV2ProviderFailure = typeof OrchestrationV2ProviderFailure.Type;
 
@@ -2439,6 +2471,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
       prompt: Schema.String,
       progress: Schema.optional(Schema.String),
+      usageLimit: Schema.optional(Schema.NullOr(OrchestrationV2UsageLimitInfo)),
       result: Schema.NullOr(Schema.String),
       /** Omitted on the wire by body deduplication or `compactItemBodies`; restore from subagent `subagentId` or fetch via `getTurnItem`. */
       promptOmitted: DedupedBodyMarker,
@@ -2774,6 +2807,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   lastErrorClass: Schema.optional(Schema.NullOr(OrchestrationV2ProviderFailureClass)),
   lastErrorCode: Schema.optional(Schema.NullOr(Schema.String)),
   usageLimitResetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  proxyRecoveryId: Schema.optional(Schema.NullOr(CliproxyRecoveryId)),
   pendingRuntimeRequest: Schema.NullOr(OrchestrationV2PendingRuntimeRequestSummary),
   /** Guest messages waiting for the owner to send or dismiss. Absent from older servers. */
   pendingGuestMessageCount: Schema.optional(NonNegativeInt),
@@ -2869,6 +2903,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   lastErrorClass: OrchestrationV2ThreadShell.fields.lastErrorClass,
   lastErrorCode: OrchestrationV2ThreadShell.fields.lastErrorCode,
   usageLimitResetAt: OrchestrationV2ThreadShell.fields.usageLimitResetAt,
+  proxyRecoveryId: OrchestrationV2ThreadShell.fields.proxyRecoveryId,
   pendingRuntimeRequest: Schema.optionalKey(
     OrchestrationV2ThreadShell.fields.pendingRuntimeRequest,
   ),
@@ -3913,6 +3948,8 @@ export const OrchestrationV2Command = Schema.Union([
     steerFollowUpOfRunId: Schema.optional(RunId),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
+    proxyRecoveryAvailableId: Schema.optional(CliproxyRecoveryId),
+    proxyRouteAvailable: Schema.optional(Schema.Boolean),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
     delegatedCompletion: Schema.optional(

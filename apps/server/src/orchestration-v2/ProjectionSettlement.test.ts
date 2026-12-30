@@ -685,3 +685,65 @@ it.effect("sql: settlement candidate sweep walks active shell index without temp
     );
   }).pipe(Effect.provide(layerSql)),
 );
+
+it.effect(
+  "sql: excludes delegated subthreads waiting on armed usage-limit recovery from settlement candidates",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const parent = yield* createThread("usage-limit-parent");
+      const child = yield* createThread("usage-limit-child", {
+        lineage: { parentThreadId: parent, relationshipToParent: "subagent", rootThreadId: parent },
+        forkedFrom: {
+          type: "node",
+          nodeId: NodeId.make("node:usage-limit-child"),
+        },
+      });
+      const runId = yield* createRun(child, "failed", 1);
+      const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 2 }));
+      const childRow = yield* store.getThreadProjection(child);
+      assert.isNotNull(childRow);
+      yield* store.apply({
+        id: EventId.make("event:settlement:usage-limit-arm"),
+        type: "thread.metadata-updated",
+        threadId: child,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...childRow.thread,
+          limitRecovery: {
+            runId,
+            resetAt,
+            source: "cliproxy",
+            autoResume: true,
+          },
+          updatedAt: now,
+        },
+      });
+      const ids = () =>
+        store.getSettlementCandidates().pipe(Effect.map((rows) => rows.map((row) => row.id)));
+
+      // Armed usage-limited delegated child is excluded so sweep never dispatches thread.auto-settle.
+      assert.deepEqual(yield* ids(), [parent]);
+
+      // Once autoResume is disarmed, the delegated child becomes eligible to settle again.
+      yield* store.apply({
+        id: EventId.make("event:settlement:usage-limit-disarm"),
+        type: "thread.metadata-updated",
+        threadId: child,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...childRow.thread,
+          limitRecovery: {
+            runId,
+            resetAt,
+            source: "cliproxy",
+            autoResume: false,
+          },
+          updatedAt: now,
+        },
+      });
+      assert.deepEqual(new Set(yield* ids()), new Set([parent, child]));
+    }).pipe(Effect.provide(layerSql)),
+);

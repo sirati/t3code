@@ -12361,39 +12361,6 @@
   "7f2677966de2725a": [["label"], " 워크플로, ", ["status"]],
   "f59949f88261d67a": "워크플로를 접습니다",
   "b176915355b94aa1": "현재 단계를 엽니다",
-  "c61cc5c2f6e0f609": [
-    ["title"],
-    " 단계, ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "완료됨",
-        "failed": "실패",
-        "other": "대기 중",
-        "stopped": "중지됨",
-        "working": "작업 중"
-      }
-    ],
-    ", ",
-    ["count"],
-    "개 완료"
-  ],
-  "214c1d6ba0c990d9": [
-    ["title"],
-    " 단계, ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "완료됨",
-        "failed": "실패",
-        "other": "대기 중",
-        "stopped": "중지됨",
-        "working": "작업 중"
-      }
-    ]
-  ],
   "ad759f5617a56aad": "아직 스레드를 사용할 수 없습니다",
   "2a61b633ec5035a5": "아직 에이전트 없음",
   "0ee67c40e79362f8": "작업 폴더를 찾을 수 없음",
@@ -13901,5 +13868,46 @@
   "35191466396e93e0": ["지금 +", ["percent"], "%"],
   "eb1790e015a8b351": ["+", ["percent"], "% 곧 초기화됨"],
   "8e371011c030c973": [["duration"], " 후 +", ["percent"], "%"],
-  "69b9a667f6add019": [["source"], "의 참조"]
+  "69b9a667f6add019": [["source"], "의 참조"],
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available",
+  "0f2b6eaef80ed06f": [["count"], "개 한도 도달"],
+  "46119b67f9a0235a": [["time"], "에 재개"],
+  "9d9ae0f46ac61032": ["사용량 한도 · ", ["time"], "에 재개"],
+  "7aaea3d4e704503f": "사용량 한도",
+  "fb810accb7015d16": [
+    ["title"],
+    " 단계, ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "완료됨",
+        "failed": "실패",
+        "limited": "사용량 한도",
+        "other": "대기 중",
+        "stopped": "중지됨",
+        "working": "작업 중"
+      }
+    ],
+    ", ",
+    ["count"],
+    "개 완료"
+  ],
+  "46c26ef34789082c": [
+    ["title"],
+    " 단계, ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "완료됨",
+        "failed": "실패",
+        "limited": "사용량 한도",
+        "other": "대기 중",
+        "stopped": "중지됨",
+        "working": "작업 중"
+      }
+    ]
+  ]
 }

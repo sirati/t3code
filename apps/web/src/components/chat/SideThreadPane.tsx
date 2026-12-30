@@ -2,7 +2,11 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
-import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
+import {
+  formatCompactUsageLimitEta,
+  formatSubagentDisplayTitle,
+  subagentUsageLimitResumeLabel,
+} from "@t3tools/client-runtime/state/subagent-display";
 import { selectLatestSubagentsByChildThread } from "@t3tools/client-runtime/state/thread-relationships";
 import {
   normalizeSubagentStatus,
@@ -275,6 +279,10 @@ export default function SideThreadPane(props: {
           )
         : null;
   const subagentRunning = subagentStatus !== null && isOrchestrationV2WorkActive(subagentStatus);
+  const subagentUsageLimited = subagentStatus === "usage_limited";
+  const subagentFormattedResumeAt = subagentUsageLimited
+    ? formatCompactUsageLimitEta(reconciledSubagent?.usageLimit?.resumeAt)
+    : null;
   const subagentProviderInstanceId =
     thread?.modelSelection.instanceId ?? matchedSubagent?.providerInstanceId;
   const subagentProvider = providers?.find(
@@ -330,7 +338,9 @@ export default function SideThreadPane(props: {
               : (timingSource?.latestRunCompletedAt ?? null),
         });
   const showSubagentElapsed =
-    subagentTiming !== null && deriveSubagentElapsedMs(subagentTiming, 0) !== null;
+    !subagentUsageLimited &&
+    subagentTiming !== null &&
+    deriveSubagentElapsedMs(subagentTiming, 0) !== null;
 
   const title =
     thread === null
@@ -407,14 +417,18 @@ export default function SideThreadPane(props: {
                 <span className="flex shrink-0 items-center gap-1 text-2xs tabular-nums text-muted-foreground">
                   <span
                     className={
-                      subagentRunning
-                        ? "text-info"
-                        : subagentStatus === "failed"
-                          ? "text-destructive"
-                          : undefined
+                      subagentUsageLimited
+                        ? "text-warning-foreground"
+                        : subagentRunning
+                          ? "text-info"
+                          : subagentStatus === "failed"
+                            ? "text-destructive"
+                            : undefined
                     }
                   >
-                    {threadRelationshipStatusLabel(subagentStatus, m)}
+                    {subagentUsageLimited && subagentFormattedResumeAt !== null
+                      ? subagentUsageLimitResumeLabel(subagentFormattedResumeAt, m)
+                      : threadRelationshipStatusLabel(subagentStatus, m)}
                   </span>
                   {showSubagentElapsed && subagentTiming !== null ? (
                     <>

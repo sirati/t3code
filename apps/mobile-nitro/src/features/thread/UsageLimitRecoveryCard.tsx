@@ -58,15 +58,19 @@ function UsageLimitRecoveryCardContent(props: {
   const [actionPending, setActionPending] = useState(false);
   const runId = thread.latestRun?.runId;
   const recovery = thread.limitRecovery;
+  const proxyRecoveryId = thread.runtime?.proxyRecoveryId;
   const nowMs = useNowAfter(thread.snoozedUntil ? Date.parse(thread.snoozedUntil) : null);
   const resetAt = threadLimitNoticeResetAt(thread, nowMs);
+  const matchedRecovery = recovery != null && recovery.runId === runId ? recovery : null;
+  const hasProxyRecovery = Boolean(proxyRecoveryId) || matchedRecovery?.source === "cliproxy";
   const canSchedule =
     thread.settledOverride !== "settled" &&
-    resetAt !== null &&
-    Date.parse(resetAt) >
-      Date.parse(
-        thread.latestRun?.completedAt ?? thread.latestRun?.requestedAt ?? thread.updatedAt,
-      );
+    (hasProxyRecovery ||
+      (resetAt !== null &&
+        Date.parse(resetAt) >
+          Date.parse(
+            thread.latestRun?.completedAt ?? thread.latestRun?.requestedAt ?? thread.updatedAt,
+          )));
   const resetPassed = useDeadlinePassed(resetAt === null ? null : Date.parse(resetAt));
   const scheduled =
     recovery?.runId === runId && recovery?.resetAt === resetAt && recovery?.autoResume;
@@ -92,7 +96,9 @@ function UsageLimitRecoveryCardContent(props: {
     return null;
   const resumes = canSchedule && scheduled;
   const resumesUpcoming = resumes && !displayPassed;
-  const isRetry = resetAt !== (thread.runtime.usageLimitResetAt ?? null);
+  const isRetry =
+    matchedRecovery?.source !== "cliproxy" &&
+    resetAt !== (thread.runtime.usageLimitResetAt ?? null);
   const retryPending = displayPassed && isRetry;
   const shownAt = resumesUpcoming ? displayAt : resetAt;
   const resetDate = shownAt ? formatResetDate(shownAt) : null;
@@ -110,8 +116,8 @@ function UsageLimitRecoveryCardContent(props: {
     !resetPassed;
 
   async function toggle(action: "resume" | "snooze") {
-    if (!resetAt || !runId || !canSchedule) return;
-    if (action === "snooze" && !snoozed && Date.parse(resetAt) <= Date.now()) {
+    if (!runId || !canSchedule || (!resetAt && action === "snooze")) return;
+    if (action === "snooze" && resetAt !== null && !snoozed && Date.parse(resetAt) <= Date.now()) {
       setError(mNow(msg("The reset time has passed. Retry the thread manually.")));
       return;
     }
@@ -124,6 +130,11 @@ function UsageLimitRecoveryCardContent(props: {
         limitRecovery: {
           runId,
           resetAt,
+          ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
+          ...(matchedRecovery?.source !== undefined ? { source: matchedRecovery.source } : {}),
+          ...(matchedRecovery?.budgetBucket !== undefined
+            ? { budgetBucket: matchedRecovery.budgetBucket }
+            : {}),
           ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
         },
       },
@@ -180,11 +191,13 @@ function UsageLimitRecoveryCardContent(props: {
             : resetPassed
               ? m(msg`Usage limit reached. Reset ${{ date: resetDate }}.`)
               : m(msg`Usage limit reached. Resets ${{ date: resetDate }}.`)
-          : m(
-              msg(
-                "Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.",
-              ),
-            );
+          : hasProxyRecovery
+            ? m(msg("Waiting for provider availability."))
+            : m(
+                msg(
+                  "Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.",
+                ),
+              );
 
   return (
     <View
@@ -236,14 +249,16 @@ function UsageLimitRecoveryCardContent(props: {
                       ? m(msg("Cancel auto-resume"))
                       : resetPassed
                         ? m(msg("Resume now"))
-                        : m(msg("Resume at reset"))
+                        : hasProxyRecovery
+                          ? m(msg("Resume when available"))
+                          : m(msg("Resume at reset"))
                   }
                   disabled={pending}
                   onPress={() => void toggle("resume")}
                 />
                 <RecoveryAction
                   label={snoozed ? m(msg("Wake now")) : m(msg("Snooze until reset"))}
-                  disabled={pending || (!snoozed && resetPassed)}
+                  disabled={pending || resetAt === null || (!snoozed && resetPassed)}
                   onPress={() => void toggle("snooze")}
                 />
               </>

@@ -82,3 +82,7 @@ Yes, all three (desktop app and CLI). Note: there is no standalone `t3` binary f
 ## Why is my provider not showing up?
 
 Usually the provider CLI is not installed, not signed in, or not on the `PATH` of the **server machine** (especially with version managers). Authenticate on the server machine first (e.g. `codex login` or `claude auth login`) and set **Binary path** in **Settings → Providers** if needed.
+
+## Do agents get my project's nix or direnv dev shell?
+
+Yes, on macOS and Linux when `direnv` or `nix` is on the server's `PATH`. When a project's main checkout has an allowed `.envrc` or a `flake.nix`, T3 Code captures the dev shell once per project (preferring `direnv export json` when `.envrc` is present and falling back to `nix develop --profile` with a Nix GC root) and shares that capture across all worktrees of the project, relocating project-root paths to each worktree when agent shells source it. New worktrees get the dev shell right away without running Nix again. Only the first time a project's dev shell is captured do commands wait for it, for up to five minutes; the session itself starts right away. Staleness checks run on demand when a session prepares a directory (not on a background polling timer), and if a refresh fails, agents keep the last working dev shell. Set `T3CODE_NIX_DEV_SHELL=0` on the server to turn this off.

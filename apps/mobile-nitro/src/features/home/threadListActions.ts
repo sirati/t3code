@@ -683,32 +683,41 @@ export async function regenerateThreadTitle(input: Thread) {
   }
 }
 
+let renameInFlight = false;
+
 export async function renameThread(input: Thread) {
   const thread = liveThread(input);
-  const entered = await prompt({
-    title: m(msg("Rename thread")),
-    initialValue: thread.title,
-    confirmText: m(msg({ context: "verb, confirms renaming a thread" })`Rename`),
-  });
-  if (entered === undefined) return;
-  const title = entered.trim();
-  if (title.length === 0) {
-    alert(m(msg("Could not rename thread")), m(msg("Thread title cannot be empty.")));
-    return;
-  }
-  if (title === thread.title) return;
-  impactHaptic();
-  const result = await runAtomCommand(
-    appAtomRegistry,
-    threadEnvironment.updateMetadata,
-    { environmentId: thread.environmentId, input: { threadId: thread.id, title } },
-    { reportFailure: false },
-  );
-  if (result._tag === "Failure") {
-    alert(
-      m(msg("Could not rename thread")),
-      failureText(result.cause, m(msg("The thread could not be renamed."))),
+  if (!checkPermission(thread, m(msg("Could not rename thread")))) return;
+  if (renameInFlight) return;
+  renameInFlight = true;
+  try {
+    const entered = await prompt({
+      title: m(msg("Rename thread")),
+      initialValue: thread.title,
+      confirmText: m(msg({ context: "verb, confirms renaming a thread" })`Rename`),
+    });
+    if (entered === undefined) return;
+    const title = entered.trim();
+    if (title.length === 0) {
+      alert(m(msg("Could not rename thread")), m(msg("Thread title cannot be empty.")));
+      return;
+    }
+    if (title === thread.title) return;
+    impactHaptic();
+    const result = await runAtomCommand(
+      appAtomRegistry,
+      threadEnvironment.updateMetadata,
+      { environmentId: thread.environmentId, input: { threadId: thread.id, title } },
+      { reportFailure: false },
     );
+    if (result._tag === "Failure") {
+      alert(
+        m(msg("Could not rename thread")),
+        failureText(result.cause, m(msg("The thread could not be renamed."))),
+      );
+    }
+  } finally {
+    renameInFlight = false;
   }
 }
 

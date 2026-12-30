@@ -7987,6 +7987,22 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "En servicio",
+  "16056f9d47de41a4": "En cola",
+  "6fe3b6c4b603de60": "Inactivo",
+  "548243cd0183ed09": ["Modelo local en cola · Cola #", ["position"]],
+  "66aafa1ede5970b6": "Modelo local en cola",
+  "60bfdfa3eb569138": "Este modelo está en cola en este momento. No habrá progreso mientras espera a estar en servicio.",
+  "903390f394b6e5d8": [
+    "Este modelo está en cola en este momento. No habrá progreso mientras espera a estar en servicio. ",
+    ["reason"]
+  ],
+  "0a9773624efa035c": "Modelo local inactivo",
+  "56f7f7ec9ca6abb4": "Esperando a que se inicie el modelo local. No habrá progreso hasta que esté en servicio.",
+  "863efd5915fa6148": [
+    "Esperando a que se inicie el modelo local. No habrá progreso hasta que esté en servicio. ",
+    ["reason"]
+  ],
   "a338ec1b5745c745": [["count"], " s"],
   "416268289fa2ef0f": [["count"], " min"],
   "87bf9917a9349f91": [["hours"], " h ", ["minutes"], " min"],

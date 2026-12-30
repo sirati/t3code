@@ -79,6 +79,7 @@ import {
   CLIPROXY_PROVIDER_HEADER,
 } from "../../usage/cliproxyAccountAffinity.ts";
 import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
 import * as CodexAdapter from "./CodexAdapter.ts";
 import {
   codexRpcError,
@@ -675,6 +676,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly environment?: NodeJS.ProcessEnv;
     readonly ensureThread?: boolean;
     readonly settings?: Partial<CodexSettings>;
+    readonly modelSelection?: ModelSelection;
   } = {},
 ) {
   const scenario = options.scenario ?? "codex-test";
@@ -728,10 +730,11 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
         commandStopWatchers.push(watcher);
       }),
   });
+  const initialModelSelection = options.modelSelection ?? CODEX_TEST_MODEL_SELECTION;
   const harness = yield* AdapterHarness.open(adapter, {
     threadId: ThreadId.make(`thread-${scenario}`),
     providerSessionId: ProviderSessionId.make(`provider-session-${scenario}`),
-    modelSelection: CODEX_TEST_MODEL_SELECTION,
+    modelSelection: initialModelSelection,
     runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, ...options.runtimePolicy },
     promptSuggestions: options.promptSuggestions ?? Effect.succeed(false),
     backgroundCompaction: options.backgroundCompaction ?? Effect.succeed(false),
@@ -741,7 +744,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
       ? undefined
       : yield* harness.ensureThread({
           threadId: harness.defaultThreadId,
-          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          modelSelection: initialModelSelection,
           runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, ...options.runtimePolicy },
         });
   const hasPendingBackgroundWork =
@@ -9661,6 +9664,113 @@ describe("CodexAdapter CLIProxy soft-account affinity", () => {
               ?.config;
             assert.isUndefined(startConfig?.["model_providers.clirouter.http_headers"]);
           }).pipe(Effect.provide(cliproxySettingsLayer)),
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "isolates local models with X-CLIProxy-Provider: local, omits pin headers, and passes stream_idle_timeout_ms",
+    () =>
+      Effect.gen(function* () {
+        const pinStore = makeCliproxyAccountPinStore();
+        const threadId = ThreadId.make("thread-codex-local-llm");
+        const localModelId = "qwen3.8-27b-quasar";
+        const affinityCalls: Array<unknown> = [];
+        const localLaunch = {
+          baseUrlPath: "/v1",
+          modelId: localModelId,
+          proxyProvider: "local",
+          disableIdleTimeout: true,
+          queueWaitTimeoutMs: 86_400_000,
+        };
+        const localModelsLayer = Layer.succeed(
+          CliproxyLocalModels.CliproxyLocalModels,
+          CliproxyLocalModels.CliproxyLocalModels.of({
+            getModelsForHarness: () => Effect.succeed([]),
+            resolveLaunchSpec: (harness, modelId, endpointUrl) =>
+              Effect.succeed(
+                harness === "codex" &&
+                  modelId === localModelId &&
+                  (endpointUrl === undefined || endpointUrl.startsWith("http://127.0.0.1:8317"))
+                  ? ({
+                      sourceId: UsageLimitSourceId.make("cliproxy-local"),
+                      hubUrl: "http://127.0.0.1:8317",
+                      hubOrigin: "http://127.0.0.1:8317",
+                      model: {
+                        id: localModelId,
+                        displayName: "Qwen 3.8 27B Quasar",
+                        provider: "ninfer",
+                        isLocal: true,
+                        harnesses: ["codex"],
+                        capabilities: { reasoningEfforts: [] },
+                        servingState: "queued",
+                        launch: { codex: localLaunch },
+                      },
+                      launch: localLaunch,
+                    } as never)
+                  : undefined,
+              ),
+            streamChanges: Stream.empty,
+          }),
+        );
+        const testLayer = Layer.mergeAll(
+          Layer.succeed(CliproxyAccountPinStore, pinStore),
+          Layer.succeed(CliproxySessionAffinityLookup, {
+            lookupSessionAffinity: (input) => {
+              affinityCalls.push(input);
+              return Effect.succeed("should-not-resolve-paid-affinity");
+            },
+          }),
+          localModelsLayer,
+        );
+
+        pinStore.pinThreadAccount(threadId, "paid-codex-account-1");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-local-llm",
+              modelSelection: {
+                instanceId: CODEX_DEFAULT_INSTANCE_ID,
+                model: localModelId,
+              },
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "cliproxy",
+                          model_providers: {
+                            cliproxy: {
+                              base_url: "http://127.0.0.1:8317/v1",
+                              http_headers: {
+                                "X-Org-Header": "preserve-me",
+                                "X-CLIProxy-Pin-Account": "stale-paid-pin",
+                                "X-CLIProxy-Preferred-Account": "stale-paid-preferred",
+                              },
+                            },
+                          },
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.deepEqual(startConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PROVIDER_HEADER]: "local",
+            });
+            assert.equal(
+              startConfig?.["model_providers.cliproxy.stream_idle_timeout_ms"],
+              86_400_000,
+            );
+            assert.equal(affinityCalls.length, 0);
+          }).pipe(Effect.provide(testLayer)),
         );
       }).pipe(Effect.provide(layerAdapterTest)),
   );

@@ -3453,6 +3453,22 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "En service",
+  "16056f9d47de41a4": "En file d’attente",
+  "6fe3b6c4b603de60": "Inactif",
+  "548243cd0183ed09": ["Modèle local en file d’attente · File #", ["position"]],
+  "66aafa1ede5970b6": "Modèle local en file d’attente",
+  "60bfdfa3eb569138": "Ce modèle est actuellement en file d’attente. Aucune progression n’a lieu tant qu’il attend d’être servi.",
+  "903390f394b6e5d8": [
+    "Ce modèle est actuellement en file d’attente. Aucune progression n’a lieu tant qu’il attend d’être servi. ",
+    ["reason"]
+  ],
+  "0a9773624efa035c": "Modèle local inactif",
+  "56f7f7ec9ca6abb4": "En attente du démarrage du modèle local. Aucune progression n’a lieu tant qu’il n’est pas servi.",
+  "863efd5915fa6148": [
+    "En attente du démarrage du modèle local. Aucune progression n’a lieu tant qu’il n’est pas servi. ",
+    ["reason"]
+  ],
   "a338ec1b5745c745": [["count"], " s"],
   "416268289fa2ef0f": [["count"], " min"],
   "87bf9917a9349f91": [["hours"], " h ", ["minutes"], " min"],

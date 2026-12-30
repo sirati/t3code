@@ -184,7 +184,11 @@ import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
-import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import {
+  acpSelectionTransition,
+  type ProviderSelectionTransitionInput,
+  type ProviderSelectionTransitionPlan,
+} from "@t3tools/provider-core/server/selectionTransition";
 import {
   hasWavHeader,
   isProviderNativeImageAttachment,
@@ -402,6 +406,7 @@ export interface AcpSessionActivity {
   readonly acpTurn?: AcpKeptTurnSnapshot;
   readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string>;
   readonly acpBackground?: AcpKeptBackgroundSnapshot;
+  readonly acpRuntimeModeKey?: string;
 }
 
 export interface AcpAdapterRuntimeInput {
@@ -756,6 +761,22 @@ export interface AcpAdapterFlavor {
   readonly preferResumeSession?: boolean;
   /** How long an idle session stays open before T3 releases the agent process. */
   readonly idleTimeoutMs?: number;
+  /** Optional per-selection idle timeout override, resolved when the session opens or changes selection. */
+  readonly resolveIdleTimeoutMs?: (
+    selection: ModelSelection | undefined,
+  ) => Effect.Effect<number | undefined>;
+  /** Optional selection transition classifier (e.g. requiring a fresh process when switching runtime modes). */
+  readonly planSelectionTransition?: (
+    input: ProviderSelectionTransitionInput,
+  ) => Effect.Effect<ProviderSelectionTransitionPlan>;
+  /**
+   * Optional runtime-mode key for a model selection. When a turn targets a selection whose mode
+   * key differs from the live process's mode key, the adapter spawns a fresh child process instead
+   * of reusing the previous mode's process.
+   */
+  readonly runtimeSessionModeKey?: (
+    selection: ModelSelection | undefined,
+  ) => Effect.Effect<string | undefined>;
   /**
    * Cancel a freshly resumed session before its first restart-continuation prompt when no detached
    * subagents are running, clearing any auto-resume the agent started before `session/resume`
@@ -835,6 +856,10 @@ export interface AcpAdapterFlavor {
   readonly onSessionEvent?: (
     event: AcpSessionRuntime.AcpSessionRuntimeEvent,
     cwd: string,
+    context?: {
+      readonly providerSessionId: ProviderSessionId;
+      readonly runtimeModeKey?: string;
+    },
   ) => Effect.Effect<void>;
   readonly subagentsIdleOnTurnCompletion?: boolean;
   /**
@@ -1042,6 +1067,13 @@ export interface AcpAdapterFlavor {
    * agent request, tool or subagent is open, and replaces the agent before the next turn.
    */
   readonly promptInactivityTimeout?: Duration.Input;
+  /**
+   * Optional per-turn prompt inactivity timeout override in milliseconds; `null` disables the
+   * watchdog for that turn, and `undefined` falls back to `promptInactivityTimeout`.
+   */
+  readonly resolvePromptInactivityTimeoutMs?: (
+    selection: ModelSelection | undefined,
+  ) => Effect.Effect<number | null | undefined>;
   /**
    * After `usage_update` closes a reply while `session/prompt` stays silent, verify the native
    * outcome once this grace elapses and complete and recycle the runtime if the turn finished.
@@ -3062,7 +3094,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
       return yield* readCapabilities;
     }),
     planSelectionTransition: Effect.fn("AcpAdapter.planSelectionTransition")(function (input) {
-      return Effect.succeed(acpSelectionTransition(input));
+      return flavor.planSelectionTransition === undefined
+        ? Effect.succeed(acpSelectionTransition(input))
+        : flavor.planSelectionTransition(input);
     }),
     openSession: Effect.fn("AcpAdapter.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterOpenSessionInput) {
@@ -4268,6 +4302,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         } = { openSessionConfigured: false, pending: null };
 
         const nativeLogging = options.nativeLogging?.(input.threadId);
+        let activeRuntimeModeKey: string | undefined;
+        let currentIdleTimeoutMs =
+          flavor.resolveIdleTimeoutMs === undefined
+            ? flavor.idleTimeoutMs
+            : ((yield* flavor.resolveIdleTimeoutMs(input.modelSelection)) ?? flavor.idleTimeoutMs);
         const promptInactivityTimeoutMillis =
           flavor.promptInactivityTimeout === undefined
             ? undefined
@@ -4706,6 +4745,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   ? {}
                   : { acpRunningBackgroundTaskIds: runningTaskIds }),
                 ...(acpBackground === undefined ? {} : { acpBackground }),
+                ...(activeRuntimeModeKey === undefined
+                  ? {}
+                  : { acpRuntimeModeKey: activeRuntimeModeKey }),
               } satisfies AcpSessionActivity;
             }
             const activeSid = yield* Ref.get(activeSessionId);
@@ -4741,6 +4783,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 ? {}
                 : { acpRunningBackgroundTaskIds: runningTaskIds }),
               ...(acpBackground === undefined ? {} : { acpBackground }),
+              ...(activeRuntimeModeKey === undefined
+                ? {}
+                : { acpRuntimeModeKey: activeRuntimeModeKey }),
             } satisfies AcpSessionActivity;
           },
         );
@@ -10797,8 +10842,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                           return Effect.void;
                         })
                       : Effect.void,
-                  flavor.onSessionEvent?.(event, input.runtimePolicy.cwd ?? process.cwd()) ??
-                    Effect.void,
+                  flavor.onSessionEvent?.(event, input.runtimePolicy.cwd ?? process.cwd(), {
+                    providerSessionId: input.providerSessionId,
+                    ...(activeRuntimeModeKey === undefined
+                      ? {}
+                      : { runtimeModeKey: activeRuntimeModeKey }),
+                  }) ?? Effect.void,
                 ),
               ).pipe(Effect.asVoid);
             }),
@@ -11311,6 +11360,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           runtimeScope = yield* Scope.make();
           runtimeStartedAt = yield* Clock.currentTimeMillis;
           runtimeThreadId = threadId;
+          activeRuntimeModeKey =
+            flavor.runtimeSessionModeKey === undefined
+              ? undefined
+              : yield* flavor.runtimeSessionModeKey(latestModelSelection);
           const mcpContext = yield* readSessionMcpContext(threadId);
           runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
@@ -11374,6 +11427,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const replacementGeneration = yield* allocateRuntimeCallbackGeneration;
           const replacementScope = yield* Scope.make();
           const replacementStartedAt = yield* Clock.currentTimeMillis;
+          const replacementModeKey =
+            flavor.runtimeSessionModeKey === undefined
+              ? undefined
+              : yield* flavor.runtimeSessionModeKey(latestModelSelection);
           const replacementAgentRequests = new Set<string>();
           type CandidateLifecycle =
             | { readonly _tag: "Starting" }
@@ -11474,6 +11531,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   runtime = replacementExit.value.replacementRuntime;
                   runtimeScope = replacementScope;
                   runtimeStartedAt = replacementStartedAt;
+                  activeRuntimeModeKey = replacementModeKey;
                   runtimeThreadId = threadId;
                   runtimeMcpBridge = replacementMcpBridge;
                   openAgentRequests = replacementAgentRequests;
@@ -11591,7 +11649,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         // A new process is only needed when this one is gone or belongs to another thread:
         // replacing it ends the agent's terminals, and with them any dev server it started.
         const startFreshSession = Effect.fnUntraced(function* (threadId: ThreadId | null) {
-          if (threadId !== runtimeThreadId || (yield* Ref.get(runtimeRestartRequired))) {
+          const desiredModeKey =
+            flavor.runtimeSessionModeKey === undefined
+              ? undefined
+              : yield* flavor.runtimeSessionModeKey(latestModelSelection);
+          const modeChanged =
+            flavor.runtimeSessionModeKey !== undefined && desiredModeKey !== activeRuntimeModeKey;
+          if (
+            threadId !== runtimeThreadId ||
+            modeChanged ||
+            (yield* Ref.get(runtimeRestartRequired))
+          ) {
             return yield* startReplacementAcpRuntime(threadId, (candidate) =>
               commitReplacementSession(threadId, candidate),
             );
@@ -14302,54 +14370,79 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             // load/resume can invoke client methods; install the incoming policy before activation.
             latestRuntimePolicy = turnInput.runtimePolicy;
             latestModelSelection = turnInput.modelSelection;
-            const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
-            const turnResumeMetadata =
-              (yield* Ref.get(nativeMetadataBySessionId)).get(requestedSessionId) ??
-              turnInput.providerThread.nativeMetadata;
-            const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
-              turnInput.threadId,
-              requestedSessionId,
-              turnResumeMetadata,
-            );
-            const needsSessionActivation =
-              (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
-            if (needsSessionActivation) {
-              const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
-              yield* Ref.set(activeSessionId, activated.sessionId);
-              yield* Ref.set(loadingSessionId, null);
-              yield* setActiveSessionSetup(activated);
-              // An activation reply can lack a usable model list. After a failed configure, the
-              // next send activates again instead of reusing that list.
+            if (flavor.resolveIdleTimeoutMs !== undefined) {
+              currentIdleTimeoutMs =
+                (yield* flavor.resolveIdleTimeoutMs(turnInput.modelSelection)) ??
+                flavor.idleTimeoutMs;
+            }
+            const targetRuntimeModeKey =
+              flavor.runtimeSessionModeKey === undefined
+                ? undefined
+                : yield* flavor.runtimeSessionModeKey(turnInput.modelSelection);
+            const runtimeModeChanged =
+              flavor.runtimeSessionModeKey !== undefined &&
+              targetRuntimeModeKey !== activeRuntimeModeKey;
+            let requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
+            if (runtimeModeChanged) {
+              yield* Ref.set(runtimeRestartRequired, true);
+              const startedInTargetMode = yield* startFreshSession(turnInput.threadId);
+              requestedSessionId = startedInTargetMode.sessionId;
               yield* configureSession(
-                activated,
+                startedInTargetMode,
                 turnInput.modelSelection,
                 turnInput.runtimePolicy,
               ).pipe(Effect.onError(() => Ref.set(activeSessionId, null)));
               yield* Ref.set(activeSelection, turnInput.modelSelection);
               yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
             } else {
-              const configuredSelection = yield* Ref.get(activeSelection);
-              const configuredInteractionMode = yield* Ref.get(activeInteractionMode);
-              if (
-                configuredSelection === null ||
-                !modelSelectionsEqual(configuredSelection, turnInput.modelSelection) ||
-                configuredInteractionMode !== turnInput.runtimePolicy.interactionMode ||
-                (yield* Ref.get(configuredRuntimeMode)) !== turnInput.runtimePolicy.runtimeMode
-              ) {
-                const currentSessionSetup = yield* Ref.get(activeSessionSetup);
-                if (currentSessionSetup === null) {
-                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver,
-                    detail: `ACP session ${requestedSessionId} has no active setup metadata`,
-                  });
-                }
+              const turnResumeMetadata =
+                (yield* Ref.get(nativeMetadataBySessionId)).get(requestedSessionId) ??
+                turnInput.providerThread.nativeMetadata;
+              const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
+                turnInput.threadId,
+                requestedSessionId,
+                turnResumeMetadata,
+              );
+              const needsSessionActivation =
+                (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
+              if (needsSessionActivation) {
+                const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
+                yield* Ref.set(activeSessionId, activated.sessionId);
+                yield* Ref.set(loadingSessionId, null);
+                yield* setActiveSessionSetup(activated);
+                // An activation reply can lack a usable model list. After a failed configure, the
+                // next send activates again instead of reusing that list.
                 yield* configureSession(
-                  currentSessionSetup,
+                  activated,
                   turnInput.modelSelection,
                   turnInput.runtimePolicy,
-                );
+                ).pipe(Effect.onError(() => Ref.set(activeSessionId, null)));
                 yield* Ref.set(activeSelection, turnInput.modelSelection);
                 yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
+              } else {
+                const configuredSelection = yield* Ref.get(activeSelection);
+                const configuredInteractionMode = yield* Ref.get(activeInteractionMode);
+                if (
+                  configuredSelection === null ||
+                  !modelSelectionsEqual(configuredSelection, turnInput.modelSelection) ||
+                  configuredInteractionMode !== turnInput.runtimePolicy.interactionMode ||
+                  (yield* Ref.get(configuredRuntimeMode)) !== turnInput.runtimePolicy.runtimeMode
+                ) {
+                  const currentSessionSetup = yield* Ref.get(activeSessionSetup);
+                  if (currentSessionSetup === null) {
+                    return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      detail: `ACP session ${requestedSessionId} has no active setup metadata`,
+                    });
+                  }
+                  yield* configureSession(
+                    currentSessionSetup,
+                    turnInput.modelSelection,
+                    turnInput.runtimePolicy,
+                  );
+                  yield* Ref.set(activeSelection, turnInput.modelSelection);
+                  yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
+                }
               }
             }
             // Checked after activation: a loaded session advertises its own commands.
@@ -14891,14 +14984,27 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               released: context.foregroundIdle,
             };
             context.promptSentAt = yield* Clock.currentTimeMillis;
-            if (promptInactivityTimeoutMillis !== undefined) {
+            const turnPromptInactivityTimeoutMillis =
+              flavor.resolvePromptInactivityTimeoutMs === undefined
+                ? promptInactivityTimeoutMillis
+                : yield* flavor
+                    .resolvePromptInactivityTimeoutMs(turnInput.modelSelection)
+                    .pipe(
+                      Effect.map((override) =>
+                        override === undefined ? promptInactivityTimeoutMillis : override,
+                      ),
+                    );
+            if (
+              turnPromptInactivityTimeoutMillis !== undefined &&
+              turnPromptInactivityTimeoutMillis !== null
+            ) {
               context.lastBackgroundProgressTokens = (yield* readPromptBackgroundActivity(
                 requestedSessionId,
               ))?.progressTokens;
               context.inactivityWatchdog = yield* watchPromptInactivity(
                 context,
                 promptGeneration,
-                promptInactivityTimeoutMillis,
+                turnPromptInactivityTimeoutMillis,
                 promptDispatched,
               ).pipe(Effect.forkIn(sessionScope));
             }
@@ -15097,7 +15203,22 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     context.keptPromptAlive = undefined;
                   }
                   context.inactivityOutcomeCheck = checkPromptOutcome;
-                  if (promptInactivityTimeoutMillis !== undefined) {
+                  const steerPromptInactivityTimeoutMillis =
+                    flavor.resolvePromptInactivityTimeoutMs === undefined
+                      ? promptInactivityTimeoutMillis
+                      : yield* flavor
+                          .resolvePromptInactivityTimeoutMs(
+                            turnInput.modelSelection ?? latestModelSelection,
+                          )
+                          .pipe(
+                            Effect.map((override) =>
+                              override === undefined ? promptInactivityTimeoutMillis : override,
+                            ),
+                          );
+                  if (
+                    steerPromptInactivityTimeoutMillis !== undefined &&
+                    steerPromptInactivityTimeoutMillis !== null
+                  ) {
                     const watchdog = context.inactivityWatchdog;
                     // Replacing an unsettled prompt does not record provider progress.
                     if (watchdog === undefined || previousPromptSettled) {
@@ -15110,7 +15231,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       context.inactivityWatchdog = yield* watchPromptInactivity(
                         context,
                         generation,
-                        promptInactivityTimeoutMillis,
+                        steerPromptInactivityTimeoutMillis,
                         context.promptDispatched,
                       ).pipe(Effect.forkIn(sessionScope));
                     }
@@ -15395,7 +15516,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             return providerSession;
           },
           canResumeAfterRestart: canLoadSession || canResumeSession,
-          ...(flavor.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: flavor.idleTimeoutMs }),
+          ...(flavor.idleTimeoutMs === undefined && flavor.resolveIdleTimeoutMs === undefined
+            ? {}
+            : {
+                get idleTimeoutMs() {
+                  return currentIdleTimeoutMs;
+                },
+              }),
           events: Stream.fromEffectRepeat(Queue.take(events)),
           ...(flavor.getModelContextWindow === undefined
             ? {}

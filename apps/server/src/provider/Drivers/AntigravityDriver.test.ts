@@ -62,7 +62,9 @@ import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import {
   CliproxyProviderModelsFetch,
   CliproxySessionAffinityLookup,
+  type CliproxyLocalModelEntry,
 } from "../../usage/cliproxyApi.ts";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
 
 const hostPlatform = HostProcess.Platform.defaultValue();
 const windowsHost = hostPlatform === "win32";
@@ -1878,6 +1880,167 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         yield* settingsService.updateSettings({
           usageLimitSources: { [sourceId]: null },
         });
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "merges CLIProxyAPI local models and spawns gateway-mode agy without OAuth/relay env or credentials",
+    () =>
+      Effect.gen(function* () {
+        const pinStore = makeCliproxyAccountPinStore();
+        const hostBaseEnv = yield* HostProcess.Environment;
+        const localModelId = "qwen3.8-27b-quasar";
+        const gatewaySecret = "scoped-agy-local-gateway-key-xyz";
+        const localEntry: CliproxyLocalModelEntry = {
+          id: localModelId,
+          displayName: "Qwen 3.8 27B Quasar",
+          provider: "ninfer",
+          isLocal: true,
+          harnesses: ["antigravity", "claude-code"],
+          contextLength: 262_144,
+          maxOutputTokens: 32_768,
+          capabilities: {
+            thinking: true,
+            toolSearch: false,
+            vision: false,
+            reasoningEfforts: ["low", "medium", "high"],
+          },
+          servingState: "queued",
+          servingDetail: {
+            phase: "STARTING",
+            reason: "Model loading onto GPU",
+            queuePosition: 1,
+            inFlightRequests: 0,
+            heldRequests: 1,
+            estimatedStartAt: null,
+          },
+          launch: {
+            antigravity: {
+              mode: "gateway",
+              gatewayUrlPath: "/local/agy",
+              wireProtocol: "gemini",
+              modelId: localModelId,
+              apiKey: gatewaySecret,
+              disableIdleTimeout: true,
+              queueWaitTimeoutMs: 86_400_000,
+            },
+          },
+        };
+        const localModelsLayer = Layer.succeed(
+          CliproxyLocalModels.CliproxyLocalModels,
+          CliproxyLocalModels.CliproxyLocalModels.of({
+            getModelsForHarness: (harness) =>
+              Effect.succeed(harness === "antigravity" ? [localEntry] : []),
+            resolveLaunchSpec: (harness, modelId) =>
+              Effect.succeed(
+                harness === "antigravity" && modelId === localModelId
+                  ? ({
+                      sourceId: UsageLimitSourceId.make("cliproxy-local"),
+                      hubUrl: "http://127.0.0.1:8317",
+                      hubOrigin: "http://127.0.0.1:8317",
+                      model: localEntry,
+                      launch: localEntry.launch.antigravity!,
+                    } as never)
+                  : undefined,
+              ),
+            streamChanges: Stream.empty,
+          }),
+        );
+
+        yield* Effect.gen(function* () {
+          const h = yield* makeHarness().pipe(
+            Effect.provideService(HostProcess.Environment, {
+              ...hostBaseEnv,
+              CLOUD_CODE_URL: "http://127.0.0.1:8317/agy/ambient",
+              AICODE_ENDPOINT_URL: "http://127.0.0.1:8317/aicode",
+              GEMINI_API_KEY: "ambient-gemini-secret",
+              AGY_RELAY_URL: "http://127.0.0.1:8317/relay",
+              AGY_RELAY_INSTANCE: "ambient-relay-inst",
+              AGY_RELAY_PIN_ACCOUNT: "paid-google@example.com",
+              AGY_RELAY_TOKEN: "ambient-relay-token",
+            }),
+          );
+          yield* h.refresh();
+          const snapshot = yield* h.instance.snapshot.getSnapshot;
+          const discovered = snapshot.models.find((model) => model.slug === localModelId);
+          expect(discovered).toBeDefined();
+          expect(discovered?.subProvider).toBe("ninfer");
+          expect(discovered?.isCustom).toBe(false);
+          expect(discovered?.localModel).toMatchObject({
+            provider: "ninfer",
+            servingState: "queued",
+            contextLength: 262_144,
+            maxOutputTokens: 32_768,
+          });
+          // Gateway secret must never leak into the client-facing snapshot.
+          expect(JSON.stringify(snapshot)).not.toContain(gatewaySecret);
+
+          // Switching between subscription and local gateway requires a fresh process handoff.
+          const sessionCapabilities = yield* h.instance.orchestrationAdapter.getCapabilities();
+          const toLocal = yield* h.instance.orchestrationAdapter.planSelectionTransition({
+            current: { instanceId: h.instance.instanceId, model: "gemini-4-neon" },
+            target: { instanceId: h.instance.instanceId, model: localModelId },
+            sessionCapabilities,
+          });
+          expect(toLocal).toEqual({ type: "create_with_handoff" });
+          const toSubscription = yield* h.instance.orchestrationAdapter.planSelectionTransition({
+            current: { instanceId: h.instance.instanceId, model: localModelId },
+            target: { instanceId: h.instance.instanceId, model: "gemini-4-neon" },
+            sessionCapabilities,
+          });
+          expect(toSubscription).toEqual({ type: "create_with_handoff" });
+
+          const threadId = ThreadId.make("thread-antigravity-local-gateway");
+          pinStore.pinThreadAccount(threadId, "paid-google@example.com");
+          const localSelection = {
+            instanceId: h.instance.instanceId,
+            model: localModelId,
+          };
+
+          const [workspace, ensuredThread] = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const ws = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-local-gw-" });
+              const policy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: ws,
+              });
+              const session = yield* h.instance.orchestrationAdapter.openSession({
+                threadId,
+                providerSessionId: ProviderSessionId.make("provider-session-ag-local-gw"),
+                modelSelection: localSelection,
+                runtimePolicy: policy,
+              });
+              const ensured = yield* session.ensureThread({
+                threadId,
+                modelSelection: localSelection,
+                runtimePolicy: policy,
+              });
+              return [ws, ensured] as const;
+            }),
+          );
+
+          const launch = h.launches.find((item) => item.agent && item.cwd === workspace);
+          expect(launch).toBeDefined();
+          expect(launch?.environment.AGY_LLM_GATEWAY_URL).toBe("http://127.0.0.1:8317/local/agy");
+          expect(launch?.environment.AGY_LLM_GATEWAY_API_KEY).toBe(gatewaySecret);
+          expect(launch?.environment.CLOUD_CODE_URL).toBeUndefined();
+          expect(launch?.environment.AICODE_ENDPOINT_URL).toBeUndefined();
+          expect(launch?.environment.GEMINI_API_KEY).toBeUndefined();
+          expect(launch?.environment.AGY_RELAY_URL).toBeUndefined();
+          expect(launch?.environment.AGY_RELAY_INSTANCE).toBeUndefined();
+          expect(launch?.environment.AGY_RELAY_PIN_ACCOUNT).toBeUndefined();
+          expect(launch?.environment.AGY_RELAY_PREFERRED_ACCOUNT).toBeUndefined();
+          expect(launch?.environment.AGY_RELAY_TOKEN).toBeUndefined();
+          expect(ensuredThread.nativeMetadata?.cliproxyRelayInstanceId).toBeUndefined();
+          expect(ensuredThread.nativeMetadata?.cliproxyServingAccountId).toBeUndefined();
+
+          yield* h.assertClosed;
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(Layer.succeed(CliproxyAccountPinStore, pinStore), localModelsLayer),
+          ),
+        );
       }),
   );
 });

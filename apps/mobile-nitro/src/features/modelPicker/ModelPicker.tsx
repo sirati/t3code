@@ -1,6 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
 import { isReasoningSelect } from "@t3tools/client-runtime/model-traits";
+import { formatLocalModelServingStateLabel } from "@t3tools/client-runtime/state/local-model-status";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { resolveUnstartedThreadModelSelection } from "@t3tools/client-runtime/state/unstarted-thread-model";
 import {
@@ -303,6 +304,19 @@ function ModelRowView(props: MainRowMap["model"]) {
   const theme = useTheme();
   const m = useMessages();
   const actions = useContext(ActionsContext);
+  const localServingState = props.option.localModel?.servingState;
+  const localServingDotColor =
+    localServingState === "serving"
+      ? theme.online
+      : localServingState === "queued"
+        ? theme.warning
+        : theme.muted;
+  const localServingTextColor =
+    localServingState === "serving"
+      ? theme.done
+      : localServingState === "queued"
+        ? theme.warning
+        : theme.muted;
   return (
     <View layout={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 2 }}>
       <View
@@ -376,6 +390,26 @@ function ModelRowView(props: MainRowMap["model"]) {
             </View>
           ) : null}
           <View layout={{ flexGrow: 1 }} />
+          {localServingState !== undefined ? (
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <View
+                layout={{ width: 6, height: 6 }}
+                style={{
+                  background: localServingDotColor,
+                  cornerRadius: 3,
+                }}
+              />
+              <Text
+                fontSize={12}
+                fontWeight="medium"
+                color={localServingTextColor}
+                numberOfLines={1}
+                iosRenderer="label"
+              >
+                {formatLocalModelServingStateLabel(localServingState, m)}
+              </Text>
+            </View>
+          ) : null}
           {props.selected ? <Icon name="checkmark" size={17} color={theme.icon} /> : null}
         </Pressable>
         <Pressable
@@ -812,6 +846,8 @@ function ModelPickerContent() {
             left.data.option.providerIconUrl === right.data.option.providerIconUrl &&
             left.data.option.isDefault === right.data.option.isDefault &&
             left.data.option.isLegacy === right.data.option.isLegacy &&
+            left.data.option.localModel?.servingState ===
+              right.data.option.localModel?.servingState &&
             left.data.selected === right.data.selected &&
             left.data.favorite === right.data.favorite &&
             left.data.showProvider === right.data.showProvider,

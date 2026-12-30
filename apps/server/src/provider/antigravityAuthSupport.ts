@@ -633,6 +633,15 @@ const browserHelperSource =
   `()=>process.exit(0))`;
 const browserPreflightUrl = "https://example.invalid/t3-antigravity-browser-preflight";
 
+export interface AntigravityLocalGatewayConfig {
+  readonly gatewayUrl: string;
+  readonly apiKey: string;
+}
+
+export function buildAntigravityGatewayUrl(hubOrigin: string, gatewayUrlPath: string): string {
+  return new URL(gatewayUrlPath, hubOrigin).toString().replace(/\/+$/, "");
+}
+
 const removedEnvironmentKeys = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -649,16 +658,26 @@ const removedEnvironmentKeys = new Set([
   "AGY_ACP_FORCE_FILE_STORAGE",
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   "AGY_CLI_DISABLE_AUTO_UPDATE",
+  "AGY_RELAY_URL",
   "AGY_RELAY_TARGET_MODEL",
   "AGY_RELAY_PIN_ACCOUNT",
   "AGY_RELAY_PREFERRED_ACCOUNT",
   "AGY_RELAY_ACCOUNT",
   "AGY_RELAY_INSTANCE",
+  "AGY_RELAY_TOKEN",
+  "AGY_LLM_GATEWAY_URL",
+  "AGY_LLM_GATEWAY_API_KEY",
   "BROWSER",
   "PYTHONUNBUFFERED",
   "ELECTRON_RUN_AS_NODE",
   // An inherited pipe whose owner exited makes Electron-as-Node print Crashpad errors to stderr.
   "CHROME_CRASHPAD_PIPE_NAME",
+]);
+
+const localGatewayRemovedEnvironmentKeys = new Set([
+  ...removedEnvironmentKeys,
+  ...ANTIGRAVITY_RELAY_URL_ENV_KEYS,
+  "AGY_UNIFIED_LOGIN",
 ]);
 
 export interface AntigravityProfile {
@@ -785,7 +804,32 @@ function antigravityEnvironment(
   targetModel?: string,
   pinAccount?: string,
   relayInstance?: string,
+  localGateway?: AntigravityLocalGatewayConfig,
 ) {
+  if (localGateway !== undefined) {
+    const environment: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(baseEnv)) {
+      if (!localGatewayRemovedEnvironmentKeys.has(key.toUpperCase())) {
+        environment[key] = value;
+      }
+    }
+    return {
+      ...environment,
+      ...(profile.caBundlePath !== undefined &&
+      baseEnv.SSL_CERT_FILE === undefined &&
+      baseEnv.SSL_CERT_DIR === undefined
+        ? { SSL_CERT_FILE: profile.caBundlePath }
+        : {}),
+      AGY_LLM_GATEWAY_URL: localGateway.gatewayUrl,
+      AGY_LLM_GATEWAY_API_KEY: localGateway.apiKey,
+      GEMINI_HOME: profile.geminiHome,
+      AGY_ACP_FORCE_FILE_STORAGE: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      BROWSER: profile.browserCommand,
+      PYTHONUNBUFFERED: "1",
+      ELECTRON_RUN_AS_NODE: "1",
+    };
+  }
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     // Windows treats environment keys as case-insensitive. Remove aliases too.
@@ -1390,6 +1434,7 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly targetModel?: string | undefined;
   readonly pinAccount?: string | undefined;
   readonly relayInstance?: string | undefined;
+  readonly localGateway?: AntigravityLocalGatewayConfig | undefined;
 }): AcpSessionRuntime.AcpSpawnInput {
   return {
     command: input.installation.executablePath,
@@ -1407,9 +1452,10 @@ export function buildAntigravityAcpSpawnInput(input: {
       input.profile,
       input.baseEnv ?? process.env,
       input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
-      input.targetModel,
-      input.pinAccount,
-      input.relayInstance,
+      input.localGateway === undefined ? input.targetModel : undefined,
+      input.localGateway === undefined ? input.pinAccount : undefined,
+      input.localGateway === undefined ? input.relayInstance : undefined,
+      input.localGateway,
     ),
     extendEnv: false,
   };

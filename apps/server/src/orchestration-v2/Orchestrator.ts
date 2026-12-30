@@ -10143,12 +10143,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.historyOrigin === "v1_import" && contextBoundary === 0
         ? yield* readHandoffItems(command.threadId, [null])
         : [];
-    const isProviderSwitch =
+    const isInstanceSwitch =
       activeProviderThread !== undefined &&
       activeProviderThread.providerInstanceId !== modelSelection.instanceId;
+    const latestActiveThreadRun =
+      activeProviderThread === undefined
+        ? undefined
+        : projection.runs.findLast((run) => run.providerThreadId === activeProviderThread.id);
+    const sameInstanceSwitchPlan =
+      !freshContext &&
+      !isInstanceSwitch &&
+      activeProviderThread !== undefined &&
+      latestActiveThreadRun !== undefined &&
+      !modelSelectionsEqual(latestActiveThreadRun.modelSelection, modelSelection)
+        ? yield* providerSwitchService
+            .plan({
+              projection: {
+                ...projection,
+                thread: {
+                  ...projection.thread,
+                  modelSelection: latestActiveThreadRun.modelSelection,
+                },
+              },
+              targetModelSelection: modelSelection,
+            })
+            .pipe(mapDispatchError(command))
+        : null;
+    const isSelectionHandoff = sameInstanceSwitchPlan?.transition.type === "create_with_handoff";
+    const isProviderSwitch = isInstanceSwitch || isSelectionHandoff;
     // Account overlays share native history. Selection commands may already
     // have updated the app thread, so classify against the native thread's owner.
-    const providerSwitchPlan = isProviderSwitch
+    const providerSwitchPlan = isInstanceSwitch
       ? yield* providerSwitchService
           .plan({
             projection: {
@@ -10164,10 +10189,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             targetModelSelection: modelSelection,
           })
           .pipe(mapDispatchError(command))
-      : null;
+      : isSelectionHandoff
+        ? sameInstanceSwitchPlan
+        : null;
     const canResumeAcrossInstances =
       !freshContext &&
-      isProviderSwitch &&
+      isInstanceSwitch &&
       activeProviderThread.nativeThreadRef !== null &&
       providerSwitchPlan?.transition.type === "restart_and_resume";
     const releasableSessions = uniqueSessions([
@@ -10652,8 +10679,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
       ),
     );
-    const targetProviderThread =
-      isProviderSwitch && !canResumeAcrossInstances
+    const targetProviderThread = isSelectionHandoff
+      ? undefined
+      : isProviderSwitch && !canResumeAcrossInstances
         ? rootProviderThreadsForProvider(
             projection,
             modelSelection.instanceId,

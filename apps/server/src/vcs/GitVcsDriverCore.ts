@@ -3375,6 +3375,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       readonly detail: string;
     }
   >();
+  // Remember repositories whose untracked directory roots already exceed REVIEW_UNTRACKED_MAX_FILES
+  // so repeated review previews do not re-expand massive untracked trees every few seconds.
+  const untrackedTooManyCache = new Map<
+    string,
+    { readonly dirSignature: string; readonly expiresAt: number }
+  >();
   // Bumped when status sees a cwd's untracked roots change. `keptSince` is the generation since which
   // no root was removed, so a listing that overlapped a removal cannot store a stale failure.
   const untrackedRootsGenerations = new Map<
@@ -7614,6 +7620,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     pathArgs: ReadonlyArray<string>,
     isolated: boolean,
     gitConfigArgs: ReadonlyArray<string> = [],
+    extraArgs: ReadonlyArray<string> = [],
   ) => {
     const listUntracked = (withTree: boolean) =>
       executeGit(
@@ -7625,6 +7632,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "--others",
           "--exclude-standard",
           ...(withTree ? ["--with-tree=HEAD"] : []),
+          ...extraArgs,
           "-z",
           "--",
           ...pathArgs,
@@ -7658,20 +7666,102 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // Only the untracked path itself in the pathspec: a rename's tracked previous path needs its
     // real index entry.
     const isolated = listed !== undefined || (onlyPath !== undefined && pathArgs.length === 1);
-    const untracked =
-      listed ??
-      (yield* listUntrackedReviewPaths(cwd, pathArgs, isolated, gitConfigArgs).pipe(
+    const listBatch = (specs: ReadonlyArray<string>, extraArgs: ReadonlyArray<string> = []) =>
+      listUntrackedReviewPaths(cwd, specs, false, gitConfigArgs, extraArgs).pipe(
         Effect.catchTags({
           GitCommandError: (error) =>
             Effect.succeed({ unavailable: `Could not list untracked files: ${error.detail}` }),
         }),
-      ));
-    if ("unavailable" in untracked) return untracked;
-    // ls-files lists a nested repository with a trailing slash; its diff path has none.
-    const paths = untracked.filter(
-      (candidate) =>
-        onlyPath === undefined || candidate === onlyPath || candidate === `${onlyPath}/`,
-    );
+      );
+    let paths: Array<string>;
+    if (
+      listed !== undefined ||
+      isolated ||
+      onlyPath !== undefined ||
+      pathArgs.length === 1 ||
+      (!allowPartial && pathArgs.length === 0)
+    ) {
+      const untracked =
+        listed ??
+        (yield* listUntrackedReviewPaths(cwd, pathArgs, isolated, gitConfigArgs).pipe(
+          Effect.catchTags({
+            GitCommandError: (error) =>
+              Effect.succeed({ unavailable: `Could not list untracked files: ${error.detail}` }),
+          }),
+        ));
+      if ("unavailable" in untracked) return untracked;
+      // ls-files lists a nested repository with a trailing slash; its diff path has none.
+      paths = untracked.filter(
+        (candidate) =>
+          onlyPath === undefined || candidate === onlyPath || candidate === `${onlyPath}/`,
+      );
+    } else if (pathArgs.length > 1) {
+      // Expand pre-collapsed pathspecs in small batches so repositories with many large
+      // untracked directories fail fast once REVIEW_UNTRACKED_MAX_FILES is exceeded.
+      paths = [];
+      const DIR_BATCH_SIZE = 4;
+      for (let index = 0; index < pathArgs.length; index += DIR_BATCH_SIZE) {
+        const batch = pathArgs.slice(index, index + DIR_BATCH_SIZE);
+        const expanded = yield* listBatch(batch);
+        if ("unavailable" in expanded) return expanded;
+        for (const candidate of expanded) {
+          paths.push(candidate);
+          if (paths.length > REVIEW_UNTRACKED_MAX_FILES) {
+            return { unavailable: "Too many untracked files to count." };
+          }
+        }
+      }
+    } else {
+      // Collapse untracked directories first so unfiltered review previews on repositories with
+      // huge untracked trees fail fast once REVIEW_UNTRACKED_MAX_FILES is exceeded.
+      const collapsed = yield* listBatch([], ["--directory", "--no-empty-directory"]);
+      if ("unavailable" in collapsed) return collapsed;
+      paths = [];
+      const dirs: Array<string> = [];
+      for (const entry of collapsed) {
+        if (entry.endsWith("/")) dirs.push(entry);
+        else paths.push(entry);
+      }
+      if (paths.length > REVIEW_UNTRACKED_MAX_FILES) {
+        return { unavailable: "Too many untracked files to count." };
+      }
+      if (dirs.length > 0) {
+        const cacheKey = cwd;
+        const dirSignature = dirs.join("\0");
+        const now = yield* Clock.currentTimeMillis;
+        const cached = untrackedTooManyCache.get(cacheKey);
+        if (
+          cached !== undefined &&
+          cached.dirSignature === dirSignature &&
+          now < cached.expiresAt
+        ) {
+          return { unavailable: "Too many untracked files to count." };
+        }
+        const DIR_BATCH_SIZE = 4;
+        for (let index = 0; index < dirs.length; index += DIR_BATCH_SIZE) {
+          const batch = dirs.slice(index, index + DIR_BATCH_SIZE).map((dir) => `:(literal)${dir}`);
+          const expanded = yield* listBatch(batch);
+          if ("unavailable" in expanded) return expanded;
+          for (const candidate of expanded) {
+            paths.push(candidate);
+            if (paths.length > REVIEW_UNTRACKED_MAX_FILES) break;
+          }
+          if (paths.length > REVIEW_UNTRACKED_MAX_FILES) {
+            untrackedTooManyCache.delete(cacheKey);
+            untrackedTooManyCache.set(cacheKey, {
+              dirSignature,
+              expiresAt: now + REVIEW_TRACKED_PREVIEW_TTL_MS,
+            });
+            if (untrackedTooManyCache.size > STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY) {
+              const oldestKey = untrackedTooManyCache.keys().next().value;
+              if (oldestKey !== undefined) untrackedTooManyCache.delete(oldestKey);
+            }
+            return { unavailable: "Too many untracked files to count." };
+          }
+        }
+        untrackedTooManyCache.delete(cacheKey);
+      }
+    }
     if (paths.length === 0) return { env: undefined, omitted: false };
     if (paths.length > REVIEW_UNTRACKED_MAX_FILES)
       return { unavailable: "Too many untracked files to count." };

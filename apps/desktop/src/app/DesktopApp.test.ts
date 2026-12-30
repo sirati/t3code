@@ -27,8 +27,10 @@ vi.mock("../backend/DesktopBackendRecoveryProcess.ts", () => ({
   make: () => ({ recover: async () => undefined }),
 }));
 vi.mock("./DesktopStartupRecovery.ts", () => ({ listen: Effect.void }));
+vi.mock("./DesktopDictation.ts", () => ({ start: () => Effect.void }));
 
 import * as DesktopApp from "./DesktopApp.ts";
+import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
@@ -51,6 +53,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
+import * as DesktopExternalUpdates from "../updates/DesktopExternalUpdates.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
@@ -101,6 +104,14 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
     const runApp = DesktopApp.program
       .pipe(
         Effect.provide(NodeCrypto.layer),
+        Effect.provideService(DesktopAssets.DesktopAssets, {
+          iconPaths: Effect.succeed({
+            ico: Option.none(),
+            icns: Option.none(),
+            png: Option.none(),
+          }),
+          resolveResourcePath: () => Effect.succeedNone,
+        }),
         Effect.provideService(DesktopAppIdentity.DesktopAppIdentity, {
           resolveUserDataPath: Effect.succeed("/isolated/userdata"),
           configure: stub.record("identity"),
@@ -213,6 +224,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
             current: () => undefined,
             start: Effect.void,
           }),
+          Layer.mock(DesktopExternalUpdates.DesktopExternalUpdates, { isEnabled: false }),
           Layer.mock(BrowserImport.BrowserImport, {}),
           Layer.mock(ChildProcessSpawner.ChildProcessSpawner, {}),
           Layer.mock(DesktopBackendConfiguration.DesktopBackendConfiguration, {}),

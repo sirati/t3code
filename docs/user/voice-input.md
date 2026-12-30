@@ -56,3 +56,12 @@ The **Model** line downloads the selected model. To pick another, open **Advance
 - **Microphone priority**: Rank built-in, wired, Bluetooth, and CarPlay (iOS) devices—T3 Code uses the first connected device in the list. On web and desktop the list is in **Settings → Voice → Advanced → Microphone**; on mobile it is in **Settings → Voice**.
 - **Test**: Use **Test microphone** (local 10-second loopback, no transcription) to verify input, and **Test model** to preview raw transcription without cleanup.
 - Browser recording requires **HTTPS** or `localhost`—for plain-HTTP remote servers, use the desktop app.
+
+## System dictation broker (desktop)
+
+The desktop app also connects to a [dictation-api](https://github.com/sirati/dictation-api) broker (Desktop Dictation Protocol 0.1) running in your session, so a dictation engine started outside T3 Code can dictate directly into it.
+
+- The broker offers each dictation to the focused window. T3 Code binds it to the field and selection that had focus, so the transcript lands there even after you switch threads. If that field is gone, T3 Code reports a failure to the broker instead of inserting the text elsewhere.
+- When another application has an active dictation and you focus T3 Code, fields display a **Move dictation here** control to claim that session into T3 Code.
+- While the broker records, T3 Code shows coarse frequency bands or voice level, revisable live partial transcripts without mutating the document until final delivery, stall and retry status indicators, a finish control when the engine supports end-of-dictation intent, and an × button to cancel the session.
+- One draft never receives two transcripts at once: in-app voice input waits until a broker dictation ends, and the broker's offers are declined while in-app voice input runs.

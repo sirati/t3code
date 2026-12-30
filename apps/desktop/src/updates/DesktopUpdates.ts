@@ -5,6 +5,7 @@ import {
 } from "@t3tools/contracts/desktopBootstrap";
 import {
   DesktopUpdateChannelSchema,
+  type DesktopExternalUpdateInfo,
   type DesktopRuntimeInfo,
   type DesktopUpdateActionResult,
   type DesktopUpdateChannel,
@@ -51,6 +52,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopSshEnvironment from "../ssh/DesktopSshEnvironment.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import { removeWindowRelaunchHandoff } from "../window/DesktopWindowHandoff.ts";
+import * as DesktopExternalUpdates from "./DesktopExternalUpdates.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
 import {
   normalizeDesktopUpdateReleaseNotes,
@@ -463,6 +465,20 @@ function isArm64HostRunningIntelBuild(runtimeInfo: DesktopRuntimeInfo): boolean 
   return runtimeInfo.hostArch === "arm64" && runtimeInfo.appArch === "x64";
 }
 
+function isSameExternalUpdate(
+  left: DesktopExternalUpdateInfo | null | undefined,
+  right: DesktopExternalUpdateInfo | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.targetBuildId === right.targetBuildId &&
+    left.targetVersion === right.targetVersion &&
+    left.targetCommitHash === right.targetCommitHash &&
+    left.detectedAt === right.detectedAt
+  );
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const config = yield* DesktopConfig.DesktopConfig;
@@ -478,6 +494,7 @@ export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
+  const externalUpdates = yield* DesktopExternalUpdates.DesktopExternalUpdates;
   const policy = yield* DesktopUpdatePolicy.DesktopUpdatePolicy;
   // Any user can set the mock flag, so it never replaces an administrator's update source.
   const mockUpdates = config.mockUpdates && policy.message === null;
@@ -509,12 +526,30 @@ export const make = Effect.gen(function* () {
   // Serialize writes and publishes against subscription so snapshots cannot overlap the first change.
   const stateMutex = yield* Semaphore.make(1);
 
-  const emitState = Ref.get(updateStateRef).pipe(
+  const withExternalUpdate = (
+    state: DesktopUpdateState,
+    externalUpdate: DesktopExternalUpdateInfo | null,
+  ): DesktopUpdateState => (externalUpdates.isEnabled ? { ...state, externalUpdate } : state);
+
+  const readCurrentState = Effect.gen(function* () {
+    const state = yield* Ref.get(updateStateRef);
+    if (!externalUpdates.isEnabled) return state;
+    return withExternalUpdate(state, yield* externalUpdates.getState);
+  });
+
+  const emitState = readCurrentState.pipe(
     Effect.flatMap((state) => electronWindow.sendAll(IpcChannels.UPDATE_STATE_CHANNEL, state)),
   );
 
-  const setStateLocked = (state: DesktopUpdateState) =>
-    Ref.set(updateStateRef, state).pipe(Effect.andThen(PubSub.publish(stateChanges, state)));
+  const setStateLocked = Effect.fn("desktop.updates.setStateLocked")(function* (
+    state: DesktopUpdateState,
+  ) {
+    const nextState = externalUpdates.isEnabled
+      ? withExternalUpdate(state, yield* externalUpdates.getState)
+      : state;
+    yield* Ref.set(updateStateRef, nextState);
+    yield* PubSub.publish(stateChanges, nextState);
+  });
 
   const setState = (state: DesktopUpdateState): Effect.Effect<void> =>
     stateMutex.withPermits(1)(setStateLocked(state)).pipe(Effect.andThen(emitState));
@@ -1669,7 +1704,7 @@ export const make = Effect.gen(function* () {
   });
 
   return DesktopUpdates.of({
-    getState: Ref.get(updateStateRef),
+    getState: readCurrentState,
     isActionActive: activeUpdateAction.pipe(Effect.map(Option.isSome)),
     isInstallActive: activeUpdateAction.pipe(
       Effect.map((action) => Option.isSome(action) && action.value === "install"),
@@ -1677,7 +1712,7 @@ export const make = Effect.gen(function* () {
     subscribe: stateMutex.withPermits(1)(
       Effect.gen(function* () {
         const subscription = yield* PubSub.subscribe(stateChanges);
-        const latest = yield* Ref.get(updateStateRef);
+        const latest = yield* readCurrentState;
         return { latest, changes: Stream.fromSubscription(subscription) };
       }),
     ),
@@ -1728,6 +1763,27 @@ export const make = Effect.gen(function* () {
           provider: "generic",
           url: policy.feedUrl,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
+      }
+
+      if (externalUpdates.isEnabled) {
+        const { changes: externalChanges } = yield* externalUpdates.subscribe;
+        yield* externalUpdates.configure;
+        yield* Stream.runForEach(externalChanges, (nextExternalUpdate) =>
+          stateMutex
+            .withPermits(1)(
+              Effect.gen(function* () {
+                const current = yield* Ref.get(updateStateRef);
+                if (isSameExternalUpdate(current.externalUpdate, nextExternalUpdate)) {
+                  return false;
+                }
+                const nextState = withExternalUpdate(current, nextExternalUpdate);
+                yield* Ref.set(updateStateRef, nextState);
+                yield* PubSub.publish(stateChanges, nextState);
+                return true;
+              }),
+            )
+            .pipe(Effect.flatMap((changed) => (changed ? emitState : Effect.void))),
+        ).pipe(Effect.forkScoped);
       }
 
       const settings = yield* desktopSettings.get;

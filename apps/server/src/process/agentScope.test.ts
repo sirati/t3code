@@ -10,6 +10,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
@@ -42,10 +43,12 @@ const withFakeSystemd = <A, E>(
     oomPolicy = true,
     leftovers = false,
     liveOwner = false,
+    env = {},
   }: {
     readonly oomPolicy?: boolean;
     readonly leftovers?: boolean;
     readonly liveOwner?: boolean;
+    readonly env?: NodeJS.ProcessEnv;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -101,6 +104,7 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(HostProcess.Environment, {
         PATH: bin,
         XDG_RUNTIME_DIR: "/run/user/1",
+        ...env,
       }),
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
@@ -356,5 +360,66 @@ describe("AgentScope service", () => {
         expect(yield* scope.oomKilled("a")).toBe(false);
       }),
     ),
+  );
+
+  it.effect.each([
+    { label: "unset", value: undefined, expectsWarning: false },
+    { label: "empty", value: "", expectsWarning: false },
+    { label: "zero", value: "0", expectsWarning: false },
+    { label: "negative", value: "-5", expectsWarning: true },
+    { label: "non-integer", value: "10.5", expectsWarning: true },
+    { label: "non-numeric", value: "high", expectsWarning: true },
+    { label: "out of range (>19)", value: "25", expectsWarning: true },
+  ])("omits --nice when T3CODE_AGENT_NICE is $label", ({ value, expectsWarning }) => {
+    const warnings: Array<unknown> = [];
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(message);
+    });
+    return withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({
+            command: "agent",
+            args: ["--flag"],
+            name: "t",
+            threadId: "a",
+          });
+          expect(agent.args.some((arg) => arg.startsWith("--nice="))).toBe(false);
+          expect(warnings.length > 0).toBe(expectsWarning);
+        }),
+      { env: value === undefined ? {} : { T3CODE_AGENT_NICE: value } },
+    ).pipe(Effect.provide(Logger.layer([logger])));
+  });
+
+  it.effect(
+    "passes --nice=<N> to systemd-run before -- for per-thread, shared, and terminal scopes",
+    () =>
+      withFakeSystemd(
+        ({ scope }) =>
+          Effect.gen(function* () {
+            const agent = yield* scope.wrap({
+              command: "agent",
+              args: ["--flag"],
+              name: "t",
+              threadId: "a",
+            });
+            const codex = yield* launchCodex(scope, "b");
+            const terminal = yield* scope.wrap({
+              command: "agent",
+              args: [],
+              name: "terminal",
+              survivesRestart: true,
+            });
+
+            for (const launch of [agent, codex, terminal]) {
+              const args = launch.args.map(String);
+              const niceIndex = args.indexOf("--nice=10");
+              const separatorIndex = args.indexOf("--");
+              expect(niceIndex).toBeGreaterThan(-1);
+              expect(separatorIndex).toBeGreaterThan(niceIndex);
+            }
+          }),
+        { env: { T3CODE_AGENT_NICE: "10" } },
+      ),
   );
 });

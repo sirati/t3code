@@ -590,10 +590,15 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
       const vendor = path.join(root, "vendor");
       const big = path.join(root, "packages", "big");
       let ignoredProbes = 0;
+      let ignoredListings = 0;
       let gitmodulesReads = 0;
       const found = yield* WorkspaceFolders.discoverFolders(root).pipe(
         Effect.provideService(FileSystem.FileSystem, {
           ...fs,
+          readDirectoryEntries: (target) => {
+            if (target === vendor) ignoredListings += 1;
+            return fs.readDirectoryEntries(target);
+          },
           stat: (target) => {
             if (
               (isWithin(path, vendor, target) && target !== path.join(vendor, ".git")) ||
@@ -614,9 +619,107 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
         [path.join(root, "apps", "web"), path.join(root, "packages", "small")],
       );
       assert.deepEqual(
-        { ignoredProbes, gitmodulesReads },
-        { ignoredProbes: 0, gitmodulesReads: 1 },
-        "discovery probed ignored packages or reread .gitmodules",
+        { ignoredProbes, ignoredListings, gitmodulesReads },
+        { ignoredProbes: 0, ignoredListings: 0, gitmodulesReads: 1 },
+        "discovery listed or probed ignored packages or reread .gitmodules",
+      );
+    }),
+  );
+
+  it.effect(
+    "skips root-gitignored wrapper directories and oversized artifact directories without probing them",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* makeTempDir;
+        for (const folder of [
+          ".git",
+          "vendor/repo/.git",
+          "runs/exp-1/.git",
+          "runs/exp-2",
+          "artifacts/a",
+        ]) {
+          yield* fs.makeDirectory(path.join(root, folder), { recursive: true });
+        }
+        yield* fs.writeFileString(path.join(root, ".gitignore"), "/runs*/\n");
+        const runs = path.join(root, "runs");
+        const artifacts = path.join(root, "artifacts");
+        const syntheticChildren = Array.from({ length: 600 }, (_, index) => ({
+          name: `job-${index}`,
+          type: "Directory" as const,
+        }));
+        let runsListed = 0;
+        let artifactProbes = 0;
+        const found = yield* WorkspaceFolders.discoverFolders(root).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readDirectoryEntries: (target) => {
+              if (target === runs) runsListed += 1;
+              if (target === artifacts) return Effect.succeed(syntheticChildren);
+              return fs.readDirectoryEntries(target);
+            },
+            stat: (target) => {
+              if (isWithin(path, artifacts, target) && target !== path.join(artifacts, ".git")) {
+                artifactProbes += 1;
+              }
+              return fs.stat(target);
+            },
+          }),
+        );
+        assert.deepEqual(
+          found.map((folder) => folder.path),
+          [path.join(root, "vendor", "repo")],
+        );
+        assert.deepEqual({ runsListed, artifactProbes }, { runsListed: 0, artifactProbes: 0 });
+      }),
+  );
+
+  it.effect("coalesces concurrent workspace discoveries for the same project root", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* makeTempDir;
+      yield* fs.makeDirectory(path.join(workspaceRoot, "vendor", "repo", ".git"), {
+        recursive: true,
+      });
+      const started = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      let rootListings = 0;
+      const gatedFs = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        readDirectoryEntries: (target) =>
+          target === workspaceRoot
+            ? Effect.gen(function* () {
+                rootListings += 1;
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(gate);
+                return yield* fs.readDirectoryEntries(target);
+              })
+            : fs.readDirectoryEntries(target),
+      });
+
+      yield* Effect.gen(function* () {
+        const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+        const first = yield* workspaceFolders
+          .forThread({ projectId, worktreePath: null })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        const second = yield* workspaceFolders
+          .forThread({ projectId, worktreePath: null })
+          .pipe(Effect.forkChild);
+        yield* Deferred.succeed(gate, undefined);
+        const [a, b] = yield* Effect.all([Fiber.join(first), Fiber.join(second)]);
+        assert.deepEqual(a, b);
+        assert.deepEqual(
+          a.folders.map((folder) => folder.path),
+          [path.join(workspaceRoot, "vendor", "repo")],
+        );
+        assert.equal(rootListings, 1);
+      }).pipe(
+        Effect.provide(
+          layerFor({ workspaceRoot, trackedFolders: [] }).pipe(Layer.provide(gatedFs)),
+        ),
       );
     }),
   );

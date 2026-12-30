@@ -722,3 +722,75 @@ it.effect("copies the baseline of a repository whose uncommitted work a turn lef
     }).pipe(Effect.provide(layerTest));
   }),
 );
+
+it.effect(
+  "bounds repository scope discovery during baseline capture and reuses pre-resolved folders",
+  () =>
+    Effect.gen(function* () {
+      const scope = scopeFor("slow-discovery", "/wrapper");
+      const thread = { projectId: ProjectId.make("project:slow-discovery"), worktreePath: null };
+      const discoveryStarted = yield* Deferred.make<void>();
+      let forThreadCalls = 0;
+      let submodulesCalls = 0;
+      let capturedRoot = false;
+      const layerTest = CheckpointService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            NodeServices.layer,
+            workspaceFoldersTestLayer({
+              forThread: () =>
+                Effect.gen(function* () {
+                  forThreadCalls += 1;
+                  yield* Deferred.succeed(discoveryStarted, undefined);
+                  return yield* Effect.never;
+                }),
+              submodules: () =>
+                Effect.sync(() => {
+                  submodulesCalls += 1;
+                  return [];
+                }),
+            }),
+            checkpointStoreTestLayer({
+              isGitRepository: () => Effect.succeed(true),
+              hasCheckpointRef: () => Effect.succeed(false),
+              captureCheckpoint: () =>
+                Effect.sync(() => {
+                  capturedRoot = true;
+                  return null;
+                }),
+            }),
+          ),
+        ),
+        Layer.provideMerge(NodeCrypto.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+        // Passing pre-resolved folders skips workspaceFolders.forThread entirely.
+        yield* checkpoints.captureBaseline({
+          scope,
+          ordinalWithinScope: 0,
+          thread,
+          workspaceFolders: [],
+        });
+        assert.deepEqual(
+          { forThreadCalls, submodulesCalls, capturedRoot },
+          { forThreadCalls: 0, submodulesCalls: 1, capturedRoot: true },
+        );
+
+        // Without pre-resolved folders, a stalled discovery times out within the baseline budget.
+        capturedRoot = false;
+        const slowBaseline = yield* checkpoints
+          .captureBaseline({ scope, ordinalWithinScope: 1, thread })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(discoveryStarted);
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(slowBaseline);
+        assert.deepEqual(
+          { forThreadCalls, capturedRoot },
+          { forThreadCalls: 1, capturedRoot: true },
+        );
+      }).pipe(Effect.provide(layerTest));
+    }),
+);

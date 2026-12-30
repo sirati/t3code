@@ -39,6 +39,7 @@ import {
 } from "../threads/thread-settings-options";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
+import { EmergencyWorkersSection } from "./components/EmergencyWorkersSection";
 import { DatabaseStorageNotice } from "./components/DatabaseStorageNotice";
 import { ListChoiceRow as SettingsChoiceRow } from "../../components/ui/ListChoiceRow";
 import { type AppSymbolName, SymbolView } from "../../components/ui/AppSymbol";
@@ -560,6 +561,14 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   />
                 </SettingsSection>
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
+                {projectSelected ? null : (
+                  <EmergencyWorkersSection
+                    displayTargets={displayTargets}
+                    disabled={disabledFor("emergency")}
+                    managedFooter={managed("emergency")}
+                    onChange={write}
+                  />
+                )}
                 <SettingsSection
                   separated
                   title={gt`Text generation`}

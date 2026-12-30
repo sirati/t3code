@@ -64,6 +64,7 @@ import {
   ToggleRow,
   ValueRow,
 } from "./controls.tsx";
+import { EmergencyWorkersSection } from "./EmergencyWorkersSection.tsx";
 import {
   type SettingsTarget,
   SettingsFilterBar,
@@ -793,6 +794,14 @@ export function ServerSettingsScreen() {
                 )}
               </GroupedSection>
             ) : null}
+            {projectSelected ? null : (
+              <EmergencyWorkersSection
+                displayTargets={displayTargets}
+                disabled={disabledFor("emergency")}
+                managedFooter={managed("emergency")}
+                onChange={write}
+              />
+            )}
             {autoSettleRef !== null ? (
               <GroupedSection separated title={m(msg("Auto-settle"))}>
                 {switchRow(

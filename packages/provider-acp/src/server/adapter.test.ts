@@ -43,6 +43,7 @@ import {
   acpUnnamedTextEndsInsideCode,
   makeAcpAdapter,
   type AcpAdapterFlavor,
+  type AcpSessionActivity,
 } from "./adapter.ts";
 import {
   makeFakeAcpRuntime,
@@ -190,6 +191,7 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
   });
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
   let controller!: FakeAcpRuntimeController;
+  let capturedActivity: Effect.Effect<AcpSessionActivity | undefined> | undefined;
 
   const adapter = yield* makeAcpAdapter({
     instanceId,
@@ -215,6 +217,7 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
       unsettledReplyVerifyGrace: "10 seconds",
       makeRuntime: (runtimeInput) =>
         Effect.gen(function* () {
+          capturedActivity = runtimeInput.session?.activity;
           const fake = yield* makeFakeAcpRuntime({
             sessionId,
             ...options.runtime,
@@ -304,6 +307,7 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
     text: string,
     turnOptions: {
       readonly continuation?: boolean;
+      readonly keptHandover?: boolean;
       readonly providerThread?: OrchestrationV2ProviderThread;
     } = {},
   ) =>
@@ -335,6 +339,7 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
         attemptId,
         rootNodeId,
         providerThread: latestPt,
+        ...(turnOptions.keptHandover === true ? { keptHandover: true } : {}),
         message: {
           messageId: MessageId.make(`msg-${ordinal}`),
           text,
@@ -385,6 +390,9 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
     },
     get controller() {
       return controller;
+    },
+    get activity() {
+      return capturedActivity;
     },
     events,
     offers,
@@ -608,6 +616,246 @@ describe("makeAcpAdapter background wait & deferred finalize regressions", () =>
         yield* Effect.yieldNow;
         assert.deepEqual(h.latestPendingBackgroundTasks(), []);
         yield* Deferred.succeed(promptHold, undefined);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "restores persisted awaited detached commands on session-keeper idle reattach and preserves them across check-in turns",
+    () =>
+      Effect.gen(function* () {
+        const persistedTask: OrchestrationV2PendingBackgroundTask = {
+          taskId: "call_reattached_gpu",
+          kind: "command",
+          description: "gpu-run kept-job.py",
+          awaited: true,
+        };
+        let reattaching = true;
+        const h = yield* openAcpTestSession({
+          flavor: {
+            isReattaching: () => reattaching,
+            releaseIdleKeptSession: () => {
+              reattaching = false;
+              return {};
+            },
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, opts) =>
+                Effect.succeed(opts?.retired === true ? "completed" : undefined),
+              ),
+          },
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              ctrl
+                .emitSessionUpdate(textChunk("Still compiling on GPU."))
+                .pipe(Effect.andThen(ctrl.emitSessionUpdate(USAGE_UPDATE)), Effect.as(END_TURN)),
+          },
+        });
+
+        yield* h.session.resumeThread({
+          providerThread: {
+            ...h.providerThread,
+            pendingBackgroundTasks: [persistedTask],
+          },
+          appThread: h.appThread,
+          modelSelection: h.modelSelection,
+          runtimePolicy: h.runtimePolicy,
+        });
+
+        assert.isTrue(yield* h.session.hasPendingBackgroundWork!);
+        const activity = yield* h.activity!;
+        assert.equal(activity?.busy, true);
+        assert.equal(activity?.continueRun, false);
+
+        // A follow-up check-in turn while the kept command still runs must NOT strip awaited: true.
+        yield* h.startTurn("status?", {
+          providerThread: {
+            ...h.providerThread,
+            pendingBackgroundTasks: [persistedTask],
+          },
+        });
+        assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), [persistedTask]);
+
+        // When the kept command finishes while idle, it clears and offers a continuation wake.
+        yield* h.controller.emitSessionUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_reattached_gpu",
+          status: "completed",
+        });
+        assert.lengthOf(h.offers, 1);
+        yield* h.offers[0]!.dispatchIfCurrent!(Effect.void);
+        yield* h.startTurn("wake", { continuation: true });
+        yield* h.controller.emitSessionUpdate(textChunk("Kept GPU job finished."));
+        yield* h.controller.emitSessionUpdate(USAGE_UPDATE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* h.waitForTerminals(2))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), []);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+  it.effect(
+    "preserves >30m hold-expired background commands and daemons losslessly across 2 consecutive reloads",
+    () =>
+      Effect.gen(function* () {
+        // Server 1: starts both a long-running background command (>30m hold-expired) and a daemon.
+        let ctrl1!: FakeAcpRuntimeController;
+        const h1 = yield* openAcpTestSession({
+          flavor: {
+            watchPromptOutcome: () => Effect.succeed(() => Effect.undefined),
+          },
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                ctrl1 = ctrl;
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_suite_30m",
+                  kind: "execute",
+                  title: "SUITE long run",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "python3 suite.py", WaitMsBeforeAsync: 5000 },
+                });
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_daemon_max1",
+                  kind: "execute",
+                  title: "max1 daemon",
+                  status: "in_progress",
+                  rawInput: {
+                    CommandLine: "max1 serve",
+                    IsDaemon: true,
+                    WaitMsBeforeAsync: 500,
+                  },
+                });
+                yield* ctrl.emitSessionUpdate(textChunk("Launched SUITE and max1."));
+                yield* ctrl.emitSessionUpdate(USAGE_UPDATE);
+                return END_TURN;
+              }),
+          },
+        });
+        yield* h1.startTurn("launch long suite and daemon");
+        // Advance past the 30-minute postSettleCommandHold so the command is hold-expired yet still running.
+        yield* TestClock.adjust("20 minutes");
+        yield* TestClock.adjust("15 minutes");
+        const terminal1 = yield* h1.waitForTerminals(1);
+        assert.equal(terminal1?.status, "completed");
+        // Even past 30 minutes, the live background command keeps the session alive.
+        assert.isTrue(yield* h1.session.hasPendingBackgroundWork!);
+
+        // Snapshot #1 (Server 1 -> Server 2 smooth reload while idle between turns).
+        const activity1 = yield* h1.activity!;
+        assert.isDefined(activity1);
+        assert.isTrue(activity1?.busy);
+        assert.isFalse(activity1?.continueRun);
+        assert.isDefined(activity1?.acpBackground);
+        assert.isTrue(
+          activity1?.acpBackground?.detachedCommands?.some(
+            (entry) => entry.toolCallId === "call_suite_30m" && entry.holdExpired === true,
+          ),
+        );
+        assert.isTrue(
+          activity1?.acpBackground?.detachedCommands?.some(
+            (entry) => entry.toolCallId === "call_daemon_max1",
+          ),
+        );
+        void ctrl1;
+
+        // Server 2: idle reattach restores full ACP background state from Snapshot #1.
+        let reattaching2 = true;
+        const h2 = yield* openAcpTestSession({
+          flavor: {
+            isReattaching: () => reattaching2,
+            releaseIdleKeptSession: () => {
+              reattaching2 = false;
+              return {
+                ...(activity1?.acpRunningBackgroundTaskIds === undefined
+                  ? {}
+                  : { acpRunningBackgroundTaskIds: activity1.acpRunningBackgroundTaskIds }),
+                ...(activity1?.acpBackground === undefined
+                  ? {}
+                  : { acpBackground: activity1.acpBackground }),
+              };
+            },
+          },
+        });
+        yield* h2.session.resumeThread({
+          providerThread: h2.providerThread,
+          appThread: h2.appThread,
+          modelSelection: h2.modelSelection,
+          runtimePolicy: h2.runtimePolicy,
+        });
+        assert.isTrue(yield* h2.session.hasPendingBackgroundWork!);
+
+        // Snapshot #2 (Server 2 -> Server 3 consecutive reload WITHOUT running any new turn!).
+        const activity2 = yield* h2.activity!;
+        assert.isDefined(activity2);
+        assert.isTrue(activity2?.busy);
+        assert.isFalse(activity2?.continueRun);
+        assert.isTrue(
+          activity2?.acpBackground?.detachedCommands?.some(
+            (entry) => entry.toolCallId === "call_suite_30m" && entry.holdExpired === true,
+          ),
+        );
+        assert.isTrue(
+          activity2?.acpBackground?.detachedCommands?.some(
+            (entry) => entry.toolCallId === "call_daemon_max1",
+          ),
+        );
+
+        // Server 3: idle reattach from Snapshot #2 still tracks both commands and settles cleanly when they exit.
+        let reattaching3 = true;
+        const h3 = yield* openAcpTestSession({
+          flavor: {
+            isReattaching: () => reattaching3,
+            releaseIdleKeptSession: () => {
+              reattaching3 = false;
+              return {
+                ...(activity2?.acpRunningBackgroundTaskIds === undefined
+                  ? {}
+                  : { acpRunningBackgroundTaskIds: activity2.acpRunningBackgroundTaskIds }),
+                ...(activity2?.acpBackground === undefined
+                  ? {}
+                  : { acpBackground: activity2.acpBackground }),
+              };
+            },
+          },
+        });
+        yield* h3.session.resumeThread({
+          providerThread: h3.providerThread,
+          appThread: h3.appThread,
+          modelSelection: h3.modelSelection,
+          runtimePolicy: h3.runtimePolicy,
+        });
+        assert.isTrue(yield* h3.session.hasPendingBackgroundWork!);
+
+        // Complete both background commands on Server 3 -> detached commands clear and continuation wakes!
+        yield* h3.controller.emitSessionUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_suite_30m",
+          status: "completed",
+          rawOutput: { output: "SUITE finished ok" },
+        });
+        yield* h3.controller.emitSessionUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_daemon_max1",
+          status: "completed",
+          rawOutput: { output: "max1 exited" },
+        });
+        yield* TestClock.adjust("50 millis");
+        const afterCompleteActivity = yield* h3.activity!;
+        assert.isDefined(afterCompleteActivity);
+        assert.isUndefined(afterCompleteActivity?.acpBackground?.detachedCommands);
+        assert.isAtLeast(h3.offers.length, 1);
+
+        // Consuming the continuation wake clears wakeBuffer and leaves the live session idle.
+        yield* h3.startTurn("continue", { continuation: true });
+        yield* h3.controller.emitSessionUpdate(textChunk("Both finished."));
+        yield* h3.controller.emitSessionUpdate(USAGE_UPDATE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* h3.waitForTerminals(1))?.status, "completed");
+        assert.isFalse(yield* h3.session.hasPendingBackgroundWork!);
+        const finalActivity = yield* h3.activity!;
+        assert.isDefined(finalActivity);
+        assert.isFalse(finalActivity?.busy);
+        assert.isFalse(finalActivity?.continueRun);
       }).pipe(Effect.provide(acpAdapterTestLayer)),
   );
 });

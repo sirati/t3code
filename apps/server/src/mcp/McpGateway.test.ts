@@ -1,14 +1,20 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the upstream MCP server is a plain node:http server the gateway reaches over a real socket
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
+import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   EventId,
+  type McpStdioTransport,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -1240,5 +1246,384 @@ it.live(
       assert.include(yield* Effect.promise(() => stopped.text()), "error");
       assert.isTrue((yield* Effect.promise(() => reader.read())).done);
       assert.strictEqual((yield* call(handler, path, { ...auth, body })).status, 404);
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "preserves HTTP gateway bindings, upstream session IDs, and keeper-backed stdio MCP servers across reload without leaking secrets",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const upstream = yield* mockUpstream;
+      const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-mcp-gateway-reload-",
+      });
+      const baseInfra = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer);
+      const configCtx = yield* Layer.build(serverConfigLayer.pipe(Layer.provide(baseInfra)));
+      const config = Context.get(configCtx, ServerConfig.ServerConfig);
+
+      // Write a tiny real Unix-socket keeper shim that implements launch/serve/attach/probe/stop + SIGUSR1->exit 75.
+      const keeperScript = NodePath.join(config.stateDir, "fake-stdio-keeper.mjs");
+      NodeFS.mkdirSync(config.stateDir, { recursive: true });
+      NodeFS.writeFileSync(
+        keeperScript,
+        `#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as net from "node:net";
+import { spawn } from "node:child_process";
+
+const mode = process.argv[2];
+const sock = process.argv[3];
+if (mode === "launch") {
+  const sep = process.argv.indexOf("--");
+  const serveCmd = process.argv.slice(sep + 1);
+  const serveSep = serveCmd.indexOf("--");
+  const childCmd = serveCmd.slice(serveSep + 1);
+  const bg = spawn(process.execPath, [process.argv[1], "daemon", sock, "--", ...childCmd], {
+    detached: true,
+    stdio: "ignore",
+  });
+  bg.unref();
+  for (let i = 0; i < 100; i++) {
+    if (fs.existsSync(sock)) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  attach(sock);
+} else if (mode === "attach") {
+  attach(sock);
+} else if (mode === "stop") {
+  const c = net.connect(sock);
+  c.on("connect", () => {
+    c.write(Buffer.from([9, 0, 0, 0, 0]));
+    c.end();
+  });
+  c.on("error", () => process.exit(0));
+  c.on("close", () => process.exit(0));
+} else if (mode === "daemon") {
+  const sep = process.argv.indexOf("--");
+  const [cmd, ...args] = process.argv.slice(sep + 1);
+  let frontend = null;
+  const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "ignore"] });
+  const held = [];
+  child.stdout.on("data", (buf) => {
+    const line = JSON.stringify({ out: buf.toString("utf8") }) + "\\n";
+    if (frontend) frontend.write(line);
+    else held.push(line);
+  });
+  const server = net.createServer((client) => {
+    let decided = false;
+    let buf = "";
+    client.on("data", (chunk) => {
+      if (!decided && chunk.length >= 5 && chunk[0] === 8) {
+        decided = true;
+        client.end(Buffer.from([8, 0, 0, 0, 0]));
+        return;
+      }
+      if (!decided && chunk.length >= 5 && chunk[0] === 9) {
+        decided = true;
+        try { child.kill("SIGKILL"); } catch {}
+        client.end();
+        server.close();
+        try { fs.unlinkSync(sock); } catch {}
+        process.exit(0);
+      }
+      decided = true;
+      if (frontend !== client) {
+        frontend = client;
+        while (held.length > 0) client.write(held.shift());
+      }
+      buf += chunk.toString("utf8");
+      const lines = buf.split("\\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.in !== undefined) child.stdin.write(msg.in);
+      }
+    });
+    client.on("close", () => {
+      if (frontend === client) frontend = null;
+    });
+  });
+  server.listen(sock);
+  child.once("exit", () => {
+    server.close();
+    try { fs.unlinkSync(sock); } catch {}
+    process.exit(0);
+  });
+}
+
+function attach(sockPath) {
+  const client = net.connect(sockPath);
+  let detached = false;
+  client.on("connect", () => {
+    client.write(JSON.stringify({ hello: true }) + "\\n");
+  });
+  process.on("SIGUSR1", () => {
+    detached = true;
+    client.end();
+    process.exit(75);
+  });
+  process.stdin.on("data", (buf) => {
+    if (!detached) client.write(JSON.stringify({ in: buf.toString("utf8") }) + "\\n");
+  });
+  let buf = "";
+  client.setEncoding("utf8").on("data", (chunk) => {
+    buf += chunk;
+    const lines = buf.split("\\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.out !== undefined) process.stdout.write(msg.out);
+    }
+  });
+  client.on("close", () => {
+    if (!detached) process.exit(0);
+  });
+  client.on("error", () => {
+    if (!detached) process.exit(1);
+  });
+}
+`,
+        { mode: 0o755 },
+      );
+
+      const keeperEnv = {
+        ...process.env,
+        T3CODE_KEEP_SESSIONS: "1",
+        T3CODE_SESSION_KEEPER_PATH: keeperScript,
+        XDG_RUNTIME_DIR: config.stateDir,
+      };
+      const fixedConfig = Layer.succeed(ServerConfig.ServerConfig, config);
+      const makeInstance = () => {
+        const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+        const layerStores = Layer.mergeAll(
+          layerDatabase,
+          EventStore.layer.pipe(Layer.provide(layerDatabase)),
+          ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(NodeCrypto.layer)),
+        );
+        const layerEventSink = EventSink.layer.pipe(Layer.provideMerge(layerStores));
+        return Layer.mergeAll(
+          McpGateway.layer.pipe(
+            Layer.provideMerge(McpClientOAuth.layer),
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(
+              SessionKeeper.layer.pipe(Layer.provide(ProviderContinuationRequests.layer)),
+            ),
+            Layer.provide(fixedConfig),
+            Layer.provide(baseInfra),
+          ),
+          layerEventSink,
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
+        ).pipe(Layer.provide(Layer.succeed(HostProcess.Environment, keeperEnv)));
+      };
+
+      const httpServer: ResolvedMcpServer = {
+        name: "docs" as ResolvedMcpServer["name"],
+        transport: {
+          type: "http",
+          url: `${upstream.base}/mcp`,
+          headers: [{ name: "X-Api-Key", value: "top-secret-header-val", sensitive: true }],
+        },
+      };
+      const stdioScript = `
+        let buf = "";
+        process.stdin.setEncoding("utf8").on("data", (chunk) => {
+          buf += chunk;
+          const lines = buf.split("\\n");
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            if (!line) continue;
+            const m = JSON.parse(line);
+            if (m.method === "initialize") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { capabilities: { tools: {} } } }) + "\\n");
+            } else if (m.method === "tools/call") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "pid:" + process.pid }] } }) + "\\n");
+            }
+          }
+        });
+      `;
+      const stdioTransport: McpStdioTransport = {
+        type: "stdio",
+        command: process.execPath,
+        args: ["-e", stdioScript],
+        env: [{ name: "SECRET_STDIO_TOKEN", value: "super-secret-stdio-val", sensitive: true }],
+      };
+      const stdioServer: ResolvedMcpServer = {
+        name: "localcmd" as ResolvedMcpServer["name"],
+        transport: stdioTransport,
+      };
+      const servers: ReadonlyArray<ResolvedMcpServer> = [httpServer, stdioServer];
+      const rpc = (method: string, id = 1, params?: object) =>
+        JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+
+      let pidBeforeReload = "";
+      let stdioSessionId = "";
+      const services1 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services1));
+      const gateway1 = Context.get(services1, McpGateway.McpGateway);
+      yield* signIn(httpServer).pipe(Effect.provide(services1));
+      yield* gateway1.route({
+        enabled: true,
+        providerInstanceId: claude,
+        threadId: threadA,
+        credentialId: "credential-a",
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer session-a",
+        tools: agentTools(servers, []),
+      });
+      const routes1 = (yield* gateway1.stdio(threadA, "credential-a"))!;
+      const sock1 = gateway1.stdioSocketFor!("~local");
+      const stdioRoute1 = yield* makeStdioRoute(
+        { name: stdioServer.name, transport: stdioTransport, fromClaude: false },
+        (push) => {
+          const child = spawnNative(
+            keeperScript,
+            [
+              "launch",
+              sock1,
+              "--",
+              keeperScript,
+              "serve",
+              sock1,
+              "--",
+              process.execPath,
+              "-e",
+              stdioScript,
+            ],
+            { detached: true, stdio: ["pipe", "pipe", "ignore"] },
+          );
+          return connectStdio(child, push, { socket: sock1, unit: null });
+        },
+        undefined,
+        () => "stdio-sess-kept-1",
+        Effect.void,
+      );
+      routes1.set("~local", stdioRoute1);
+
+      const { handler: handler1 } = yield* handlerFor(services1, { enabled: true, servers });
+      // Establish upstream HTTP MCP session and call stdio MCP to start the keeper-backed subprocess.
+      const httpInit = yield* call(handler1, "/mcp/up/docs", {
+        bearer: "session-a",
+        body: rpc("initialize", 1),
+      });
+      assert.strictEqual(httpInit.status, 200);
+      const upstreamSession = httpInit.headers.get("mcp-session-id")!;
+      assert.isDefined(upstreamSession);
+
+      const stdioInit = yield* call(handler1, "/mcp/up/~local", {
+        bearer: "session-a",
+        body: rpc("initialize", 1),
+      });
+      assert.strictEqual(stdioInit.status, 200);
+      stdioSessionId = stdioInit.headers.get("mcp-session-id")!;
+      assert.strictEqual(stdioSessionId, "stdio-sess-kept-1");
+      const stdioCall1 = yield* call(handler1, "/mcp/up/~local", {
+        bearer: "session-a",
+        headers: { "mcp-session-id": stdioSessionId },
+        body: rpc("tools/call", 2, { name: "ping" }),
+      });
+      assert.strictEqual(stdioCall1.status, 200);
+      const body1 = yield* Effect.promise(() => stdioCall1.text());
+      pidBeforeReload = /pid:(\d+)/.exec(body1)?.[1] ?? "";
+      assert.isAbove(Number(pidBeforeReload), 0);
+
+      // Detach for smooth reload and verify zero secrets were written to mcp-gateway.json.
+      yield* gateway1.detachForReload!(new Set([threadA]));
+      const persistedPath = NodePath.join(config.stateDir, "kept-sessions", "mcp-gateway.json");
+      const persistedRaw = NodeFS.readFileSync(persistedPath, "utf8");
+      assert.notInclude(persistedRaw, "top-secret-header-val");
+      assert.notInclude(persistedRaw, "super-secret-stdio-val");
+      assert.notInclude(persistedRaw, "session-a");
+
+      // Create an unrecorded orphan stdio keeper socket to prove crashed boots never reap it.
+      const orphanSock = gateway1.stdioSocketFor!("~orphan");
+      const orphanChild = spawnNative(
+        keeperScript,
+        [
+          "launch",
+          orphanSock,
+          "--",
+          keeperScript,
+          "serve",
+          orphanSock,
+          "--",
+          process.execPath,
+          "-e",
+          stdioScript,
+        ],
+        { detached: true, stdio: ["pipe", "pipe", "ignore"] },
+      );
+      const orphanConn = connectStdio(orphanChild, () => {}, { socket: orphanSock, unit: null });
+      yield* Effect.promise(() =>
+        orphanConn.ask({ jsonrpc: "2.0", id: 99, method: "initialize", params: {} }),
+      );
+      assert.isTrue(yield* Effect.promise(() => orphanConn.detach!()));
+      assert.isTrue(NodeFS.existsSync(orphanSock));
+
+      // Simulate two repeated crashed boots (scope builds McpGateway then closes BEFORE hydrateKept / reapOrphanKeepers).
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const crashedCtx = yield* Layer.build(makeInstance());
+            const crashedGateway = Context.get(crashedCtx, McpGateway.McpGateway);
+            assert.isTrue(crashedGateway.hasPendingKept?.());
+          }),
+        );
+        assert.isTrue(
+          NodeFS.existsSync(persistedPath),
+          `attempt ${attempt} must preserve mcp-gateway.json across boot crash`,
+        );
+        assert.isTrue(
+          NodeFS.existsSync(sock1),
+          `attempt ${attempt} must keep live stdio keeper socket alive`,
+        );
+        assert.isTrue(
+          NodeFS.existsSync(orphanSock),
+          `attempt ${attempt} must not reap sockets during make`,
+        );
+      }
+
+      const services2 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services2));
+      const gateway2 = Context.get(services2, McpGateway.McpGateway);
+      const { handler: handler2 } = yield* handlerFor(services2, { enabled: true, servers });
+      // Even after reattachKept calls forgetThread(threadA, { preserveKept: true }), the kept credential stays valid!
+      yield* gateway2.forgetThread(threadA, { preserveKept: true });
+
+      // Kept agent calls HTTP MCP with pre-restart bearer AND pre-restart upstream MCP-Session-Id -> 200 (no 404!).
+      const httpAfterReload = yield* call(handler2, "/mcp/up/docs", {
+        bearer: "session-a",
+        headers: { "mcp-session-id": upstreamSession },
+        body: rpc("tools/call", 3, { name: "echo" }),
+      });
+      assert.strictEqual(httpAfterReload.status, 200);
+
+      // Post-startup orphan reaping consumes mcp-gateway.json and stops ONLY the unrecorded orphan socket.
+      yield* gateway2.reapOrphanKeepers!;
+      assert.isFalse(NodeFS.existsSync(persistedPath));
+      assert.isFalse(NodeFS.existsSync(orphanSock));
+
+      // Kept agent calls stdio MCP with pre-restart MCP-Session-Id -> 200 on the EXACT SAME subprocess PID!
+      const stdioAfterReload = yield* call(handler2, "/mcp/up/~local", {
+        bearer: "session-a",
+        headers: { "mcp-session-id": stdioSessionId },
+        body: rpc("tools/call", 4, { name: "ping" }),
+      });
+      assert.strictEqual(stdioAfterReload.status, 200);
+      const body2 = yield* Effect.promise(() => stdioAfterReload.text());
+      assert.strictEqual(/pid:(\d+)/.exec(body2)?.[1], pidBeforeReload);
+
+      // Explicit non-kept teardown cleans up the stdio keeper cleanly.
+      yield* gateway2.forgetThread(threadA);
+      assert.strictEqual(
+        (yield* call(handler2, "/mcp/up/~local", {
+          bearer: "session-a",
+          headers: { "mcp-session-id": stdioSessionId },
+          body: rpc("tools/call", 5, { name: "ping" }),
+        })).status,
+        404,
+      );
     }).pipe(Effect.scoped),
 );

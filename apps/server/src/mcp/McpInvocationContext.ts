@@ -35,6 +35,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** Restored from a previous server for a kept subprocess still holding its original bearer token. */
+  readonly keptAcrossRestart?: boolean;
 }
 
 export interface McpClientCaller {

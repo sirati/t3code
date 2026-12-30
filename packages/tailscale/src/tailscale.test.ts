@@ -565,4 +565,44 @@ describe("tailscale", () => {
       yield* Scope.close(scope, Exit.void);
     }),
   );
+
+  it.effect(
+    "manageTailscaleServe leaves the route enabled on shutdown when keepRouteOnShutdown is true",
+    () =>
+      Effect.gen(function* () {
+        const { state, layer } = layerEmptyServePort({});
+        const scope = yield* Scope.make("sequential");
+        const published = yield* manageTailscaleServe({
+          localPort: 3773,
+          servePort: 8443,
+          keepRouteOnShutdown: Effect.succeed(true),
+        }).pipe(Scope.provide(scope), Effect.provide(layer));
+        assert.isTrue(published);
+        assert.equal(state.currentRoot, "http://127.0.0.1:3773");
+
+        const statusCallsBeforeClose = state.serveStatusCalls;
+        yield* Scope.close(scope, Exit.void);
+        assert.equal(state.currentRoot, "http://127.0.0.1:3773");
+        assert.equal(state.serveStatusCalls, statusCallsBeforeClose);
+      }),
+  );
+
+  it.effect(
+    "manageTailscaleServe disables the route on shutdown when keepRouteOnShutdown is false",
+    () =>
+      Effect.gen(function* () {
+        const { state, layer } = layerEmptyServePort({});
+        const scope = yield* Scope.make("sequential");
+        const published = yield* manageTailscaleServe({
+          localPort: 3773,
+          servePort: 8443,
+          keepRouteOnShutdown: Effect.succeed(false),
+        }).pipe(Scope.provide(scope), Effect.provide(layer));
+        assert.isTrue(published);
+        assert.equal(state.currentRoot, "http://127.0.0.1:3773");
+
+        yield* Scope.close(scope, Exit.void);
+        assert.isNull(state.currentRoot);
+      }),
+  );
 });

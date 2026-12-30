@@ -40,6 +40,7 @@ import {
   OrchestrationV2ProviderThread,
   ProviderDriverKind,
   ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -104,6 +105,7 @@ import {
 } from "../../provider/ClaudeModelCatalog.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import { SessionKeeper, type SessionKeeperShape } from "../../provider/SessionKeeper.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
@@ -11587,6 +11589,254 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           .flatMap((e) => (e.providerThread.goal != null ? [e.providerThread.goal] : []));
         assert.equal(goals.at(-1)?.status, "active");
       }).pipe(Effect.provide(layerAdapterTest)),
+    );
+  });
+
+  describe("session-keeper idle reattach background waits", () => {
+    it.effect(
+      "restores awaited, needsUserAction, scheduled wakeup, and wake eligibility on idle reattach",
+      () =>
+        Effect.gen(function* () {
+          const savedEnv = yield* savedClaudeHome(NATIVE_SESSION);
+          let releasedIdle = false;
+          const fakeKeeper: SessionKeeperShape = {
+            keeperPath: "/fake/keeper",
+            socketFor: () => "/fake/socket",
+            register: () => () => {},
+            takeReattach: () => undefined,
+            peekReattach: (providerSessionId) => ({
+              providerSessionId,
+              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              threadId: ThreadId.make("thread-claude-reattach"),
+              providerThreadId: ProviderThreadId.make("provider-thread-claude-reattach"),
+              socket: "/fake/socket",
+              unit: null,
+              pending: [],
+              nativeTurnIds: [],
+              continueRun: false,
+            }),
+            detachBusy: Effect.succeed(new Set()),
+            keptThreadIds: () => new Set(),
+            resumeKept: Effect.void,
+            holdReattached: async () => {},
+            releaseIdleReattach: () => {
+              releasedIdle = true;
+              return {};
+            },
+            whenReattached: () => undefined,
+            reattachedTurns: () => undefined,
+            isSessionAlive: () => Effect.succeed(true),
+          };
+          const h = yield* makeClaudeHarness({
+            environment: savedEnv,
+            threadId: ThreadId.make("thread-claude-reattach"),
+          }).pipe(Effect.provideService(SessionKeeper, fakeKeeper));
+
+          const persistedProviderThread: OrchestrationV2ProviderThread = {
+            ...h.providerThread,
+            nativeThreadRef: {
+              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              nativeId: NATIVE_SESSION,
+              strength: "strong",
+            },
+            pendingBackgroundTasks: [
+              {
+                taskId: WAKE_TASK_ID,
+                kind: "command",
+                description: WAKE_TASK_DESCRIPTION,
+                awaited: true,
+                needsUserAction: true,
+              },
+              {
+                taskId: "claude-scheduled-wakeup",
+                kind: "background_task",
+                description: "Scheduled wakeup",
+              },
+            ],
+          };
+
+          yield* h.harness.session.resumeThread({
+            providerThread: persistedProviderThread,
+            appThread: h.thread.appThread,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+          });
+          assert.isTrue(releasedIdle);
+
+          // A subsequent background task update must keep awaited + needsUserAction + scheduled wakeup.
+          yield* h.claude.emitAll([
+            F.taskStarted({
+              taskId: "other-bg-task",
+              toolUseId: "toolu_other",
+              description: "Secondary command",
+              isBackgrounded: true,
+              taskType: "local_bash",
+            }),
+          ]);
+          const updatedRoster = yield* h.harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) =>
+              event.providerThread.pendingBackgroundTasks?.some(
+                (task) => task.taskId === "other-bg-task",
+              ) === true,
+          );
+          const restoredCmd = updatedRoster.providerThread.pendingBackgroundTasks?.find(
+            (task) => task.taskId === WAKE_TASK_ID,
+          );
+          assert.equal(restoredCmd?.awaited, true);
+          assert.equal(restoredCmd?.needsUserAction, true);
+          assert.isTrue(
+            updatedRoster.providerThread.pendingBackgroundTasks?.some(
+              (task) => task.taskId === "claude-scheduled-wakeup",
+            ),
+          );
+
+          // Completing the restored command must keep it owed until its continuation wake starts,
+          // and awaitBackgroundTasks must recognize it as previously listed ("finished").
+          const updatesBeforeDone = new Set(h.harness.eventsOf("provider_thread.updated"));
+          yield* h.claude.emitAll([wakeNotification]);
+          const afterDone = yield* h.harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) => !updatesBeforeDone.has(event),
+          );
+          const owedCmd = afterDone.providerThread.pendingBackgroundTasks?.find(
+            (task) => task.taskId === WAKE_TASK_ID,
+          );
+          assert.isDefined(owedCmd, "restored command must remain owed until its wake runs");
+          assert.equal(owedCmd?.awaited, true);
+          assert.isUndefined(owedCmd?.needsUserAction);
+
+          const lateAwait = yield* h.harness.session.awaitBackgroundTasks!({
+            providerThread: persistedProviderThread,
+            taskIds: [WAKE_TASK_ID],
+            awaited: true,
+          });
+          assert.deepEqual(lateAwait.matched, []);
+          assert.equal(lateAwait.unmatchedKind, "finished");
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+
+    it.effect(
+      "preserves running Claude native subagents across smooth reload so task_notification settles them",
+      () =>
+        Effect.gen(function* () {
+          const h1 = yield* makeClaudeHarness({
+            threadId: ThreadId.make("thread-claude-subagent-reload-1"),
+          });
+          yield* h1.startTurn("Launch a subagent");
+          yield* h1.claude.emitAndWait(
+            F.assistantToolUse({
+              id: "toolu_reload_agent",
+              name: "Agent",
+              input: {
+                description: "Audit parser",
+                prompt: "Check parser edge cases",
+              },
+            }),
+          );
+          yield* h1.claude.emitAndWait(
+            F.taskStarted({
+              taskId: "task-claude-reload-1",
+              toolUseId: "toolu_reload_agent",
+              description: "Audit parser",
+              isBackgrounded: true,
+              taskType: "local_agent",
+            }),
+          );
+          yield* h1.harness.awaitEventOf(
+            "subagent.updated",
+            (e) =>
+              e.subagent.nativeTaskRef?.nativeId === "task-claude-reload-1" &&
+              e.subagent.status === "running",
+          );
+
+          const activityEffect = h1.claude.openedInputs().at(-1)?.activity;
+          assert.isDefined(activityEffect);
+          const detachedActivity = yield* activityEffect!;
+          assert.isDefined(detachedActivity);
+          assert.equal(detachedActivity?.continueRun, true);
+          assert.lengthOf(detachedActivity?.claudeSubagents ?? [], 1);
+          assert.equal(detachedActivity?.claudeSubagents?.[0]?.taskId, "task-claude-reload-1");
+
+          const releaseGate = yield* Deferred.make<void>();
+          let handedOver = false;
+          const fakeKeeper: SessionKeeperShape = {
+            keeperPath: "/fake/keeper",
+            socketFor: () => "/fake/socket",
+            register: () => () => {},
+            takeReattach: () => undefined,
+            detachBusy: Effect.succeed(new Set()),
+            keptThreadIds: () => new Set(),
+            resumeKept: Effect.void,
+            holdReattached: async () => {},
+            whenReattached: () => undefined,
+            reattachedTurns: (_sid, providerThreadId) => {
+              if (handedOver || providerThreadId === undefined) return undefined;
+              handedOver = true;
+              return {
+                nativeTurnIds: [],
+                consumer: {
+                  threadId: ThreadId.make("thread-claude-subagent-reload-2"),
+                  providerThreadId,
+                  nativeTurnIds: [],
+                  ...(detachedActivity?.claudeTurn === undefined
+                    ? {}
+                    : { claudeTurn: detachedActivity.claudeTurn }),
+                  ...(detachedActivity?.claudeSubagents === undefined
+                    ? {}
+                    : { claudeSubagents: detachedActivity.claudeSubagents }),
+                },
+                release: Deferred.succeed(releaseGate, undefined).pipe(Effect.asVoid),
+              };
+            },
+            isSessionAlive: () => Effect.succeed(true),
+          };
+
+          const h2 = yield* makeClaudeHarness({
+            threadId: ThreadId.make("thread-claude-subagent-reload-2"),
+          }).pipe(Effect.provideService(SessionKeeper, fakeKeeper));
+          yield* h2.harness.session.startTurn({
+            appThread: h2.thread.appThread,
+            threadId: h2.thread.threadId,
+            runId: RunId.make("run-claude-reload-2"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-claude-reload-2"),
+            rootNodeId: NodeId.make("node-claude-reload-2"),
+            providerThread: h2.providerThread,
+            message: AdapterHarness.turnMessage("Launch a subagent"),
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+            keptHandover: true,
+          });
+          yield* Deferred.await(releaseGate);
+
+          yield* h2.claude.emitAll([
+            F.taskNotification({
+              taskId: "task-claude-reload-1",
+              toolUseId: "toolu_reload_agent",
+              status: "completed",
+              summary: "CLAUDE_SUBAGENT_DONE",
+            }),
+            F.result({ result: "All done" }),
+          ]);
+          yield* h2.awaitTerminal(1);
+
+          const settledSubagent = h2.harness
+            .eventsOf("subagent.updated")
+            .findLast((e) => e.subagent.nativeTaskRef?.nativeId === "task-claude-reload-1");
+          assert.equal(settledSubagent?.subagent.status, "completed");
+          assert.equal(settledSubagent?.subagent.result, "CLAUDE_SUBAGENT_DONE");
+          const settledTurnItem = h2.harness
+            .eventsOf("turn_item.updated")
+            .findLast(
+              (e) =>
+                e.turnItem.type === "subagent" &&
+                e.turnItem.nativeItemRef?.nativeId === "task-claude-reload-1",
+            );
+          assert.equal(settledTurnItem?.turnItem.status, "completed");
+        }).pipe(Effect.provide(layerAdapterTest)),
     );
   });
 });

@@ -85,6 +85,15 @@ import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import {
+  isProjectChangeApprovalRequestId,
+  makeThreadProjectChangeController,
+  type ThreadManagementRequestProjectChangeApprovalInput,
+  type ThreadManagementRequestProjectChangeApprovalResult,
+  type ThreadManagementSetProjectInput,
+  type ThreadManagementSetProjectResult,
+  type ThreadProjectChangeError,
+} from "./ThreadProjectChange.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -688,6 +697,12 @@ export interface ThreadManagementServiceShape {
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  readonly setThreadProject: (
+    input: ThreadManagementSetProjectInput,
+  ) => Effect.Effect<ThreadManagementSetProjectResult, ThreadProjectChangeError>;
+  readonly requestProjectChangeApproval: (
+    input: ThreadManagementRequestProjectChangeApprovalInput,
+  ) => Effect.Effect<ThreadManagementRequestProjectChangeApprovalResult, ThreadProjectChangeError>;
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly cancelDelegatedTask: Orchestrator.OrchestratorV2["Service"]["cancelDelegatedTask"];
@@ -1010,6 +1025,12 @@ const make = Effect.gen(function* () {
   };
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+    if (
+      command.type === "runtime-request.respond" &&
+      isProjectChangeApprovalRequestId(command.requestId)
+    ) {
+      return projectChange.respondToProjectChangeApproval(command);
+    }
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
@@ -2881,6 +2902,16 @@ const make = Effect.gen(function* () {
     if (walk.failures[0] !== undefined) return yield* walk.failures[0];
   });
 
+  const projectChange = yield* makeThreadProjectChangeController({
+    orchestrator,
+    sessions,
+    threadDispatch,
+    layerScope,
+    ensureLegacyTranscript,
+    dispatch,
+    waitForThread,
+  });
+
   return ThreadManagementService.of({
     ensureLegacyTranscript,
     searchThreadStream: (input) =>
@@ -3006,6 +3037,8 @@ const make = Effect.gen(function* () {
     closeThread,
     interruptThread,
     stopDelegatedTasks,
+    setThreadProject: projectChange.setThreadProject,
+    requestProjectChangeApproval: projectChange.requestProjectChangeApproval,
     stopWorkflow,
     forceStopThread,
     awaitBackgroundTasks,

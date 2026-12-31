@@ -53,7 +53,10 @@ import {
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
-import { antigravitySessionBelongsToOtherWorkspace } from "../../provider/acp/AntigravitySessionFiles.ts";
+import {
+  antigravitySessionBelongsToOtherWorkspace,
+  migrateAntigravitySessionWorkspace,
+} from "../../provider/acp/AntigravitySessionFiles.ts";
 import {
   antigravitySteerWasRead,
   readAntigravityFirstStepUsage,
@@ -1214,6 +1217,17 @@ export function makeAntigravityAcpAdapterFlavor(
             readAntigravityExecutedModel({ profileDirectory, sessionId }),
           readFirstStepUsage: (sessionId, turnStart) =>
             readAntigravityFirstStepUsage(profileDirectory, sessionId, turnStart),
+          migrateSessionWorkspace: ({ nativeThreadId, fromCwd, toCwd }) =>
+            migrateAntigravitySessionWorkspace({
+              profileDirectory,
+              sessionId: nativeThreadId,
+              fromCwd,
+              toCwd,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+              Effect.provideService(Path.Path, options.path),
+              Effect.asVoid,
+            ),
         }),
   };
 }

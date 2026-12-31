@@ -334,7 +334,8 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
       layerCommandReceiptStoreProvided,
       layerProviderSessionManagerProvided,
       layerSideChatCacheForkProvided,
-    ),
+      layerEventSink,
+    ).pipe(Layer.provideMerge(ProjectionStore.layer)),
   ),
 );
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(

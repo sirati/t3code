@@ -15,6 +15,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { OrchestrationV2ProviderThread } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   ProviderApprovalDecision,
   ProviderUserInputAnswers,
@@ -52,6 +53,13 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     revokeMcpCredential: Schema.optional(Schema.Boolean),
     handoffProviderThread: Schema.optional(Schema.toCodecJson(OrchestrationV2ProviderThread)),
     handoffRunId: Schema.optional(RunId),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("provider-session.migrate-workspace"),
+    providerInstanceId: ProviderInstanceId,
+    nativeThreadId: Schema.String,
+    fromCwd: Schema.String,
+    toCwd: Schema.String,
   }),
   Schema.Struct({
     type: Schema.Literal("provider-session.apply-model-selection"),
@@ -156,6 +164,7 @@ export type OrchestrationEffectRequestV2 = typeof OrchestrationEffectRequestV2.T
 export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "provider-runtime.continue",
   "provider-session.detach",
+  "provider-session.migrate-workspace",
   "provider-thread.rollback",
   "checkpoint.capture",
   "scheduled-tasks.cleanup",
@@ -195,6 +204,7 @@ const EFFECT_LANE_BY_TYPE: Record<OrchestrationEffectRequestV2["type"], EffectLa
   "provider-turn.interrupt": "control",
   "runtime-request.respond": "control",
   "provider-session.detach": "control",
+  "provider-session.migrate-workspace": "control",
   "provider-session.apply-model-selection": "control",
   "provider-session.apply-thread-title": "control",
   "delegated-tasks.stop": "control",
@@ -276,6 +286,49 @@ export interface PendingOrchestrationEffectV2 {
   readonly threadId: ThreadId;
   readonly request: OrchestrationEffectRequestV2;
   readonly availableAt?: DateTime.Utc;
+}
+
+export function makeWorkspaceMigrationEffects(input: {
+  readonly commandId: CommandId;
+  readonly threadId: ThreadId;
+  readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
+  readonly fromCwd: string | undefined;
+  readonly toCwd: string | undefined;
+}): ReadonlyArray<PendingOrchestrationEffectV2> {
+  if (input.fromCwd === undefined || input.toCwd === undefined || input.fromCwd === input.toCwd) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const effects: Array<PendingOrchestrationEffectV2> = [];
+  for (const providerThread of input.providerThreads) {
+    if (
+      providerThread.ownerNodeId !== null ||
+      providerThread.status === "error" ||
+      providerThread.nativeThreadRef === null
+    ) {
+      continue;
+    }
+    const nativeThreadId = providerThread.nativeThreadRef.nativeId;
+    if (nativeThreadId === null || nativeThreadId.length === 0) {
+      continue;
+    }
+    const dedupeKey = `${providerThread.providerInstanceId}\0${nativeThreadId}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    effects.push({
+      id: `effect:${input.commandId}:provider-session.migrate-workspace:${providerThread.id}`,
+      commandId: input.commandId,
+      threadId: input.threadId,
+      request: {
+        type: "provider-session.migrate-workspace",
+        providerInstanceId: providerThread.providerInstanceId,
+        nativeThreadId,
+        fromCwd: input.fromCwd,
+        toCwd: input.toCwd,
+      },
+    });
+  }
+  return effects;
 }
 
 export class EffectOutboxError extends Schema.TaggedError<EffectOutboxError>()(

@@ -1,6 +1,7 @@
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ComposerSendOption } from "@t3tools/client-runtime/state/composer-dispatch";
 import { createModelSelection, normalizeSelectionOptions } from "@t3tools/shared/model";
 import { T, useGT, useMessages } from "gt-react";
 import { type ComponentProps, memo, use, useId, useRef, useState } from "react";
@@ -213,6 +214,8 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
   runId: string | null;
   followUpBehavior: "queue" | "steer";
   canSteer: boolean;
+  isMailboxMode?: boolean;
+  isMailboxAdvanceEligible?: boolean;
   alternateShortcutLabel: string | null;
   stopShortcutLabel?: string | null;
   voiceInputActive?: boolean;
@@ -220,11 +223,13 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
   isSendHeld?: boolean;
   sendDisabledReason: string | null;
   isEnvironmentUnavailable: boolean;
+  isOffline?: boolean;
   hasSendableContent: boolean;
   canResume: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage: boolean;
   onSubmitMessage: React.MouseEventHandler<HTMLButtonElement>;
+  onSubmitOption?: ((option: ComposerSendOption) => void) | undefined;
   onResume: () => void;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
@@ -245,6 +250,8 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
         runId={props.runId}
         followUpBehavior={props.followUpBehavior}
         canSteer={props.canSteer}
+        isMailboxMode={props.isMailboxMode ?? false}
+        isMailboxAdvanceEligible={props.isMailboxAdvanceEligible ?? false}
         alternateShortcutLabel={props.alternateShortcutLabel}
         stopShortcutLabel={props.stopShortcutLabel ?? null}
         voiceInputActive={props.voiceInputActive ?? false}
@@ -252,12 +259,14 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
         isSendHeld={props.isSendHeld ?? false}
         sendDisabledReason={props.sendDisabledReason}
         isEnvironmentUnavailable={props.isEnvironmentUnavailable}
+        isOffline={props.isOffline ?? false}
         isPreparingWorktree={props.isPreparingWorktree}
         hasSendableContent={props.hasSendableContent}
         canResume={props.canResume}
         preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
         isEditingQueuedMessage={props.isEditingQueuedMessage}
         onSubmitMessage={props.onSubmitMessage}
+        onSubmitOption={props.onSubmitOption}
         onResume={props.onResume}
         onPreviousPendingQuestion={props.onPreviousPendingQuestion}
         onInterrupt={props.onInterrupt}

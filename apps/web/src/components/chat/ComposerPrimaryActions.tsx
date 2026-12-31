@@ -32,7 +32,10 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   alternateComposerDispatchAction,
   resolveComposerDispatchMode,
+  resolveComposerSendOptions,
+  type ComposerSendOption,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { useComposerSendOptionsPopover } from "./ComposerSendOptionsPopover";
 
 interface PendingActionState {
   questionIndex: number;
@@ -53,6 +56,8 @@ interface ComposerPrimaryActionsProps {
   runId?: string | null;
   followUpBehavior?: "queue" | "steer";
   canSteer?: boolean;
+  isMailboxMode?: boolean;
+  isMailboxAdvanceEligible?: boolean;
   alternateShortcutLabel?: string | null;
   stopShortcutLabel?: string | null;
   /** Dictation is running; Send finishes it and submits once the transcript lands. */
@@ -62,12 +67,15 @@ interface ComposerPrimaryActionsProps {
   isSendHeld?: boolean;
   sendDisabledReason: string | null;
   isEnvironmentUnavailable: boolean;
+  /** Environment is disconnected, so submitting queues the message locally until reconnect. */
+  isOffline?: boolean;
   isPreparingWorktree: boolean;
   hasSendableContent: boolean;
   canResume?: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage?: boolean;
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
+  onSubmitOption?: ((option: ComposerSendOption) => void) | undefined;
   onResume?: () => void;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
@@ -279,6 +287,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   runId = null,
   followUpBehavior = "steer",
   canSteer = true,
+  isMailboxMode = false,
+  isMailboxAdvanceEligible = false,
   alternateShortcutLabel = null,
   stopShortcutLabel = null,
   voiceInputActive = false,
@@ -286,12 +296,14 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   isSendHeld = false,
   sendDisabledReason,
   isEnvironmentUnavailable,
+  isOffline = false,
   isPreparingWorktree,
   hasSendableContent,
   canResume = false,
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
   onSubmitMessage,
+  onSubmitOption,
   onResume,
   onPreviousPendingQuestion,
   onInterrupt,
@@ -356,6 +368,35 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const alternateAction = alternateComposerDispatchAction(followUpBehavior);
   const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
   const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
+  const [tooltipOpen, setTooltipOpen] = useState(false);
+
+  const showResumeForMenu = canResume && !hasSendableContent && !isEditingQueuedMessage;
+  const isOfflineQueueForMenu = isOffline && !showResumeForMenu && !isEditingQueuedMessage;
+  const isMessageSendDisabledForMenu =
+    (!canOperateThread && !isOfflineQueueForMenu) || sendDisabledReason !== null;
+  const isSendActionDisabled =
+    isSendBusy ||
+    isSendHeld ||
+    isMessageSendDisabledForMenu ||
+    isEnvironmentUnavailable ||
+    (!hasSendableContent && !showResumeForMenu);
+  const sendOptions =
+    pendingAction !== null || showResumeForMenu
+      ? []
+      : resolveComposerSendOptions({
+          editingQueuedMessage: isEditingQueuedMessage,
+          running: isRunning && !isOfflineQueueForMenu,
+          canSteer: canSteer && !isOfflineQueueForMenu,
+          followUpBehavior,
+          isMailboxMode,
+          isMailboxAdvanceEligible,
+          deliveryDeferred: isOfflineQueueForMenu,
+        });
+  const sendMenu = useComposerSendOptionsPopover({
+    options: sendOptions,
+    disabled: isSendActionDisabled,
+    onSelectOption: onSubmitOption,
+  });
 
   const renderStopGenerationButton = (insidePendingAction: boolean) => (
     <StopGenerationButton
@@ -456,7 +497,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     );
   }
 
-  const showResume = canResume && !hasSendableContent && !isEditingQueuedMessage;
+  const showResume = showResumeForMenu;
+  const isOfflineQueueAction = isOfflineQueueForMenu;
 
   const compactTokens =
     compactBeforeSendTokens !== null && !showResume && !isEditingQueuedMessage
@@ -468,13 +510,15 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     ? gt`Resume thread`
     : isEditingQueuedMessage
       ? gt`Update queued message`
-      : compactsBeforeSend
-        ? gt`Compact and send`
-        : isQueuing
-          ? gt`Queue message`
-          : isRunning
-            ? gt`Steer message`
-            : gt`Submit message`;
+      : isOfflineQueueAction
+        ? gt`Queue message`
+        : compactsBeforeSend
+          ? gt`Compact and send`
+          : isQueuing
+            ? gt`Queue message`
+            : isRunning
+              ? gt`Steer message`
+              : gt`Submit message`;
   const submitStatus = isEnvironmentUnavailable
     ? gt`Environment disconnected`
     : isSendHeld
@@ -498,13 +542,29 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         : gt`Click to queue, ${{ modifier }}-click to steer`;
   const submitTooltip =
     submitStatus ??
-    (compactsBeforeSend
-      ? gt`Summarize ${{ tokens: compactTokens }} tokens of history, then send`
-      : isRunning && !isEditingQueuedMessage && canSteer
-        ? dispatchTooltip
-        : submitLabel);
+    (isOfflineQueueAction
+      ? sendOptions.length > 0
+        ? gt`Queue message to send when reconnected (hold or right-click to stay)`
+        : gt`Queue message to send when reconnected`
+      : compactsBeforeSend
+        ? gt`Summarize ${{ tokens: compactTokens }} tokens of history, then send`
+        : isRunning && !isEditingQueuedMessage && canSteer
+          ? dispatchTooltip
+          : isRunning && !isEditingQueuedMessage && sendOptions.length > 0
+            ? gt`Click to queue, hold or right-click to stay`
+            : !showResume && !isEditingQueuedMessage && sendOptions.length > 0
+              ? gt`Click to send, hold or right-click to stay`
+              : submitLabel);
 
   const isBusyOrHeld = isSendBusy || isSendHeld;
+  const attachSendButton = (node: HTMLButtonElement | null) => {
+    sendMenu.attachTrigger(node);
+    const stopModifier = pointer === null ? undefined : watchModifier(node);
+    return () => {
+      stopModifier?.();
+      sendMenu.attachTrigger(null);
+    };
+  };
   const sendButton = (
     <button
       type={showResume ? "button" : "submit"}
@@ -514,13 +574,18 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           ? "bg-transparent text-white enabled:shadow-black/24 enabled:hover:brightness-110 disabled:opacity-64"
           : "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground",
       )}
-      {...pointerFocusProps}
-      ref={pointer === null ? undefined : watchModifier}
+      ref={attachSendButton}
+      onPointerDown={(event) => {
+        if (preserveComposerFocusOnPointerDown) preventPointerFocus(event);
+        sendMenu.handlePointerDown(event);
+      }}
+      onContextMenu={sendMenu.handleContextMenu}
       onPointerEnter={syncPointer}
       onPointerMove={syncPointer}
       onPointerDownCapture={syncPointer}
       onPointerLeave={() => setPointer(null)}
       onClick={(event) => {
+        if (sendMenu.consumeSuppressedClick(event)) return;
         if (stopPhase === "landed") {
           event.preventDefault();
           return;
@@ -528,13 +593,10 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         if (showResume) onResume?.();
         else onSubmitMessage?.(event);
       }}
-      disabled={
-        isBusyOrHeld ||
-        isSendDisabled ||
-        isEnvironmentUnavailable ||
-        (!hasSendableContent && !showResume)
-      }
+      disabled={isSendActionDisabled}
       aria-label={submitStatus ?? submitLabel}
+      aria-haspopup={sendOptions.length > 0 && !isSendActionDisabled ? "menu" : undefined}
+      aria-expanded={sendOptions.length > 0 && !isSendActionDisabled ? sendMenu.isOpen : undefined}
       aria-busy={isBusyOrHeld || undefined}
     >
       {stageBackdropVariant ? (
@@ -548,7 +610,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         <PlayIcon className="size-4 fill-current" aria-hidden="true" />
       ) : isEditingQueuedMessage ? (
         <CheckIcon className="size-4" aria-hidden="true" />
-      ) : isRunning && isQueuing ? (
+      ) : isOfflineQueueAction || (isRunning && isQueuing) ? (
         <ListPlusIcon className="size-4" aria-hidden="true" />
       ) : isRunning ? (
         <CornerUpRightIcon className="size-4" aria-hidden="true" />
@@ -567,10 +629,17 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   );
 
   const submit = (
-    <Tooltip key="submit">
-      <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
-      <TooltipPopup>{submitTooltip}</TooltipPopup>
-    </Tooltip>
+    <>
+      <Tooltip
+        key="submit"
+        open={sendMenu.isOpen ? false : tooltipOpen}
+        onOpenChange={(next) => setTooltipOpen(sendMenu.isOpen ? false : next)}
+      >
+        <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
+        <TooltipPopup>{submitTooltip}</TooltipPopup>
+      </Tooltip>
+      {sendMenu.popover}
+    </>
   );
   if (compactTokens === null || hideCompactToggle) {
     return withStopButton(

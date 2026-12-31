@@ -7,6 +7,7 @@ import {
   composerDraftContentChanged,
   environmentsReadingEveryThread,
   multipleModelSendBlock,
+  shouldAdvanceWebMailboxOnSend,
 } from "./composerSend.logic";
 
 const local = EnvironmentId.make("local");
@@ -124,5 +125,35 @@ describe("environmentsReadingEveryThread", () => {
     expect(readers([localThread, remoteThread], local, [remote])).toEqual([local]);
     expect(readers([localThread, remoteThread], local, [])).toEqual([]);
     expect(readers([localThread, remoteThread], remote, [])).toEqual([]);
+  });
+});
+
+describe("shouldAdvanceWebMailboxOnSend", () => {
+  it("suppresses mailbox auto-advance when stayInThread is true or on drafts/non-mailbox views", () => {
+    expect(
+      shouldAdvanceWebMailboxOnSend({
+        isLocalDraftThread: false,
+        isMailboxMode: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAdvanceWebMailboxOnSend({
+        isLocalDraftThread: false,
+        isMailboxMode: true,
+        stayInThread: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAdvanceWebMailboxOnSend({
+        isLocalDraftThread: true,
+        isMailboxMode: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAdvanceWebMailboxOnSend({
+        isLocalDraftThread: false,
+        isMailboxMode: false,
+      }),
+    ).toBe(false);
   });
 });

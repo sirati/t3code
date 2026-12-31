@@ -51980,5 +51980,116 @@
   "18ff652db1f118e6": "аварийный эскалация резерв воркеры уровень ninfer локальный gpu-switch подтверждение таймаут watchdog",
   "fef6938f750c30ea": "Таймаут подтверждения по умолчанию",
   "830ab6cc03ab5b73": "аварийный эскалация подтверждение таймаут секунды ожидание",
-  "20d815b79a618573": "аварийный локальный ninfer gpu switch unix сокет путь хоста"
+  "20d815b79a618573": "аварийный локальный ninfer gpu switch unix сокет путь хоста",
+  "2a8a775041a05483": "Отметить прочитанным",
+  "d49a2e7210b8429e": "Архивировать",
+  "c73be180f3bace8b": "Снять непрочитанность и перейти к следующему",
+  "1f0b08d6ac09f34b": "Переместить в Разобранные и открыть следующий",
+  "9d821019ba05628a": "Переместить тред в Архив",
+  "19b0245b68244222": "Отправить и остаться",
+  "106be1e8dc6f2be8": "Скорректировать",
+  "f79e35cb72c72980": "В очередь",
+  "4e547d88a6943666": "Скорректировать и остаться",
+  "3892b78a33dc17be": "В очередь и остаться",
+  "6ac4ef82b6df98b0": "Остаться в этом треде",
+  "6522a7e905640488": "Прервать то, что делает агент",
+  "3b22f02b2bbd49c2": "Выполнить после текущего хода",
+  "a1685e390392d6f7": "Прервать ход и остаться в этом треде",
+  "fff9c5eb5c0b609f": "Выполнить после хода и остаться в этом треде",
+  "147a50b2778554ae": "Поставить сообщение в очередь до восстановления связи (удерживайте или нажмите ПКМ, чтобы остаться)",
+  "a5a19716496bf3da": "Queue message to send when reconnected",
+  "c7966a3efa2fc496": "Нажмите, чтобы поставить в очередь; удерживайте или нажмите ПКМ, чтобы остаться",
+  "37296df8942cd4c2": "Нажмите, чтобы отправить; удерживайте или нажмите ПКМ, чтобы остаться",
+  "9825a90e67d78363": "Параметры отправки",
+  "0f7d8be53e7854c4": "Edit queued message text",
+  "f34bcbd9ff127736": "Save edited queued message",
+  "cb2387e344a9be67": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          [
+            "count"
+          ],
+          " offline queued message"
+        ],
+        "other": [
+          [
+            "count"
+          ],
+          " offline queued messages"
+        ]
+      }
+    ]
+  ],
+  "0600c3a3ae14b31d": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          [
+            "count"
+          ],
+          " message queued"
+        ],
+        "other": [
+          [
+            "count"
+          ],
+          " messages queued"
+        ]
+      }
+    ]
+  ],
+  "9f460469a5525a45": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          [
+            "count"
+          ],
+          " message waiting for connection"
+        ],
+        "other": [
+          [
+            "count"
+          ],
+          " messages waiting for connection"
+        ]
+      }
+    ]
+  ],
+  "f53ee192998e7c8c": "Paused while reordering so messages at or after the dragged position cannot send out of order.",
+  "ef35cde9b131f305": "Paused while editing so messages at or after the edited message cannot send until editing finishes.",
+  "8799ea283638dea3": [
+    "Queued message ",
+    [
+      "position"
+    ],
+    " of ",
+    [
+      "total"
+    ]
+  ],
+  "bdfb316219f1fdff": "Edit message",
+  "c868b348e6b2f4b0": "Remove from queue",
+  "a2c99caeb880ff0f": "Message cannot be empty. Remove it or cancel editing.",
+  "99e7972964805ccd": "Sending",
+  "fe87b3e2239c8a9e": "Waiting to reconnect",
+  "793237714552b486": "Waiting for connection",
+  "4daf5c5d03e6ca77": "Editing",
+  "3c6c746fd9d96b14": "Queued",
+  "bec18abc89b230b6": "Paused while reordering",
+  "c55a0ed9c725e293": "Paused while editing",
+  "5f8b5e213801fb0f": "Send paused",
+  "1d88a3154ac0a014": "Failed to upload attachments.",
+  "7add5408f30060a7": "Failed to send queued message.",
+  "b9947e139b9eb51c": "Send failed",
+  "d417a555712fbcd8": "Retry sending queued message",
+  "a526b46a7936ac88": "Drag to reorder queued message",
+  "532be2b293453f94": "Drag to reorder"
 }

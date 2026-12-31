@@ -7704,7 +7704,11 @@ describe("OrchestratorMcpService thread stop", () => {
           assert.equal(untouchedTarget.runs.length, targetBeforeFork.runs.length);
           assert.equal(untouchedTarget.messages.length, targetBeforeFork.messages.length);
 
-          // Implicit job forks remain readable directly by thread id.
+          // Implicit job forks attach as subagents and are excluded from conversation childForks.
+          const targetRead = yield* service.readThread(senderScope, { threadId: targetThreadId });
+          assert.isFalse(
+            targetRead.childForks?.some((fork) => fork.threadId === noopForkId) ?? false,
+          );
           const directForkRead = yield* service.readThread(senderScope, { threadId: noopForkId });
           assert.equal(directForkRead.thread.threadId, noopForkId);
 

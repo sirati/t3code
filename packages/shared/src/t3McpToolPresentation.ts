@@ -430,6 +430,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_thread_configure: tool(["Use", "Using", "Used", "thread model settings"], "thread-configure"),
   t3_thread_transfer: tool(["Use", "Using", "Used", "thread transfers"], "thread-fork"),
   t3_thread_fork: tool(["Fork", "Forking", "Requested a fork of", "this thread"], "thread-fork"),
+  t3_thread_fork_self: tool(
+    ["Fork", "Forking", "Requested a self-fork of", "this thread"],
+    "thread-fork",
+  ),
   t3_thread_merge_back: tool(
     ["Merge", "Merging", "Requested a merge of", "thread context"],
     "thread-merge",
@@ -491,6 +495,15 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_reminder_message_human: tool(
     ["Post", "Posting", "Posted", "reminder update to chat"],
     "send-to-user",
+  ),
+  t3_verifier_done: tool(["Confirm", "Confirming", "Confirmed", "turn completion"], "thread-read"),
+  t3_verifier_update_task_list: tool(
+    ["Update", "Updating", "Updated", "parent thread task list"],
+    "thread-update",
+  ),
+  t3_verifier_message_parent: tool(
+    ["Send", "Sending", "Sent", "follow-up to parent thread"],
+    "thread-send",
   ),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),

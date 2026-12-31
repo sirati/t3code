@@ -1,6 +1,6 @@
 import type { MailboxMessageId } from "@t3tools/contracts/agentCity";
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, RunId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2LinkedSender,
   OrchestrationV2ThreadReference,
@@ -205,6 +205,13 @@ export interface McpInvocationScope {
         readonly ownerThreadId?: ThreadId | undefined;
       }
     | undefined;
+  /** Set when the calling thread is an active forked turn-completion verifier subthread. */
+  readonly turnCompletionVerifier?:
+    | {
+        readonly parentThreadId: ThreadId;
+        readonly parentRunId: RunId;
+      }
+    | undefined;
 }
 
 /** The thread whose agent is calling: one here, or a linked environment's calling through its link. */
@@ -280,6 +287,13 @@ export const postboxTriageOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread !== undefined && scope.postboxTriage !== undefined;
+};
+
+/** `McpSchema.EnabledWhen` for tools only a forked turn-completion verifier subthread sees. */
+export const turnCompletionVerifierOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.turnCompletionVerifier !== undefined;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

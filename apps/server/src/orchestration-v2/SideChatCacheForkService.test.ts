@@ -16,6 +16,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { TURN_COMPLETION_VERIFIER_THREAD_ID_PREFIX } from "@t3tools/contracts/turnCompletionVerifier";
 import {
   ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT,
   ANTIGRAVITY_YIELD_TO_FORK_PROMPT,
@@ -82,7 +83,6 @@ class TestDispatchFailure extends Schema.TaggedError<TestDispatchFailure>()("Tes
 
 const NOW = DateTime.makeUnsafe("2026-12-23T10:30:00.000Z");
 const PROJECT_ID = ProjectId.make("project:unified-cache-fork-test");
-const TURN_COMPLETION_VERIFIER_THREAD_ID_PREFIX = "t3-verifier:";
 
 const ANTIGRAVITY_FORK_CAPABILITIES: OrchestrationV2ProviderCapabilities = {
   ...AntigravityProviderCapabilities,

@@ -261,6 +261,16 @@ describe("reconcileForkMigrations", () => {
             yield* applyForkSchemaAndHistory([177, 178, 179, 180, 181, 182, 183, 184, 185]);
 
             yield* sql`
+              INSERT INTO orchestration_v2_projection_threads (
+                thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+                active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+              ) VALUES (
+                'thread-ws-1', 'proj-1', 'Workspace Thread', 'codex', 'full-access', 'default',
+                NULL, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', NULL, NULL,
+                '{"id":"thread-ws-1","lineage":{"rootThreadId":"thread-ws-1","parentThreadId":null,"relationshipToParent":null}}'
+              )
+            `;
+            yield* sql`
               INSERT INTO thread_workspace_state (
                 thread_id, workspace_id, seen_at, last_sent_at, settled_at,
                 archived_at, pinned_at, group_json, sent_from_workspace_id

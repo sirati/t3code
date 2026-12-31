@@ -19461,8 +19461,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const resumingFailure = resumingProviderErrorRetry || resumingLimitedFailure;
         if (task.result !== null && !resumingFailure) return;
         const needsRetract =
-          resumingFailure &&
-          (task.completionDelivery?.state === "claimed" || task.result !== null);
+          resumingFailure && (task.completionDelivery?.state === "claimed" || task.result !== null);
         if (
           task.status === status &&
           task.usageLimit == null &&

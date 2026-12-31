@@ -325,6 +325,7 @@ import { withPrioritySocketWriter } from "./socketWriteScheduler.ts";
 import {
   CurrentClientLinkProfile,
   makeThreadSnapshotLoader,
+  resolveHostEnvironmentId,
   withCompactThreadSnapshotPolicy,
 } from "./wsLinkProfile.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
@@ -1712,20 +1713,19 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ...(preloadAdapter === undefined ? {} : { preloadAdapter }),
       ...(projectPostboxVanilla || decorateVanillaAgentSender
         ? {
-            transformProjection: (projection) =>
-              Effect.gen(function* () {
-                const postboxNormalized = projectPostboxVanilla
-                  ? PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
-                      projection,
-                      yield* loadPostboxBaseThreadsMap(agentCityOption, true),
-                    )
-                  : projection;
-                return yield* decorateProjectionForVanillaAgentSenderIfNeeded(postboxNormalized, {
-                  enabled: decorateVanillaAgentSender,
-                  hostEnvironmentId,
-                  getThreadShell: threadManagement.getThreadShell,
-                });
-              }),
+            transformProjection: Effect.fn("ws.transformProjection")(function* (projection) {
+              const postboxNormalized = projectPostboxVanilla
+                ? PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
+                    projection,
+                    yield* loadPostboxBaseThreadsMap(agentCityOption, true),
+                  )
+                : projection;
+              return yield* decorateProjectionForVanillaAgentSenderIfNeeded(postboxNormalized, {
+                enabled: decorateVanillaAgentSender,
+                hostEnvironmentId,
+                getThreadShell: threadManagement.getThreadShell,
+              });
+            }),
           }
         : {}),
     });

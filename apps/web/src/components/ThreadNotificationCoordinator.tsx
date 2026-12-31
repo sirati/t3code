@@ -186,28 +186,12 @@ export function startThreadNotifications(
   let queuedNonUrgentSequence = 0;
   let excludedEnvironmentIds: ReadonlySet<EnvironmentId> = new Set();
   let scopedProjectKeys: ReadonlySet<string> | null = null;
-  let messagesResolver: MessageResolver = mSource;
-  let disposed = false;
-  void getMessages().then((resolved) => {
-    if (!disposed) {
-      messagesResolver = resolved;
-    }
-  });
   const inSidebarScope = (
     environmentId: EnvironmentId,
     thread: Pick<EnvironmentThreadShell, "projectId">,
   ) =>
     !excludedEnvironmentIds.has(environmentId) &&
     (scopedProjectKeys === null || scopedProjectKeys.has(`${environmentId}:${thread.projectId}`));
-
-  const openThread = (environmentId: EnvironmentId, threadId: ThreadId) => {
-    const threadRef = { environmentId, threadId };
-    if (revealThreadPopout(threadRef)) return;
-    void router.navigate({
-      to: "/$environmentId/$threadId",
-      params: { environmentId, threadId },
-    });
-  };
 
   const activeThread = () =>
     (router.state.matches.at(-1)?.params ?? {}) as {

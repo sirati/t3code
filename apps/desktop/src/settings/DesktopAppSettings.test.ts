@@ -26,6 +26,7 @@ const DesktopSettingsPatch = Schema.Struct({
     ),
   ),
   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
+  mainWindowFullScreen: Schema.optionalKey(Schema.Boolean),
   serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
@@ -255,6 +256,7 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          mainWindowFullScreen: false,
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
@@ -285,6 +287,7 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          mainWindowFullScreen: false,
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
@@ -374,6 +377,53 @@ describe("DesktopSettings", () => {
         const diskReload = yield* settings.load;
         assert.equal(diskReload.wslBackendEnabled, true);
         assert.equal(diskReload.wslOnly, true);
+      }),
+    ),
+  );
+
+  it.effect("round-trips mainWindowFullScreen and keeps legacy files backward-compatible", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const bounds = { x: 100, y: 120, width: 1280, height: 840 };
+
+        yield* writeSettingsPatch({
+          mainWindowBounds: bounds,
+          mainWindowMaximized: true,
+        });
+        const legacy = yield* settings.load;
+        assert.isFalse(legacy.mainWindowFullScreen);
+        assert.isTrue(legacy.mainWindowMaximized);
+
+        const enterFullScreen = yield* settings.setMainWindowBounds(bounds, false, true);
+        assert.isTrue(enterFullScreen.changed);
+        assert.isTrue(enterFullScreen.settings.mainWindowFullScreen);
+        assert.isFalse(enterFullScreen.settings.mainWindowMaximized);
+
+        const persisted = yield* decodeDesktopSettingsPatch(
+          yield* fileSystem.readFileString(environment.desktopSettingsPath),
+        );
+        assert.deepEqual(persisted, {
+          mainWindowBounds: bounds,
+          mainWindowFullScreen: true,
+        } satisfies typeof DesktopSettingsPatch.Type);
+
+        const reloaded = yield* settings.load;
+        assert.isTrue(reloaded.mainWindowFullScreen);
+
+        const unchanged = yield* settings.setMainWindowBounds(bounds, false, true);
+        assert.isFalse(unchanged.changed);
+
+        const leaveFullScreen = yield* settings.setMainWindowBounds(bounds, false, false);
+        assert.isTrue(leaveFullScreen.changed);
+        assert.isFalse(leaveFullScreen.settings.mainWindowFullScreen);
+
+        const afterLeave = yield* decodeDesktopSettingsPatch(
+          yield* fileSystem.readFileString(environment.desktopSettingsPath),
+        );
+        assert.isUndefined(afterLeave.mainWindowFullScreen);
       }),
     ),
   );

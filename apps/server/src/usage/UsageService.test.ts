@@ -4329,4 +4329,45 @@ describe("UsageService", () => {
       );
     }),
   );
+
+  it.effect(
+    "evicts idle raw scan cache after idleEvictMs while preserving fast provisional/maxStale reads and exact reloads",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T15:00:00Z"));
+        const { transcript, home, settings } = yield* setup;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(transcript, claudeLine(1, 5) + claudeLine(2, 7)),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const initial = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(initial), 12);
+          yield* service.awaitPersisted;
+
+          // Advance past idleEvictMs so raw fileCache entries are evicted from memory.
+          yield* TestClock.adjust("2 seconds");
+
+          // maxStaleMs answers straight from summaryCache without reloading raw caches.
+          const stale = yield* service.readSummary({ ...WINDOW, maxStaleMs: 60_000 });
+          assert.strictEqual(stale.revision, initial.revision);
+          assert.deepStrictEqual(stale.buckets, initial.buckets);
+
+          // Provisional read answers immediately from persistedSummaries even while evicted.
+          const provisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(provisional.revision, initial.revision);
+          assert.strictEqual(totalOutputTokens(provisional), 12);
+
+          // Fresh exact read reloads cleanly and detects newly appended usage on disk.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 8)));
+          const afterAppend = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(afterAppend), 20);
+          assert.notStrictEqual(afterAppend.revision, initial.revision);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(layerService({ prefix: "usage-service-idle-evict", home, settings })),
+          Effect.provideService(UsageService.UsageCacheConfig, { idleEvictMs: 1_000 }),
+        );
+      }),
+  );
 });

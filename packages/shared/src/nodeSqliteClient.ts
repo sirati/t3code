@@ -962,11 +962,11 @@ const makeReader = Effect.fnUntraced(function* (
 
 // A checkpoint copies WAL pages into the database and syncs it. On the writer's thread every
 // write would wait for that sync, so a second connection checkpoints beside the writes.
-const CHECKPOINT_FRAMES = 4_000;
+const CHECKPOINT_FRAMES = 16_384;
 // Under synchronous=NORMAL, app crashes lose nothing (WAL stays in the OS page cache), while
 // power loss or a kernel panic can roll back commits since the last completed checkpoint without
-// corruption. This targets a 30 s sync attempt; a pinned reader can delay sync indefinitely.
-const CHECKPOINT_MAX_AGE_MS = 30_000;
+// corruption. This targets a 180 s sync attempt; a pinned reader can delay sync indefinitely.
+const CHECKPOINT_MAX_AGE_MS = 180_000;
 const CHECKPOINT_NOTIFY_MS = 50;
 // If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
 // Sized well above CHECKPOINT_FRAMES because PASSIVE runs during active writes leave a tail that
@@ -985,8 +985,10 @@ const check = (force) => {
   if (db === undefined) {
     db = new DatabaseSync(workerData.filename);
     db.exec("PRAGMA busy_timeout = 5000;");
-    // macOS requires F_FULLFSYNC to flush the drive cache.
-    db.exec("PRAGMA checkpoint_fullfsync = ON;");
+    if (workerData.fullFsync) {
+      // macOS requires F_FULLFSYNC to flush the drive cache.
+      db.exec("PRAGMA checkpoint_fullfsync = ON;");
+    }
     frames = db.prepare("PRAGMA wal_checkpoint(NOOP)");
     passive = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
   }
@@ -1043,6 +1045,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     yield* warn(`SQLite ${version} has no NOOP checkpoint`);
     return undefined;
   }
+  const fullFsync = (yield* HostProcess.Platform) === "darwin";
   const started = Result.try(
     () =>
       new NodeWorkerThreads.Worker(checkpointWorkerSource, {
@@ -1051,6 +1054,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
           filename,
           frames: CHECKPOINT_FRAMES,
           maxAgeMs: CHECKPOINT_MAX_AGE_MS,
+          fullFsync,
         },
       }),
   );

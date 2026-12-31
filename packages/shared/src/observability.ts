@@ -19,7 +19,12 @@ import * as OtlpTracer from "effect/observability/OtlpTracer";
 import * as OtlpSerialization from "effect/observability/OtlpSerialization";
 
 import { makeAsyncRotatingFileSink } from "./logging.ts";
-import { keepRoutineSample, ROUTINE_ATTRIBUTE, SLOW_ROUTINE_SPAN_NANOS } from "./routineSpan.ts";
+import {
+  keepRoutineSample,
+  ROUTINE_ATTRIBUTE,
+  ROUTINE_SPAN_NAMES,
+  SLOW_ROUTINE_SPAN_NANOS,
+} from "./routineSpan.ts";
 
 export const OtlpProtocol = Schema.Literals(["http/json", "http/protobuf"]);
 export type OtlpProtocol = typeof OtlpProtocol.Type;
@@ -688,7 +693,8 @@ class LocalFileSpan implements Tracer.Span {
   private isDroppableRoutine(endTime: bigint, exit: Exit.Exit<unknown, unknown>): boolean {
     return (
       (this.attributes.get("db.system.name") === "sqlite" ||
-        this.attributes.get(ROUTINE_ATTRIBUTE) === true) &&
+        this.attributes.get(ROUTINE_ATTRIBUTE) === true ||
+        ROUTINE_SPAN_NAMES.has(this.name)) &&
       ExitRuntime.isSuccess(exit) &&
       this.events.length === 0 &&
       endTime - this.status.startTime < SLOW_ROUTINE_SPAN_NANOS &&

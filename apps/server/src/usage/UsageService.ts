@@ -112,11 +112,21 @@ const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
 
 // Other file operations of the server queue behind these reads for libuv's four threads.
 const TRANSCRIPT_READ_CONCURRENCY = 2;
-const PERSIST_DEBOUNCE_MS = 2_000;
+const PERSIST_DEBOUNCE_MS = 30_000;
+const IDLE_CACHE_EVICT_MS = 5 * 60_000;
 const SUMMARY_CACHE_CAPACITY = 16;
 const PERSISTED_SUMMARY_LIMIT = 6;
 const SUMMARY_DISK_CACHE_FILE_NAME = "usage-summary-cache-v1.json";
 const FILE_ROLLUP_CONTEXT_LIMIT = 2;
+
+export interface UsageCacheConfigValues {
+  readonly idleEvictMs?: number;
+}
+
+export class UsageCacheConfig extends Context.Reference<UsageCacheConfigValues>(
+  "t3/usage/UsageCacheConfig",
+  { defaultValue: () => ({}) },
+) {}
 
 const transcriptReaders = BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
   driver.usage?.kind === "transcripts" ? [{ driver, reader: driver.usage }] : [],
@@ -238,7 +248,8 @@ const sharedSessionProviders: ReadonlySet<UsageProviderKind> = new Set(
 interface FileMeta {
   readonly minTimestampMs: number;
   readonly maxTimestampMs: number;
-  readonly uniqueDedupeKeys: readonly string[];
+  /** Populated only when tailRecords or internal duplicate keys prevent iterating `entry.records` directly. */
+  readonly uniqueDedupeKeys: readonly string[] | undefined;
   readonly hasDedupeKey: boolean;
   readonly allHaveDedupeKey: boolean;
   readonly hasInternalDuplicateKey: boolean;
@@ -250,6 +261,39 @@ interface FileMeta {
 }
 
 const fileMetaCache = new WeakMap<CachedFile, FileMeta>();
+
+function forEachUniqueDedupeKey(
+  entry: CachedFile,
+  meta: FileMeta,
+  visit: (key: string) => void,
+): void {
+  if (!meta.hasDedupeKey) return;
+  if (meta.uniqueDedupeKeys !== undefined) {
+    for (const key of meta.uniqueDedupeKeys) visit(key);
+    return;
+  }
+  for (const record of entry.records) {
+    if (record.dedupeKey !== null) visit(record.dedupeKey);
+  }
+}
+
+function someUniqueDedupeKey(
+  entry: CachedFile,
+  meta: FileMeta,
+  predicate: (key: string) => boolean,
+): boolean {
+  if (!meta.hasDedupeKey) return false;
+  if (meta.uniqueDedupeKeys !== undefined) {
+    for (const key of meta.uniqueDedupeKeys) {
+      if (predicate(key)) return true;
+    }
+    return false;
+  }
+  for (const record of entry.records) {
+    if (record.dedupeKey !== null && predicate(record.dedupeKey)) return true;
+  }
+  return false;
+}
 
 function getFileMeta(entry: CachedFile): FileMeta {
   let meta = fileMetaCache.get(entry);
@@ -290,12 +334,12 @@ function getFileMeta(entry: CachedFile): FileMeta {
   };
   visit(entry.records);
   visit(entry.tailRecords);
-  const uniqueDedupeKeys = [...dedupeKeys];
+  const needsKeyArray = entry.tailRecords.length > 0 || hasInternalDuplicateKey;
   meta = {
     minTimestampMs,
     maxTimestampMs,
-    uniqueDedupeKeys,
-    hasDedupeKey: uniqueDedupeKeys.length > 0,
+    uniqueDedupeKeys: needsKeyArray ? [...dedupeKeys] : undefined,
+    hasDedupeKey: dedupeKeys.size > 0,
     allHaveDedupeKey,
     hasInternalDuplicateKey,
     hasUnresolvedTier,
@@ -427,6 +471,8 @@ export const make = Effect.gen(function* () {
     });
   const hostname = yield* HostProcess.Hostname;
   const readerContext = yield* Effect.context<BuiltInUsageReadersEnv>();
+  const cacheConfig = yield* UsageCacheConfig;
+  const idleEvictMs = cacheConfig.idleEvictMs ?? IDLE_CACHE_EVICT_MS;
 
   const fileCache: ScanCache = new Map();
   let fileCacheVersion = 0;
@@ -438,11 +484,12 @@ export const make = Effect.gen(function* () {
   // Each window, time zone and filter has its own scan, and every one of them would reopen the
   // transcripts that agents are still writing. Scans take turns reading a directory instead.
   const scanLock = yield* Semaphore.make(1);
+  const loadLock = yield* Semaphore.make(1);
 
   const removeDedupeCounts = (entry: CachedFile) => {
-    for (const key of getFileMeta(entry).uniqueDedupeKeys) {
+    forEachUniqueDedupeKey(entry, getFileMeta(entry), (key) => {
       const count = dedupeKeyCounts.get(key);
-      if (count === undefined) continue;
+      if (count === undefined) return;
       if (count <= 1) {
         dedupeKeyCounts.delete(key);
         claudeRecords.delete(key);
@@ -450,16 +497,16 @@ export const make = Effect.gen(function* () {
         dedupeKeyCounts.set(key, count - 1);
         if (count === 2) dedupeCollisionVersion += 1;
       }
-    }
+    });
   };
   const addDedupeCounts = (entry: CachedFile) => {
-    for (const key of getFileMeta(entry).uniqueDedupeKeys) {
+    forEachUniqueDedupeKey(entry, getFileMeta(entry), (key) => {
       const next = (dedupeKeyCounts.get(key) ?? 0) + 1;
       dedupeKeyCounts.set(key, next);
       if (next === 2) dedupeCollisionVersion += 1;
-    }
+    });
   };
-  const setFileCache = (filePath: string, entry: CachedFile) => {
+  const setFileCache = (filePath: string, entry: CachedFile, bumpVersion = true) => {
     const previous = fileCache.get(filePath);
     if (previous !== undefined) {
       removeDedupeCounts(previous);
@@ -487,7 +534,7 @@ export const make = Effect.gen(function* () {
     }
     addDedupeCounts(entry);
     fileCache.set(filePath, entry);
-    fileCacheVersion += 1;
+    if (bumpVersion) fileCacheVersion += 1;
     if (scanCacheLoaded) scanCacheChangedSinceBoot = true;
   };
   const deleteFileCache = (filePath: string): boolean => {
@@ -504,13 +551,7 @@ export const make = Effect.gen(function* () {
     const meta = getFileMeta(entry);
     if (meta.hasUnresolvedTier || meta.hasInternalDuplicateKey) return false;
     if (meta.isolatedAtCollisionVersion === dedupeCollisionVersion) return meta.isolated;
-    let isolated = true;
-    for (const key of meta.uniqueDedupeKeys) {
-      if (dedupeKeyCounts.get(key) !== 1) {
-        isolated = false;
-        break;
-      }
-    }
+    const isolated = !someUniqueDedupeKey(entry, meta, (key) => dedupeKeyCounts.get(key) !== 1);
     meta.isolated = isolated;
     meta.isolatedAtCollisionVersion = dedupeCollisionVersion;
     return isolated;
@@ -1030,10 +1071,14 @@ export const make = Effect.gen(function* () {
 
   let base: ReturnType<typeof scanCacheBase> | undefined;
   let scanCacheLoaded = false;
+  let evictedFingerprint: string | undefined;
   const unmergedLegacyPaths = new Set<string>();
-  // Share first loads so concurrent readers cannot scan against a still-empty cache.
-  const ensureScanCacheLoaded = yield* Effect.cached(
+  let inFlightPersists = 0;
+  let idleEvictFiber: Fiber.Fiber<void> | undefined;
+  // Share loads so concurrent readers cannot scan against a still-empty cache; supports reload after idle eviction.
+  const ensureScanCacheLoaded = loadLock.withPermit(
     Effect.gen(function* () {
+      if (scanCacheLoaded) return;
       const readDocument = (filePath: string) =>
         fileSystem.readFileString(filePath).pipe(
           Effect.flatMap((raw) => decodeScanCacheFile(raw)),
@@ -1109,8 +1154,23 @@ export const make = Effect.gen(function* () {
           cacheDirty = true;
         }
       }
-      for (const [path, entry] of decoded) setFileCache(path, entry);
+      const reloadedFingerprint =
+        evictedFingerprint !== undefined ? yield* summaryFingerprint : undefined;
+      const unchangedReload =
+        evictedFingerprint !== undefined &&
+        current &&
+        !cacheDirty &&
+        reloadedFingerprint === evictedFingerprint;
+      for (const [path, entry] of decoded) setFileCache(path, entry, false);
+      if (!unchangedReload) {
+        if (decoded.size > 0 || evictedFingerprint !== undefined) fileCacheVersion += 1;
+        if (evictedFingerprint !== undefined) {
+          summaryCache.clear();
+          scanCacheChangedSinceBoot = true;
+        }
+      }
       if (current && !cacheDirty) persistedFileCacheVersion = fileCacheVersion;
+      evictedFingerprint = undefined;
       scanCacheLoaded = true;
       const sources = decodeCachedSources(document);
       if (Option.isSome(sources)) {
@@ -1122,6 +1182,7 @@ export const make = Effect.gen(function* () {
             coveredSince.set(key, since);
         }
       }
+      yield* scheduleIdleEvict;
     }),
   );
 
@@ -1383,6 +1444,11 @@ export const make = Effect.gen(function* () {
           };
           yield* encodePersistedSummaryCache(payload).pipe(
             Effect.flatMap((contents) => writeCacheFile(summaryCachePath, contents)),
+            Effect.andThen(
+              Effect.sync(() => {
+                persistedFingerprint = fingerprint;
+              }),
+            ),
             Effect.catchCause(() =>
               Effect.sync(() => {
                 summaryCacheDirty = true;
@@ -1396,14 +1462,110 @@ export const make = Effect.gen(function* () {
 
   let persistDebounceFiber: Fiber.Fiber<void> | undefined;
   const pendingPersists = new Set<Fiber.Fiber<void>>();
-  const trackPersist = (effect: Effect.Effect<void>) =>
-    Effect.forkDetach(effect).pipe(
+  const inflightScans = new Map<string, Deferred.Deferred<UsageSummary, UsageReadError>>();
+
+  const cancelIdleEvict = Effect.suspend(() => {
+    const waiting = idleEvictFiber;
+    idleEvictFiber = undefined;
+    return waiting !== undefined ? Fiber.interrupt(waiting) : Effect.void;
+  });
+
+  const evictScanCacheIfIdle = scanLock.withPermit(
+    persistLock.withPermit(
+      loadLock.withPermit(
+        Effect.gen(function* () {
+          if (
+            !scanCacheLoaded ||
+            fileCache.size === 0 ||
+            inflightScans.size > 0 ||
+            inFlightPersists > 0 ||
+            cacheDirty ||
+            summaryCacheDirty ||
+            persistDebounceFiber !== undefined ||
+            persistedFileCacheVersion !== fileCacheVersion
+          ) {
+            return;
+          }
+          const fp = yield* summaryFingerprint;
+          if (
+            fp === undefined ||
+            !scanCacheLoaded ||
+            fileCache.size === 0 ||
+            inflightScans.size > 0 ||
+            inFlightPersists > 0 ||
+            cacheDirty ||
+            summaryCacheDirty ||
+            persistDebounceFiber !== undefined ||
+            persistedFileCacheVersion !== fileCacheVersion
+          ) {
+            return;
+          }
+          evictedFingerprint = fp;
+          fileCache.clear();
+          dedupeKeyCounts.clear();
+          claudeRecords.clear();
+          base = undefined;
+          scanCacheLoaded = false;
+        }),
+      ),
+    ),
+  );
+
+  const scheduleIdleEvict: Effect.Effect<void> = Effect.suspend(() => {
+    if (
+      idleEvictMs <= 0 ||
+      !scanCacheLoaded ||
+      fileCache.size === 0 ||
+      inflightScans.size > 0 ||
+      inFlightPersists > 0 ||
+      cacheDirty ||
+      summaryCacheDirty ||
+      persistDebounceFiber !== undefined ||
+      persistedFileCacheVersion !== fileCacheVersion
+    ) {
+      return Effect.void;
+    }
+    return cancelIdleEvict.pipe(
+      Effect.andThen(
+        Effect.forkIn(
+          Effect.sleep(Duration.millis(idleEvictMs)).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                idleEvictFiber = undefined;
+              }),
+            ),
+            Effect.andThen(evictScanCacheIfIdle),
+            Effect.asVoid,
+          ),
+          serviceScope,
+        ),
+      ),
       Effect.map((fiber) => {
-        pendingPersists.add(fiber);
-        fiber.addObserver(() => pendingPersists.delete(fiber));
-        return fiber;
+        idleEvictFiber = fiber;
       }),
     );
+  });
+
+  const trackPersist = (effect: Effect.Effect<void>) =>
+    Effect.suspend(() => {
+      inFlightPersists += 1;
+      return Effect.forkDetach(
+        cancelIdleEvict.pipe(
+          Effect.andThen(effect),
+          Effect.ensuring(
+            Effect.sync(() => {
+              inFlightPersists -= 1;
+            }).pipe(Effect.andThen(scheduleIdleEvict)),
+          ),
+        ),
+      ).pipe(
+        Effect.map((fiber) => {
+          pendingPersists.add(fiber);
+          fiber.addObserver(() => pendingPersists.delete(fiber));
+          return fiber;
+        }),
+      );
+    });
   const schedulePersist = Effect.suspend(() => {
     if ((!cacheDirty && !summaryCacheDirty) || persistDebounceFiber !== undefined)
       return Effect.void;
@@ -1998,6 +2160,7 @@ export const make = Effect.gen(function* () {
           });
           if (markedRefreshing) {
             yield* Effect.all([ensureScanCacheLoaded, loadSavedRates], { concurrency: 2 }).pipe(
+              Effect.andThen(scheduleIdleEvict),
               Effect.forkIn(serviceScope),
             );
             const finishedAtMs = yield* Clock.currentTimeMillis;
@@ -2016,20 +2179,26 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    yield* ensureScanCacheLoaded;
     const maxStaleMs = provisional ? undefined : input.maxStaleMs;
     if (maxStaleMs !== undefined && maxStaleMs > 0) {
       yield* loadSavedRates;
       const cachedSummary = summaryCache.get(
         summaryCacheKey(input, settings, ratesVersion, fileCacheVersion),
       );
-      if (cachedSummary !== undefined && startedAtMs - cachedSummary.scannedAtMs <= maxStaleMs) {
+      if (
+        cachedSummary !== undefined &&
+        startedAtMs - cachedSummary.scannedAtMs <= maxStaleMs &&
+        (scanCacheLoaded ||
+          (evictedFingerprint !== undefined && evictedFingerprint === (yield* summaryFingerprint)))
+      ) {
         return {
           summary: { ...cachedSummary.summary, scanDurationMs: 0 },
           fromMemory: false,
         };
       }
     }
+
+    yield* ensureScanCacheLoaded;
 
     const windowStartMs =
       (hourlyWindow?.sinceTimeMs ?? DateTime.toEpochMillis(windowStart.value)) - MTIME_SLACK_MS;
@@ -2467,7 +2636,9 @@ export const make = Effect.gen(function* () {
           isIsolatedCachedFile(cached) &&
           !duplicateCachedFiles.has(cached) &&
           (externalCollisions.size === 0 ||
-            !getFileMeta(cached).uniqueDedupeKeys.some((key) => externalCollisions.has(key))) &&
+            !someUniqueDedupeKey(cached, getFileMeta(cached), (key) =>
+              externalCollisions.has(key),
+            )) &&
           !(
             sharedSessionProviders.has(provider) &&
             getFileMeta(cached).sessionIds.some((id) => crossFileSessions.has(id))
@@ -2695,8 +2866,6 @@ export const make = Effect.gen(function* () {
       : summary;
   });
 
-  const inflightScans = new Map<string, Deferred.Deferred<UsageSummary, UsageReadError>>();
-
   const scanKey = (
     input: UsageSummaryInput,
     settings: ServerSettingsValue,
@@ -2735,10 +2904,12 @@ export const make = Effect.gen(function* () {
         inflightScans.set(key, created);
         // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
         // Register writes before releasing waiters, but start writing after delivering their summary.
-        yield* readWindow(input, settings, provisional).pipe(
+        yield* cancelIdleEvict.pipe(
+          Effect.andThen(readWindow(input, settings, provisional)),
           Effect.onExit((exit) =>
             Effect.sync(() => inflightScans.delete(key)).pipe(
               Effect.andThen(Exit.isSuccess(exit) ? schedulePersist : Effect.void),
+              Effect.andThen(scheduleIdleEvict),
               Effect.andThen(Deferred.done(created, exit)),
             ),
           ),

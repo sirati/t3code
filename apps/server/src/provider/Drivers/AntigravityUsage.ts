@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Generates snapshot base IDs without adding a service dependency to the layer.
+import * as NodeCrypto from "node:crypto";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { AntigravitySettings } from "@t3tools/contracts/settings";
 import { UsageReadError } from "@t3tools/contracts/usage";
@@ -25,16 +27,37 @@ import * as Semaphore from "effect/Semaphore";
 
 import { resolveAntigravityInstanceDirectories } from "../antigravityAuthSupport.ts";
 import {
+  ANTIGRAVITY_CACHE_CHANGES_FILE_NAME,
   ANTIGRAVITY_CACHE_FILE_NAME,
   antigravityRateModel,
-  decodeAntigravityUsageCache,
-  encodeAntigravityUsageCache,
+  decodeAntigravityUsageCacheDocument,
+  encodeAntigravityUsageCacheChangeLine,
+  encodeAntigravityUsageCacheChunks,
   makeAntigravityUsageCache,
   readAntigravityUsage,
   readAntigravityUsageFromCache,
+  replayAntigravityUsageCacheChanges,
 } from "./antigravityUsageReader.ts";
 
-const PERSIST_DEBOUNCE_MS = 2_000;
+const PERSIST_DEBOUNCE_MS = 30_000;
+const IDLE_CACHE_EVICT_MS = 5 * 60_000;
+const COMPACT_MAX_RECORDS = 256;
+const COMPACT_MAX_BYTES = 8 * 1024 * 1024;
+const COMPACT_MAX_BASE_RATIO = 0.1;
+const COMPACT_MIN_RATIO_BYTES = 64 * 1024;
+
+export interface AntigravityUsagePersistThresholds {
+  readonly compactMaxRecords?: number;
+  readonly compactMaxBytes?: number;
+  readonly compactMaxBaseRatio?: number;
+  readonly compactMinRatioBytes?: number;
+  readonly idleEvictMs?: number;
+}
+
+export class AntigravityUsagePersistConfig extends Context.Reference<AntigravityUsagePersistThresholds>(
+  "t3/provider/Drivers/AntigravityUsagePersistConfig",
+  { defaultValue: () => ({}) },
+) {}
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
 );
@@ -56,38 +79,240 @@ export class AntigravityUsage extends Context.Service<
 >()("t3/provider/Drivers/AntigravityUsage") {}
 
 const make = Effect.gen(function* () {
+  const serviceScope = yield* Effect.scope;
   const digest = yield* Digest.Digest;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
+  const persistConfig = yield* AntigravityUsagePersistConfig;
+  const compactMaxRecords = persistConfig.compactMaxRecords ?? COMPACT_MAX_RECORDS;
+  const compactMaxBytes = persistConfig.compactMaxBytes ?? COMPACT_MAX_BYTES;
+  const compactMaxBaseRatio = persistConfig.compactMaxBaseRatio ?? COMPACT_MAX_BASE_RATIO;
+  const compactMinRatioBytes = persistConfig.compactMinRatioBytes ?? COMPACT_MIN_RATIO_BYTES;
+  const idleEvictMs = persistConfig.idleEvictMs ?? IDLE_CACHE_EVICT_MS;
   const cache = makeAntigravityUsageCache();
   const cachePath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+  const changesPath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
   const scanLock = yield* Semaphore.make(1);
   const persistLock = yield* Semaphore.make(1);
+  const loadLock = yield* Semaphore.make(1);
 
-  const ensureLoaded = yield* Effect.cached(
-    fileSystem.readFileString(cachePath).pipe(
-      Effect.flatMap((raw) => decodeCacheFile(raw)),
-      Effect.catchCause(() => Effect.succeed(null)),
-      Effect.map((document) => {
-        for (const [canonical, entry] of decodeAntigravityUsageCache(document)) {
-          cache.databases.set(canonical, entry);
-        }
-      }),
+  let loaded = false;
+  let activeScans = 0;
+  let inFlightPersists = 0;
+  let baseExists = false;
+  let baseId: string | undefined;
+  let baseBytes = 0;
+  let journalRecords = 0;
+  let journalBytes = 0;
+  let journalNeedsNewline = false;
+  let journalHasStaleContent = false;
+  let idleEvictFiber: Fiber.Fiber<void> | undefined;
+
+  const cancelIdleEvict = Effect.suspend(() => {
+    const waiting = idleEvictFiber;
+    idleEvictFiber = undefined;
+    return waiting !== undefined ? Fiber.interrupt(waiting) : Effect.void;
+  });
+
+  const evictIfIdle = scanLock.withPermit(
+    persistLock.withPermit(
+      loadLock.withPermit(
+        Effect.sync(() => {
+          if (
+            !loaded ||
+            activeScans > 0 ||
+            inFlightPersists > 0 ||
+            cache.dirty ||
+            cache.changedKeys.size > 0 ||
+            debounceFiber !== undefined
+          ) {
+            return;
+          }
+          cache.databases.clear();
+          cache.resolved = undefined;
+          cache.provisional = undefined;
+          cache.lastScannedAtMs = 0;
+          baseExists = false;
+          baseId = undefined;
+          baseBytes = 0;
+          journalRecords = 0;
+          journalBytes = 0;
+          journalNeedsNewline = false;
+          journalHasStaleContent = false;
+          loaded = false;
+        }),
+      ),
     ),
   );
 
+  const scheduleIdleEvict = Effect.suspend(() => {
+    if (
+      idleEvictMs <= 0 ||
+      !loaded ||
+      activeScans > 0 ||
+      inFlightPersists > 0 ||
+      cache.dirty ||
+      cache.changedKeys.size > 0 ||
+      debounceFiber !== undefined
+    ) {
+      return Effect.void;
+    }
+    return cancelIdleEvict.pipe(
+      Effect.andThen(
+        Effect.forkIn(
+          Effect.sleep(Duration.millis(idleEvictMs)).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                idleEvictFiber = undefined;
+              }),
+            ),
+            Effect.andThen(evictIfIdle),
+            Effect.asVoid,
+          ),
+          serviceScope,
+        ),
+      ),
+      Effect.map((fiber) => {
+        idleEvictFiber = fiber;
+      }),
+    );
+  });
+
+  const ensureLoaded = loadLock.withPermit(
+    Effect.gen(function* () {
+      if (loaded) return;
+      const raw = yield* fileSystem
+        .readFileString(cachePath)
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      if (raw === null) {
+        loaded = true;
+        return;
+      }
+      const document = yield* decodeCacheFile(raw).pipe(
+        Effect.catchCause(() => Effect.succeed(null)),
+      );
+      const decoded = decodeAntigravityUsageCacheDocument(document);
+      if (!decoded.valid) {
+        loaded = true;
+        return;
+      }
+      for (const [canonical, entry] of decoded.databases) {
+        cache.databases.set(canonical, entry);
+      }
+      baseExists = true;
+      baseId = decoded.baseId;
+      baseBytes = Buffer.byteLength(raw);
+
+      const changesRaw = yield* fileSystem
+        .readFileString(changesPath)
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      if (changesRaw === null) {
+        loaded = true;
+        return;
+      }
+      const replay = replayAntigravityUsageCacheChanges(changesRaw, baseId, cache.databases);
+      if (replay.hadBaseMismatch && replay.appliedRecords === 0) {
+        journalHasStaleContent = true;
+        loaded = true;
+        return;
+      }
+      journalRecords = replay.appliedRecords;
+      journalBytes = Buffer.byteLength(changesRaw);
+      journalNeedsNewline = changesRaw.length > 0 && !replay.endsWithNewline;
+      loaded = true;
+    }),
+  );
+
   const persistNow = Effect.gen(function* () {
+    yield* cancelIdleEvict;
     if (!cache.dirty) return;
+    const mutatedKeys = [...cache.changedKeys];
+    cache.changedKeys.clear();
     cache.dirty = false;
-    yield* Effect.sync(() => encodeAntigravityUsageCache(cache)).pipe(
-      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-      Effect.catchCause(() =>
+    const batch = mutatedKeys.map(
+      (canonical) => [canonical, cache.databases.get(canonical)] as const,
+    );
+
+    const restoreOnFailure = () =>
+      Effect.sync(() => {
+        for (const canonical of mutatedKeys) cache.changedKeys.add(canonical);
+        cache.dirty = true;
+      });
+
+    let shouldCompact = !baseExists || batch.length === 0;
+    let chunk = "";
+    let chunkBytes = 0;
+    let nextJournalRecords = 0;
+    let nextJournalBytes = 0;
+
+    if (!shouldCompact) {
+      const lines = batch.map(([canonical, entry]) =>
+        encodeAntigravityUsageCacheChangeLine({ canonical, entry, baseId }),
+      );
+      chunk = `${journalNeedsNewline && !journalHasStaleContent ? "\n" : ""}${lines.join("\n")}\n`;
+      chunkBytes = Buffer.byteLength(chunk);
+      nextJournalRecords = (journalHasStaleContent ? 0 : journalRecords) + lines.length;
+      nextJournalBytes = (journalHasStaleContent ? 0 : journalBytes) + chunkBytes;
+      const ratioThresholdBytes = Math.max(
+        compactMinRatioBytes,
+        Math.floor(baseBytes * compactMaxBaseRatio),
+      );
+      shouldCompact =
+        nextJournalRecords >= compactMaxRecords ||
+        nextJournalBytes >= compactMaxBytes ||
+        (baseBytes > 0 && nextJournalBytes >= ratioThresholdBytes);
+    }
+
+    if (shouldCompact) {
+      const nextBaseId = NodeCrypto.randomUUID();
+      const snapshotEntries = [...cache.databases];
+      let writtenBytes = 0;
+      const contents = (function* () {
+        for (const piece of encodeAntigravityUsageCacheChunks(snapshotEntries, nextBaseId)) {
+          writtenBytes += Buffer.byteLength(piece);
+          yield piece;
+        }
+      })();
+      yield* writeFileStringAtomically({ filePath: cachePath, contents }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.andThen(
+          Effect.sync(() => {
+            baseExists = true;
+            baseId = nextBaseId;
+            baseBytes = writtenBytes;
+            journalRecords = 0;
+            journalBytes = 0;
+            journalNeedsNewline = false;
+            journalHasStaleContent = false;
+          }),
+        ),
+        Effect.andThen(fileSystem.remove(changesPath).pipe(Effect.ignore)),
+        Effect.catchCause(restoreOnFailure),
+      );
+      return;
+    }
+
+    const writeFlag = journalHasStaleContent ? "w" : "a";
+    yield* fileSystem.makeDirectory(path.dirname(changesPath), { recursive: true }).pipe(
+      Effect.andThen(fileSystem.writeFileString(changesPath, chunk, { flag: writeFlag })),
+      Effect.andThen(
         Effect.sync(() => {
-          cache.dirty = true;
+          journalRecords = nextJournalRecords;
+          journalBytes = nextJournalBytes;
+          journalNeedsNewline = false;
+          journalHasStaleContent = false;
         }),
+      ),
+      Effect.catchCause(() =>
+        restoreOnFailure().pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              journalNeedsNewline = true;
+            }),
+          ),
+        ),
       ),
     );
   }).pipe(persistLock.withPermit, Effect.withSpan("AntigravityUsage.persist"));
@@ -96,13 +321,24 @@ const make = Effect.gen(function* () {
   const pendingPersists = new Set<Fiber.Fiber<void>>();
 
   const trackPersist = (effect: Effect.Effect<void>) =>
-    Effect.forkDetach(effect).pipe(
-      Effect.map((fiber) => {
-        pendingPersists.add(fiber);
-        fiber.addObserver(() => pendingPersists.delete(fiber));
-        return fiber;
-      }),
-    );
+    Effect.suspend(() => {
+      inFlightPersists += 1;
+      return Effect.forkDetach(
+        effect.pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              inFlightPersists -= 1;
+            }).pipe(Effect.andThen(scheduleIdleEvict)),
+          ),
+        ),
+      ).pipe(
+        Effect.map((fiber) => {
+          pendingPersists.add(fiber);
+          fiber.addObserver(() => pendingPersists.delete(fiber));
+          return fiber;
+        }),
+      );
+    });
 
   const schedulePersist = Effect.suspend(() => {
     if (!cache.dirty || debounceFiber !== undefined) return Effect.void;
@@ -221,93 +457,105 @@ const make = Effect.gen(function* () {
   }) {
     // No allowed instance means nothing to count, not even T3's own Antigravity profiles.
     if (instances.length === 0) return [];
-    yield* ensureLoaded;
-    const roots: Array<string> = [];
-    for (const instance of instances) roots.push(...(yield* dataRoots(instance.environment)));
-    for (const { instanceId } of instances) {
-      roots.push(path.join(yield* profileDirectory(instanceId), "antigravity-acp"));
-    }
-    const unreadProfiles = new Set<string>();
-    for (const instanceId of unreadInstanceIds)
-      unreadProfiles.add(yield* profileDirectory(instanceId));
-    // Profiles of removed or renamed instances keep their history on disk; keep counting it.
-    const profilesDir = path.join(host.paths.stateDir, "providers", "antigravity");
-    const profiles = yield* fileSystem.readDirectoryEntries(profilesDir).pipe(
-      Effect.map(directoryCandidateNames),
-      Effect.orElseSucceed((): ReadonlyArray<string> => []),
-    );
-    for (const profile of profiles) {
-      const profileDir = path.join(profilesDir, profile);
-      if (!unreadProfiles.has(profileDir)) roots.push(path.join(profileDir, "antigravity-acp"));
-    }
-    const conversationDirs = new Set<string>();
-    for (const root of roots) {
-      const resolvedRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
-      const nested = path.join(resolvedRoot, "conversations");
-      const dir = (yield* fileSystem
-        .exists(nested)
-        .pipe(Effect.catchCause(() => Effect.succeed(false))))
-        ? nested
-        : resolvedRoot;
-      conversationDirs.add(yield* fileSystem.realPath(dir).pipe(Effect.orElseSucceed(() => dir)));
-    }
-    const dirs = [...conversationDirs];
-    const rootsKey = dirs.join("\0");
-
-    if (fromMemory && (cache.resolved?.rootsKey === rootsKey || cache.databases.size > 0)) {
-      const cachedResult = yield* readAntigravityUsageFromCache(dirs, windowStartMs, cache).pipe(
-        Effect.provideService(Path.Path, path),
-      );
-      if (cachedResult.files.some((file) => file.records.length > 0)) {
-        return buildScanned(dirs, cachedResult, true);
+    activeScans += 1;
+    yield* cancelIdleEvict;
+    return yield* Effect.gen(function* () {
+      yield* ensureLoaded;
+      const roots: Array<string> = [];
+      for (const instance of instances) roots.push(...(yield* dataRoots(instance.environment)));
+      for (const { instanceId } of instances) {
+        roots.push(path.join(yield* profileDirectory(instanceId), "antigravity-acp"));
       }
-    }
-
-    const nowMs = yield* Clock.currentTimeMillis;
-    if (
-      maxStaleMs !== undefined &&
-      maxStaleMs > 0 &&
-      cache.resolved?.rootsKey === rootsKey &&
-      cache.lastScannedAtMs > 0 &&
-      nowMs - cache.lastScannedAtMs <= maxStaleMs
-    ) {
-      const cachedResult = yield* readAntigravityUsageFromCache(dirs, windowStartMs, cache).pipe(
-        Effect.provideService(Path.Path, path),
+      const unreadProfiles = new Set<string>();
+      for (const instanceId of unreadInstanceIds)
+        unreadProfiles.add(yield* profileDirectory(instanceId));
+      // Profiles of removed or renamed instances keep their history on disk; keep counting it.
+      const profilesDir = path.join(host.paths.stateDir, "providers", "antigravity");
+      const profiles = yield* fileSystem.readDirectoryEntries(profilesDir).pipe(
+        Effect.map(directoryCandidateNames),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
       );
-      return buildScanned(dirs, cachedResult, false);
-    }
+      for (const profile of profiles) {
+        const profileDir = path.join(profilesDir, profile);
+        if (!unreadProfiles.has(profileDir)) roots.push(path.join(profileDir, "antigravity-acp"));
+      }
+      const conversationDirs = new Set<string>();
+      for (const root of roots) {
+        const resolvedRoot = yield* fileSystem
+          .realPath(root)
+          .pipe(Effect.orElseSucceed(() => root));
+        const nested = path.join(resolvedRoot, "conversations");
+        const dir = (yield* fileSystem
+          .exists(nested)
+          .pipe(Effect.catchCause(() => Effect.succeed(false))))
+          ? nested
+          : resolvedRoot;
+        conversationDirs.add(yield* fileSystem.realPath(dir).pipe(Effect.orElseSucceed(() => dir)));
+      }
+      const dirs = [...conversationDirs];
+      const rootsKey = dirs.join("\0");
 
-    return yield* scanLock.withPermit(
-      Effect.gen(function* () {
-        const insideNowMs = yield* Clock.currentTimeMillis;
-        if (
-          maxStaleMs !== undefined &&
-          maxStaleMs > 0 &&
-          cache.resolved?.rootsKey === rootsKey &&
-          cache.lastScannedAtMs > 0 &&
-          insideNowMs - cache.lastScannedAtMs <= maxStaleMs
-        ) {
-          const cachedResult = yield* readAntigravityUsageFromCache(
+      if (fromMemory && (cache.resolved?.rootsKey === rootsKey || cache.databases.size > 0)) {
+        const cachedResult = yield* readAntigravityUsageFromCache(dirs, windowStartMs, cache).pipe(
+          Effect.provideService(Path.Path, path),
+        );
+        if (cachedResult.files.some((file) => file.records.length > 0)) {
+          return buildScanned(dirs, cachedResult, true);
+        }
+      }
+
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (
+        maxStaleMs !== undefined &&
+        maxStaleMs > 0 &&
+        cache.resolved?.rootsKey === rootsKey &&
+        cache.lastScannedAtMs > 0 &&
+        nowMs - cache.lastScannedAtMs <= maxStaleMs
+      ) {
+        const cachedResult = yield* readAntigravityUsageFromCache(dirs, windowStartMs, cache).pipe(
+          Effect.provideService(Path.Path, path),
+        );
+        return buildScanned(dirs, cachedResult, false);
+      }
+
+      return yield* scanLock.withPermit(
+        Effect.gen(function* () {
+          const insideNowMs = yield* Clock.currentTimeMillis;
+          if (
+            maxStaleMs !== undefined &&
+            maxStaleMs > 0 &&
+            cache.resolved?.rootsKey === rootsKey &&
+            cache.lastScannedAtMs > 0 &&
+            insideNowMs - cache.lastScannedAtMs <= maxStaleMs
+          ) {
+            const cachedResult = yield* readAntigravityUsageFromCache(
+              dirs,
+              windowStartMs,
+              cache,
+            ).pipe(Effect.provideService(Path.Path, path));
+            return buildScanned(dirs, cachedResult, false);
+          }
+          const result = yield* readAntigravityUsage(
             dirs,
             windowStartMs,
             cache,
-          ).pipe(Effect.provideService(Path.Path, path));
-          return buildScanned(dirs, cachedResult, false);
-        }
-        const result = yield* readAntigravityUsage(
-          dirs,
-          windowStartMs,
-          cache,
-          retentionCutoffMs,
-        ).pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-        );
-        // Never mark a partial scan fresh; a transient DB lock must retry on the next read.
-        cache.lastScannedAtMs = result.errors.length === 0 ? yield* Clock.currentTimeMillis : 0;
-        if (cache.dirty) yield* schedulePersist;
-        return buildScanned(dirs, result, false);
-      }),
+            retentionCutoffMs,
+          ).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+          // Never mark a partial scan fresh; a transient DB lock must retry on the next read.
+          cache.lastScannedAtMs = result.errors.length === 0 ? yield* Clock.currentTimeMillis : 0;
+          if (cache.dirty) yield* schedulePersist;
+          return buildScanned(dirs, result, false);
+        }),
+      );
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          activeScans -= 1;
+        }).pipe(Effect.andThen(scheduleIdleEvict)),
+      ),
     );
   });
 

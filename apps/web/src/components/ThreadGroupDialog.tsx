@@ -4,12 +4,20 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  listedThreadGroups,
   searchableThreadGroups,
   threadGroupName,
   threadGroupSearch,
 } from "@t3tools/client-runtime/state/thread-groups";
-import { filterVisibleThreadListThreads } from "@t3tools/client-runtime/state/thread-list";
+import {
+  filterVisibleThreadListThreads,
+  isViewGroupingEnabled,
+  projectThreadsForViewGroups,
+  resolveThreadGroupInView,
+  usesDefaultViewGroups,
+} from "@t3tools/client-runtime/state/thread-list";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
@@ -21,6 +29,8 @@ import { create } from "zustand";
 import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readEnvironmentThreadGroupsEnabled, readThreadShells } from "../state/entities";
+import { readActiveThreadView, setThreadGroupsInViewImperative } from "../state/threadViews";
+import { useThreadViews } from "../hooks/useThreadViews";
 import { environmentThreadShells, threadEnvironment, threadFamilies } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { textDirection } from "../textDirection";
@@ -71,31 +81,69 @@ type GroupChange = { readonly thread: Thread; readonly group: ThreadGroup | null
 
 /** The changes that take each grouped thread out of its group. */
 export function ungrouped(threads: readonly Thread[]): GroupChange[] {
-  return threads.flatMap((thread) => (thread.group ? [{ thread, group: null }] : []));
+  const activeView = readActiveThreadView();
+  if (!isViewGroupingEnabled(activeView)) return [];
+  if (usesDefaultViewGroups(activeView)) {
+    return threads.flatMap((thread) => (thread.group ? [{ thread, group: null }] : []));
+  }
+  return threads.flatMap((thread) => {
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    return resolveThreadGroupInView(activeView, key, thread.group) ? [{ thread, group: null }] : [];
+  });
 }
 
 /**
  * The groups a menu offers for `threads`, by name: each unsettled group that does not hold all
  * of them.
- * Null when a thread's machine has Thread groups off, so the menu has no group items.
+ * Null when grouping is disabled in the active view or (in default/same_as_default mode) a
+ * thread's machine has Thread groups off, so the menu has no group items.
  */
 export function joinableGroups(threads: readonly Thread[]): ThreadGroup[] | null {
-  if (!threads.every((thread) => readEnvironmentThreadGroupsEnabled(thread.environmentId)))
-    return null;
-  return appAtomRegistry
-    .get(environmentThreadShells.listedThreadGroupsAtom)
-    .filter((group) => threads.some((thread) => thread.group?.id !== group.id));
+  const activeView = readActiveThreadView();
+  if (!isViewGroupingEnabled(activeView)) return null;
+  if (usesDefaultViewGroups(activeView)) {
+    if (!threads.every((thread) => readEnvironmentThreadGroupsEnabled(thread.environmentId)))
+      return null;
+    return appAtomRegistry
+      .get(environmentThreadShells.listedThreadGroupsAtom)
+      .filter((group) => threads.some((thread) => thread.group?.id !== group.id));
+  }
+  const visibleProjected = projectThreadsForViewGroups(
+    filterVisibleThreadListThreads(readThreadShells(), {
+      delegatedUnderParent: appAtomRegistry.get(environmentThreadShells.delegatedUnderParentAtom),
+    }),
+    activeView,
+  );
+  return listedThreadGroups(visibleProjected).filter((group) =>
+    threads.some((thread) => {
+      const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      return resolveThreadGroupInView(activeView, key, thread.group)?.id !== group.id;
+    }),
+  );
 }
 
 /**
- * Moves threads into or out of groups, each on its own environment. A thread that changed group
- * since the caller read it keeps its newer group. Returns the failed threads and their errors.
+ * Moves threads into or out of groups, each on its own environment (or in the active custom view
+ * when its groupMode is `separate` or `inherit`). A thread that changed group since the caller
+ * read it keeps its newer group. Returns the failed threads and their errors.
  */
 export function useSetThreadGroups() {
   const gt = useGT();
   const m = useMessages();
   const setGroup = useOrchestrationCommand(threadEnvironment.setGroup, { reportFailure: false });
   return async (changes: readonly GroupChange[]) => {
+    const activeView = readActiveThreadView();
+    if (!isViewGroupingEnabled(activeView)) return [];
+    if (!usesDefaultViewGroups(activeView)) {
+      setThreadGroupsInViewImperative(
+        activeView.id,
+        changes.map(({ thread, group }) => ({
+          threadKey: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+          group,
+        })),
+      );
+      return [];
+    }
     const results = await Promise.all(
       changes.map(({ thread, group }) =>
         setGroup({
@@ -190,24 +238,47 @@ const pendingThreadsAtom = Atom.family((failed: readonly PendingThread[]) =>
 
 function ThreadGroupDialog({ request, close }: { request: Request; close: () => void }) {
   const gt = useGT();
-  const listedGroups = useAtomValue(
-    request.kind === "add" ? searchableGroupsAtom : EMPTY_SEARCHABLE_GROUPS_ATOM,
+  const {
+    activeView,
+    setThreadGroups: setViewThreadGroups,
+    editThreadGroup: editViewThreadGroup,
+  } = useThreadViews();
+  const usesDefaultGroups = usesDefaultViewGroups(activeView);
+  const defaultListedGroups = useAtomValue(
+    usesDefaultGroups && request.kind === "add"
+      ? searchableGroupsAtom
+      : EMPTY_SEARCHABLE_GROUPS_ATOM,
   );
-  const memberCount = useAtomValue(
-    request.kind === "rename"
+  const defaultMemberCount = useAtomValue(
+    usesDefaultGroups && request.kind === "rename"
       ? visibleGroupMemberCountAtom(request.group.id)
       : ZERO_MEMBER_COUNT_ATOM,
   );
+  const allVisibleThreads = useAtomValue(visibleThreadsAtom);
+  const projectedVisibleThreads = usesDefaultGroups
+    ? allVisibleThreads
+    : projectThreadsForViewGroups(allVisibleThreads, activeView);
+  const listedGroups = usesDefaultGroups
+    ? defaultListedGroups
+    : request.kind === "add"
+      ? searchableThreadGroups(listedThreadGroups(projectedVisibleThreads))
+      : [];
+  const memberCount = usesDefaultGroups
+    ? defaultMemberCount
+    : request.kind === "rename"
+      ? projectedVisibleThreads.filter((thread) => thread.group?.id === request.group.id).length
+      : 0;
   const [name, setName] = useState(request.kind === "rename" ? request.group.name : "");
   // The heading may miss the icon when a filter hides the member that holds it.
-  const [icon, setIcon] = useState<ThreadGroup["icon"] | null>(() =>
-    request.kind === "rename"
-      ? (request.group.icon ??
-        readThreadShells().find(
-          (thread) => thread.group?.id === request.group.id && thread.group.icon,
-        )?.group?.icon)
-      : undefined,
-  );
+  const [icon, setIcon] = useState<ThreadGroup["icon"] | null>(() => {
+    if (request.kind !== "rename") return undefined;
+    if (request.group.icon) return request.group.icon;
+    const shells = usesDefaultGroups
+      ? readThreadShells()
+      : projectThreadsForViewGroups(readThreadShells(), activeView);
+    return shells.find((thread) => thread.group?.id === request.group.id && thread.group.icon)
+      ?.group?.icon;
+  });
   const [busy, setBusy] = useState(false);
   // A new group is in the list before the reply, but the dialog that makes it must not offer it.
   const [groups, setOfferedGroups] = useState(listedGroups);
@@ -228,7 +299,26 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () => 
   const matchesSearch = threadGroupSearch(groupName ?? "");
 
   const apply = async (target: ThreadGroup | null) => {
+    if (!isViewGroupingEnabled(activeView)) {
+      close();
+      return;
+    }
     setBusy(true);
+    if (!usesDefaultGroups) {
+      if (request.kind === "add") {
+        setViewThreadGroups(
+          activeView.id,
+          pendingThreads.map((thread) => ({
+            threadKey: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+            group: target,
+          })),
+        );
+      } else {
+        editViewThreadGroup(activeView.id, request.group.id, target, readThreadShells());
+      }
+      close();
+      return;
+    }
     // A rename or ungroup covers every member, including threads a filter or the archive hides.
     const targets =
       request.kind === "add"
@@ -349,7 +439,13 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () => 
                 {groups
                   .filter(
                     (g) =>
-                      pendingThreads.some((t) => t.group?.id !== g.group.id) && matchesSearch(g),
+                      pendingThreads.some((t) => {
+                        if (usesDefaultGroups) return t.group?.id !== g.group.id;
+                        const key = scopedThreadKey(scopeThreadRef(t.environmentId, t.id));
+                        return (
+                          resolveThreadGroupInView(activeView, key, t.group)?.id !== g.group.id
+                        );
+                      }) && matchesSearch(g),
                   )
                   .map(({ group: g }) => (
                     <button

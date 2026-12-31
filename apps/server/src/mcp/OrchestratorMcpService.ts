@@ -50,6 +50,8 @@ import {
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
+  type OrchestratorMcpTaskReparentInput,
+  type OrchestratorMcpTaskReparentResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type OrchestratorMcpThreadDetail,
@@ -115,6 +117,7 @@ import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -191,6 +194,7 @@ import {
   taskPrompt,
   withoutAgentModePicks,
 } from "./delegatedTaskModes.ts";
+import { reparentTask } from "./TaskReparentHandler.ts";
 import {
   assertSendableThread,
   DEFAULT_WAIT_TIMEOUT_MS,
@@ -207,6 +211,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -262,6 +267,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpTaskCancelInput,
   ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
+  readonly reparentTask: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpTaskReparentInput,
+  ) => Effect.Effect<OrchestratorMcpTaskReparentResult, OrchestratorMcpFailure>;
   readonly createThreads: (
     scope: McpInvocationScope,
     input: OrchestratorMcpCreateThreadsInput,
@@ -1915,6 +1924,10 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const sql = yield* SqlClient.SqlClient;
+
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
+  );
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -3966,7 +3979,10 @@ const make = Effect.gen(function* () {
       // delegated. All of them are checked before anything is stopped.
       const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
         threadId: ThreadId,
+        visited: Set<ThreadId> = new Set(),
       ): Effect.fn.Return<void, OrchestratorMcpFailure> {
+        if (visited.has(threadId)) return;
+        visited.add(threadId);
         const shell = yield* threadManagement
           .getThreadShell(threadId)
           .pipe(Effect.mapError(threadManagementFailure));
@@ -3981,7 +3997,7 @@ const make = Effect.gen(function* () {
           .listAppOwnedChildThreadIds(threadId)
           .pipe(Effect.mapError(threadManagementFailure));
         for (const childThreadId of childThreadIds) {
-          yield* assertStoppable(childThreadId);
+          yield* assertStoppable(childThreadId, visited);
         }
       });
       yield* assertStoppable(childThreadId);
@@ -4179,6 +4195,24 @@ const make = Effect.gen(function* () {
         status: "cancel_requested",
       };
     }),
+    reparentTask: Effect.fn("OrchestratorMcpService.reparentTask")(function* (callerScope, input) {
+      return yield* reparentTask(
+        {
+          threadManagement,
+          workspaceProfiles,
+          requireCapability,
+          requestKey,
+          stableCommandId,
+          loadTasks,
+          taskNotFound,
+          readTask,
+          taskStatusForRun,
+          threadManagementFailure,
+        },
+        callerScope,
+        input,
+      );
+    }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
@@ -4280,6 +4314,7 @@ const make = Effect.gen(function* () {
                     ? {}
                     : { linkOrigin: parent.thread.linkOrigin }),
                   launchedFrom: { threadId: scope.thread.threadId },
+                  spawnedBy: { threadId: parent.thread.id, title: parent.thread.title },
                   ...(initialMessage === undefined ? {} : { initialMessage }),
                 }),
                 (result) =>
@@ -4294,6 +4329,27 @@ const make = Effect.gen(function* () {
                   ),
                 ),
               );
+              if (workspaceProfiles !== undefined) {
+                yield* workspaceProfiles
+                  .inheritThreadWorkspaces({
+                    sourceThreadId: parent.thread.id,
+                    targetThreadId: threadId,
+                  })
+                  .pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause)
+                        ? Effect.interrupt
+                        : Effect.logWarning(
+                            "Failed to inherit workspace affinity onto created thread",
+                            {
+                              sourceThreadId: parent.thread.id,
+                              targetThreadId: threadId,
+                              cause,
+                            },
+                          ),
+                    ),
+                  );
+              }
               // A replayed creation that carried no prompt has no run yet.
               if (
                 initialMessage !== undefined &&

@@ -525,6 +525,8 @@ export function applyOrchestrationV2ProjectionEvent(
           restoreSubagentBodies(event.payload, findEntity(base.subagents, event.payload.id)),
         ),
       };
+    case "subagent.reparented":
+      return base;
     // Session lifecycle is not activity, as on the server.
     case "provider-session.attached":
     case "provider-session.updated":

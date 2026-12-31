@@ -76,6 +76,7 @@ export function WorkspaceThreadSidebar() {
           },
         })
       }
+      onOpenWorkspacesSettings={() => openSettings(navigation, "SettingsWorkspaces")}
       onNewThreadInProject={(folderProject: EnvironmentProject) => {
         const project = readNewThreadProject(folderProject);
         selectThreadRoute({

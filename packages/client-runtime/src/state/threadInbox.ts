@@ -63,7 +63,7 @@ export function asLaunchingThread<T extends EnvironmentThreadShell>(thread: T): 
   };
 }
 
-type InboxThreadInput = Pick<
+export type InboxThreadInput = Pick<
   EnvironmentThreadShell,
   "id" | "environmentId" | "createdAt" | "unsettledAt" | "latestRun"
 > &
@@ -298,7 +298,10 @@ export function createInboxReturnTracker() {
       };
     },
     getSnapshot: () => version,
-    observe(threads: readonly TrackedInboxThread[] | null): {
+    observe(
+      threads: readonly TrackedInboxThread[] | null,
+      options?: { readonly exitGraceMs?: number | undefined },
+    ): {
       readonly isWorking: (thread: WorkingThreadInput & ThreadKeyInput) => boolean;
       readonly returnedAt: (thread: ThreadKeyInput) => number | undefined;
     } {
@@ -312,6 +315,7 @@ export function createInboxReturnTracker() {
         lastObservedReturns = null;
         return { isWorking: isThreadWorking, returnedAt: () => undefined };
       }
+      const exitGraceMs = Math.max(0, options?.exitGraceMs ?? WORKING_EXIT_GRACE_MS);
       observeEpoch += 1;
       const epoch = observeEpoch;
       const initialStateCount = states.size;
@@ -382,9 +386,13 @@ export function createInboxReturnTracker() {
           // A run end already seen while the thread kept working (background subagents) is not stale.
           const endedLongAgo =
             endedAt !== null && endedAt <= at - STALE_EXIT_MS && previous.endedAt !== endedAt;
-          if (!actionable && !moved && !excluded && !endedLongAgo) {
+          if (exitGraceMs > 0 && !actionable && !moved && !excluded && !endedLongAgo) {
+            const graceDeadline = at + exitGraceMs;
             pending = {
-              deadline: previous.pending?.deadline ?? at + WORKING_EXIT_GRACE_MS,
+              deadline:
+                previous.pending !== null
+                  ? Math.min(previous.pending.deadline, graceDeadline)
+                  : graceDeadline,
               completedAt,
             };
           }

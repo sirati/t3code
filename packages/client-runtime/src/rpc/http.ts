@@ -2,6 +2,10 @@ import { MarkedText, markedTextEnglish, translatableMessage } from "../errors/tr
 import { msg, type Msg } from "gt-i18n";
 import type { EnvironmentScopeRequiredError } from "@t3tools/contracts/environmentConnectHttp";
 import {
+  CLIENT_CAPABILITIES_QUERY_PARAM,
+  WORKSPACE_PROFILES_CAPABILITY,
+} from "@t3tools/contracts/environment";
+import {
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
   type EnvironmentAuthInvalidError,
@@ -21,6 +25,7 @@ import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
@@ -130,9 +135,35 @@ const remoteApiBaseUrl = (httpBaseUrl: string): string => {
   return url.toString();
 };
 
+// HTTP requests carry no socket URL, so orchestration requests, whose answers hold thread records,
+// declare this wire shape as a query parameter. It is a parameter, not a header, because a header
+// outside the CORS allowlist fails the preflight to other servers.
+const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration/");
+
+const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [WORKSPACE_PROFILES_CAPABILITY] as const;
+
+/** The URL an orchestration request sends, for signing; other URLs are returned as is. */
+export const withProxyLimitRecoveryCapability = (url: string): string => {
+  if (!isOrchestrationRequest(url)) return url;
+  const suffix = HTTP_ORCHESTRATION_CLIENT_CAPABILITIES.map(
+    (capability) => `${CLIENT_CAPABILITIES_QUERY_PARAM}=${capability}`,
+  ).join("&");
+  return `${url}${url.includes("?") ? "&" : "?"}${suffix}`;
+};
+
+const declareProxyLimitRecovery = HttpClient.mapRequest((request) => {
+  if (!isOrchestrationRequest(request.url)) return request;
+  let next = request;
+  for (const capability of HTTP_ORCHESTRATION_CLIENT_CAPABILITIES) {
+    next = HttpClientRequest.appendUrlParam(next, CLIENT_CAPABILITIES_QUERY_PARAM, capability);
+  }
+  return next;
+});
+
 export const makeEnvironmentHttpApiClient = (httpBaseUrl: string) =>
   HttpApiClient.make(EnvironmentHttpApi, {
     baseUrl: remoteApiBaseUrl(httpBaseUrl),
+    transformClient: declareProxyLimitRecovery,
   });
 
 type EnvironmentHttpApiGroup = keyof typeof EnvironmentHttpApi.groups;
@@ -141,7 +172,12 @@ const buildGroupClient = <Group extends EnvironmentHttpApiGroup>(
   httpClient: HttpClient.HttpClient,
   group: Group,
   baseUrl: string,
-) => HttpApiClient.group(EnvironmentHttpApi, { httpClient, group, baseUrl });
+) =>
+  HttpApiClient.group(EnvironmentHttpApi, {
+    httpClient: declareProxyLimitRecovery(httpClient),
+    group,
+    baseUrl,
+  });
 
 // Building either compiles a codec per endpoint, which on a phone costs more than the request.
 // Both are reused per origin: the API registers no client middleware, so the context a group

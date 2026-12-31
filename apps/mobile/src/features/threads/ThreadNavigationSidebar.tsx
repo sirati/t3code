@@ -1,15 +1,19 @@
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import {
-  createListedThreadGroupsCache,
-  createThreadGroupDestinationsCache,
-} from "@t3tools/client-runtime/state/thread-groups";
+import { createThreadGroupDestinationsCache } from "@t3tools/client-runtime/state/thread-groups";
 import {
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
   threadGroupHeadingPermissions,
   threadListRowsAreEqual,
 } from "@t3tools/client-runtime/state/thread-list";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
+import {
+  appendOlderSettledShowMoreItem,
+  useMobileThreadListViewController,
+  type OlderSettledShowMoreItem,
+} from "./useMobileThreadListViewController";
+import { useStableCallback } from "../../lib/useStableCallback";
 import { useGT, useMessages } from "gt-react-native";
 import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
@@ -35,7 +39,7 @@ import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "./threadListAnimations";
 import { useAtomValue } from "@effect/atom-react";
 import { use, useMemo, useRef, useState } from "react";
-import { Platform, StyleSheet, View } from "react-native";
+import { Keyboard, Platform, StyleSheet, View } from "react-native";
 import { GestureDetector, useNativeGesture } from "react-native-gesture-handler";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import { FLOATING_TABS } from "../layout/workspace/floating-workspace-tabs";
@@ -99,6 +103,9 @@ import { useThreadRowLayout, useThreadSwipes } from "./thread-row-layout";
 import {
   renderThreadListProjectFolderRow,
   ThreadListGroupHeader,
+  ThreadListHiddenShelfHeader,
+  ThreadListNotSettledShelfHeader,
+  ThreadListOtherWorkspacesShelfHeader,
   ThreadListPendingRow,
   ThreadListRow,
   ThreadListSettledShelfHeader,
@@ -125,15 +132,7 @@ import { useRememberThreadSearch } from "../home/useThreadSearchHistory";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import { useThreadListSelection } from "./ThreadListSelectionBar";
 
-type SidebarListItem =
-  | ThreadListRowItem
-  | ThreadListShelfSpacerItem
-  | {
-      readonly type: "list-show-more";
-      readonly key: string;
-      readonly hiddenCount: number;
-      readonly state?: "loading" | "failed";
-    };
+type SidebarListItem = ThreadListRowItem | ThreadListShelfSpacerItem | OlderSettledShowMoreItem;
 
 interface ThreadNavigationSidebarProps {
   readonly width: number;
@@ -141,6 +140,7 @@ interface ThreadNavigationSidebarProps {
   readonly selectedThreadKey: string | null;
   readonly onOpenSettings: () => void;
   readonly onOpenEnvironmentSettings: () => void;
+  readonly onOpenWorkspacesSettings?: () => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
   readonly onNewThreadInGroup: (group: ThreadGroup, projectRef: ScopedProjectRef) => void;
@@ -189,9 +189,20 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   // The workspace keeps a hidden sidebar mounted. Search results read live rows, so the held
   // list is off screen and catches up meanwhile.
   useThreadListOnScreen(tabActive && props.visible && !searching);
-  const threads = useAtomValueWhileVisible(
+  const rawThreads = useAtomValueWhileVisible(
     searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
     tabActive,
+  );
+  const mobileWorkspacesState = useMobileWorkspaces();
+  const {
+    workspaces: mobileWorkspaces,
+    activeWorkspace: activeMobileWorkspace,
+    selectWorkspace: selectMobileWorkspace,
+    projectThreadForActiveWorkspace,
+  } = mobileWorkspacesState;
+  const threads = useMemo(
+    () => rawThreads.map(projectThreadForActiveWorkspace),
+    [rawThreads, projectThreadForActiveWorkspace],
   );
   const selectedThreadKey = useSidebarRowThreadKey(props.selectedThreadKey);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
@@ -305,7 +316,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const [noticeClearance, setNoticeClearance] = useState(0);
   const [settledVisibleCount, setSettledVisibleCount] = useState(THREAD_LIST_SETTLED_INITIAL_COUNT);
   const listActive = tabActive && props.visible;
-  const settledResetKey = `${options.selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${props.searchQuery.trim()}`;
+  const settledResetKey = `${activeMobileWorkspace.id}:${options.selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${props.searchQuery.trim()}`;
   const [lastSettledResetKey, setLastSettledResetKey] = useState(settledResetKey);
   const resetSelection = lastSettledResetKey !== settledResetKey;
   if (resetSelection) {
@@ -323,8 +334,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     loaded: shelfPreferencesLoaded,
     settledShelfExpanded,
     snoozedShelfExpanded,
-    workingShelfEnabled,
+    workingShelfEnabled: globalWorkingShelfEnabled,
     workingShelfExpanded,
+    notSettledShelfExpanded,
+    hiddenShelfExpanded,
+    otherWorkspacesShelfExpanded,
     boringSidebarEnabled,
     collapsedProjectFolderKeys,
     toggledGroupKeys,
@@ -332,10 +346,43 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    toggleNotSettledShelf,
+    toggleHiddenShelf,
+    toggleOtherWorkspacesShelf,
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
-  const [readListedThreadGroups] = useState(createListedThreadGroupsCache);
-  const listedThreadGroups = readListedThreadGroups(launchingThreads);
+  const { onSelectThread: onSelectThreadProp, onSearchQueryChange } = props;
+  const clearSearch = useStableCallback(() => {
+    if (props.searchQuery.trim().length > 0) {
+      rememberSearch(props.searchQuery);
+    }
+    if (props.searchQuery.length > 0) {
+      onSearchQueryChange("");
+    }
+    setSearchActive(false);
+    Keyboard.dismiss();
+  });
+  const now = useThreadListNow(threads);
+  const viewController = useMobileThreadListViewController({
+    workspaces: mobileWorkspacesState,
+    threads: launchingThreads,
+    workspaceKeyThreads: threads,
+    environmentId: options.selectedEnvironmentId,
+    fallbackProjectRefs: selectedProjectScope === null ? null : selectedProjectScope.projectRefs,
+    queuedThreadKeys,
+    selectedThreadKey,
+    now,
+    globalWorkingShelfEnabled,
+    bulkActions: threadListActions,
+    onSettleThread: settleThread,
+    onSnoozeThread: snoozeThread,
+    onUnsnoozeThread: unsnoozeThread,
+    onUnsettleThread: unsettleThread,
+    onPinThread: pinThread,
+    onUnpinThread: unpinThread,
+    onSelectThread: onSelectThreadProp,
+    onClearSearch: clearSearch,
+  });
   const {
     projectFolders,
     scopeByKey: folderScopeByKey,
@@ -343,14 +390,13 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     toggleShowAll: toggleProjectFolderShowAll,
     resolveNewThreadProject,
   } = useThreadListProjectFolders({
-    enabled: boringSidebarEnabled,
+    enabled: boringSidebarEnabled && !viewController.isMailboxViewMode,
     projectScopes,
     threads: launchingThreads,
     filterScope: selectedProjectScope,
     collapsedKeys: collapsedProjectFolderKeys,
     selectedThreadKey,
   });
-  const now = useThreadListNow(threads);
   const {
     providersByEnvironmentId,
     machineByEnvironmentId,
@@ -400,7 +446,6 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     threads: launchingThreads,
     pendingTasks,
     environmentId: options.selectedEnvironmentId,
-    projectRefs: selectedProjectScope === null ? null : selectedProjectScope.projectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
     projectTitleByKey: searchProjectTitleByKey,
@@ -415,13 +460,16 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     now,
     pendingOrder,
     shelfPreferencesLoaded,
-    workingShelfEnabled,
     workingShelfExpanded,
+    notSettledShelfExpanded,
+    hiddenShelfExpanded,
+    otherWorkspacesShelfExpanded,
     projectFolders,
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
     toggledGroupKeys,
+    ...viewController.threadListViewArgs,
   });
   const visibleThreads = threadListItems.flatMap((item) =>
     item.type === "list-thread" ? [item.item.thread] : [],
@@ -437,25 +485,17 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       rowPermissionsByEnvironmentId,
       resolvedSnoozePresets,
       queuedThreadKeys,
-      actions: threadListActions,
+      ...viewController.selectionViewProps,
       onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
     });
   const baseListItems: readonly Exclude<SidebarListItem, ThreadListShelfSpacerItem>[] =
-    settledShelfExpanded && threadListLayout.hiddenSettledCount > 0
-      ? [
-          ...threadListItems,
-          {
-            type: "list-show-more",
-            key: "list-show-more",
-            hiddenCount: threadListLayout.hiddenSettledCount,
-            ...(olderSettledShelf.loading
-              ? { state: "loading" as const }
-              : olderSettledFailed
-                ? { state: "failed" as const }
-                : {}),
-          },
-        ]
-      : threadListItems;
+    appendOlderSettledShowMoreItem({
+      items: threadListItems,
+      settledShelfExpanded,
+      hiddenSettledCount: threadListLayout.hiddenSettledCount,
+      olderSettledLoading: olderSettledShelf.loading,
+      olderSettledFailed,
+    });
   const listItems: readonly SidebarListItem[] = insertThreadListShelfSpacer(baseListItems);
   const iosListPaddingBottom = Math.max(noticeClearance, Math.max(insets.bottom, 16) + 16);
   const androidListPaddingBottom = Math.max(
@@ -537,6 +577,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   );
   // Recycle equality needs project/search data for titles and favicons; keep reorder support on items and the snooze minute in rows to limit updates.
   const listExtraData = {
+    ...viewController.extraData,
     jumpHintByKey,
     snoozeMenuLocale,
     activeNewTask,
@@ -561,7 +602,6 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     threadSearchMatchByKey,
     rowLayout,
     threadSwipes,
-    listedThreadGroups,
   };
   const sidebarItemsAreEqual = (previous: SidebarListItem, item: SidebarListItem): boolean => {
     if (previous.type === "list-shelf-spacer" && item.type === "list-shelf-spacer") {
@@ -656,8 +696,6 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             outline={item.item.outline}
             groupEnd={item.item.groupEnd}
             groupActive={item.item.groupActive}
-            canGroupThreads={rowPermissions.canGroupThreads}
-            threadGroups={listedThreadGroups}
             hasQueuedMessages={item.hasQueuedMessages}
             snoozed={item.item.snoozed}
             pinned={item.item.pinned}
@@ -698,19 +736,15 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             canShareWithGuest={rowPermissions.canShareWithGuest}
             canMoveThreads={rowPermissions.canMoveThreads}
             settlementSupported={settlementEnvironmentIds.has(thread.environmentId)}
-            onSettleThread={settleThread}
             snoozeSupported={snoozeEnvironmentIds.has(thread.environmentId)}
             snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
-            pinningSupported={pinningEnvironmentIds.has(thread.environmentId)}
             autoSettleOptOutSupported={autoSettleOptOutEnvironmentIds.has(thread.environmentId)}
             reorderSupported={item.reorderSupported}
             canMoveUp={item.canMoveUp}
             canMoveDown={item.canMoveDown}
-            onSnoozeThread={snoozeThread}
             onUnsnoozeThread={unsnoozeThread}
             onUnsettleThread={unsettleThread}
-            onPinThread={pinThread}
-            onUnpinThread={unpinThread}
+            {...viewController.getRowViewProps(thread, rowPermissions, pinningEnvironmentIds)}
             onSetThreadAutoSettle={setThreadAutoSettle}
             onMoveThread={moveThread}
             onSwipeableClose={handleSwipeableClose}
@@ -719,22 +753,24 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           />
         );
       }
-      case "list-group":
+      case "list-group": {
+        const headingPermissions = threadGroupHeadingPermissions({
+          heading: item.heading,
+          canOperate: (id) => rowPermissionsByEnvironmentId.get(id)?.canOperateThread === true,
+          canTriage: (id) => {
+            const permissions = rowPermissionsByEnvironmentId.get(id);
+            return permissions?.canOperateThread === true || permissions?.triageOnly === true;
+          },
+          pinningEnvironmentIds,
+          settlementEnvironmentIds,
+          snoozeEnvironmentIds,
+        });
         return (
           <ThreadListGroupHeader
             heading={item.heading}
             sharedWakeLabelText={item.sharedWakeLabelText}
-            {...threadGroupHeadingPermissions({
-              heading: item.heading,
-              canOperate: (id) => rowPermissionsByEnvironmentId.get(id)?.canOperateThread === true,
-              canTriage: (id) => {
-                const permissions = rowPermissionsByEnvironmentId.get(id);
-                return permissions?.canOperateThread === true || permissions?.triageOnly === true;
-              },
-              pinningEnvironmentIds,
-              settlementEnvironmentIds,
-              snoozeEnvironmentIds,
-            })}
+            {...headingPermissions}
+            {...viewController.getGroupHeaderViewProps(headingPermissions)}
             snoozePresets={resolvedSnoozePresets.get(item.heading.environmentIds[0]!)}
             snoozePresetSettings={snoozePresetsByEnvironmentId.get(item.heading.environmentIds[0]!)}
             actions={threadListActions}
@@ -744,6 +780,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             pane="sidebar"
           />
         );
+      }
       case "list-project-folder":
       case "list-project-folder-more":
         return renderThreadListProjectFolderRow({
@@ -769,6 +806,16 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             pane="sidebar"
           />
         );
+      case "list-not-settled-shelf":
+        return (
+          <ThreadListNotSettledShelfHeader
+            count={item.count}
+            disabled={item.disabled}
+            expanded={item.expanded}
+            onToggle={toggleNotSettledShelf}
+            pane="sidebar"
+          />
+        );
       case "list-snoozed-shelf":
         return (
           <ThreadListSnoozedShelfHeader
@@ -786,6 +833,26 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             disabled={item.disabled}
             expanded={item.expanded}
             onToggle={toggleSettledShelf}
+            pane="sidebar"
+          />
+        );
+      case "list-other-workspaces-shelf":
+        return (
+          <ThreadListOtherWorkspacesShelfHeader
+            count={item.count}
+            disabled={item.disabled}
+            expanded={item.expanded}
+            onToggle={toggleOtherWorkspacesShelf}
+            pane="sidebar"
+          />
+        );
+      case "list-hidden-shelf":
+        return (
+          <ThreadListHiddenShelfHeader
+            count={item.count}
+            disabled={item.disabled}
+            expanded={item.expanded}
+            onToggle={toggleHiddenShelf}
             pane="sidebar"
           />
         );
@@ -808,6 +875,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       onOpenEnvironments={props.onOpenEnvironmentSettings}
       onOpenSettings={props.onOpenSettings}
       search={{
+        active: searchActive,
         value: props.searchQuery,
         onChangeText: props.onSearchQueryChange,
         onActiveChange: setSearchActive,
@@ -820,6 +888,15 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           {
             environments,
             projects: projectFilterOptions,
+            workspaces: mobileWorkspaces.map((workspaceItem) => ({
+              id: workspaceItem.id,
+              name: workspaceItem.name,
+            })),
+            activeWorkspaceId: activeMobileWorkspace.id,
+            onSelectWorkspace: selectMobileWorkspace,
+            ...(props.onOpenWorkspacesSettings
+              ? { onManageWorkspaces: props.onOpenWorkspacesSettings }
+              : {}),
             selectedEnvironmentId: options.selectedEnvironmentId,
             selectedProjectKey,
             onEnvironmentChange: setSelectedEnvironmentId,

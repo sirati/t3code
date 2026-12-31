@@ -26,9 +26,21 @@ import {
   type ServerSettingsPatch,
 } from "@t3tools/contracts/settings";
 import { isSecretReference } from "@t3tools/contracts/settingsSecretValue";
+import {
+  normalizeMailboxQueueDeferrals,
+  normalizeThreadViews,
+} from "@t3tools/contracts/threadViews";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import {
+  getConcreteWorkspaceProfiles,
+  normalizeWorkspaceProfiles,
+  resolveWorkspaceProfile,
+} from "@t3tools/contracts/workspaceProfiles";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
@@ -165,6 +177,41 @@ const normalizeServerSettings = (
   encodeServerSettings(settings).pipe(
     Effect.flatMap(decodeServerSettings),
     Effect.map(normalizeProviderInstances),
+    Effect.map((next) => {
+      const topViews = normalizeThreadViews(next.threadViews);
+      const topDeferrals = normalizeMailboxQueueDeferrals(next.mailboxQueueDeferrals);
+      const normalizedWorkspaces = normalizeWorkspaceProfiles(
+        next.workspaces,
+        next.defaultWorkspaceId,
+      );
+      const concreteWorkspaces = getConcreteWorkspaceProfiles(normalizedWorkspaces.workspaces);
+      const soleConcrete = concreteWorkspaces.length === 1 ? concreteWorkspaces[0]! : null;
+      const migratedWorkspaces =
+        soleConcrete !== null &&
+        soleConcrete.threadViews.length === 0 &&
+        soleConcrete.mailboxQueueDeferrals.length === 0 &&
+        (topViews.length > 0 || topDeferrals.length > 0)
+          ? normalizedWorkspaces.workspaces.map((ws) =>
+              ws.id === soleConcrete.id
+                ? {
+                    ...ws,
+                    threadViews: topViews,
+                    mailboxQueueDeferrals: topDeferrals,
+                  }
+                : ws,
+            )
+          : normalizedWorkspaces.workspaces;
+      const defaultWorkspace =
+        migratedWorkspaces.find((ws) => ws.id === normalizedWorkspaces.defaultWorkspaceId) ??
+        migratedWorkspaces[0]!;
+      return {
+        ...next,
+        workspaces: migratedWorkspaces,
+        defaultWorkspaceId: normalizedWorkspaces.defaultWorkspaceId,
+        threadViews: defaultWorkspace.threadViews,
+        mailboxQueueDeferrals: defaultWorkspace.mailboxQueueDeferrals,
+      };
+    }),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
     Effect.mapError(
@@ -177,9 +224,57 @@ const normalizeServerSettings = (
     ),
   );
 
+function nextServerSyncedSettingTimestamp(current: string | null, nowMs: number): string {
+  const currentMs = current === null ? Number.NaN : Date.parse(current);
+  const nextMs = Number.isFinite(currentMs) ? Math.max(nowMs, currentMs + 1) : nowMs;
+  return DateTime.formatIso(DateTime.makeUnsafe(nextMs));
+}
+
+/**
+ * Older clients patch `threadViews` or `mailboxQueueDeferrals` without sending an `*UpdatedAt`
+ * revision. Stamp one when normalized content actually changes so edits propagate across hosts.
+ */
+function withLegacySyncedSettingTimestamps(
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+  nowMs: number,
+): ServerSettingsPatch {
+  let threadViewsUpdatedAt = patch.threadViewsUpdatedAt;
+  if (patch.threadViews !== undefined && threadViewsUpdatedAt === undefined) {
+    const normalizedIncoming = normalizeThreadViews(patch.threadViews);
+    if (JSON.stringify(normalizedIncoming) !== JSON.stringify(current.threadViews)) {
+      threadViewsUpdatedAt = nextServerSyncedSettingTimestamp(current.threadViewsUpdatedAt, nowMs);
+    }
+  }
+  let mailboxQueueDeferralsUpdatedAt = patch.mailboxQueueDeferralsUpdatedAt;
+  if (patch.mailboxQueueDeferrals !== undefined && mailboxQueueDeferralsUpdatedAt === undefined) {
+    const normalizedIncoming = normalizeMailboxQueueDeferrals(patch.mailboxQueueDeferrals);
+    if (JSON.stringify(normalizedIncoming) !== JSON.stringify(current.mailboxQueueDeferrals)) {
+      mailboxQueueDeferralsUpdatedAt = nextServerSyncedSettingTimestamp(
+        current.mailboxQueueDeferralsUpdatedAt,
+        nowMs,
+      );
+    }
+  }
+  if (
+    threadViewsUpdatedAt === patch.threadViewsUpdatedAt &&
+    mailboxQueueDeferralsUpdatedAt === patch.mailboxQueueDeferralsUpdatedAt
+  ) {
+    return patch;
+  }
+  return {
+    ...patch,
+    ...(threadViewsUpdatedAt !== undefined ? { threadViewsUpdatedAt } : {}),
+    ...(mailboxQueueDeferralsUpdatedAt !== undefined ? { mailboxQueueDeferralsUpdatedAt } : {}),
+  };
+}
+
 export interface SettingsClient {
   readonly secretReferences: boolean;
   readonly httpUsageLimitSources?: boolean;
+  readonly workspaceProfiles?: boolean;
+  /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
+  readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
 }
 
 export function redactServerSettingsForClient(
@@ -197,8 +292,22 @@ export function redactServerSettingsForClient(
     : mapSettingsSecretValues(redacted, (value) =>
         isSecretReference(value) ? SECRET_REDACTED : value,
       );
+  const vanillaWorkspace =
+    client.workspaceProfiles !== true
+      ? resolveWorkspaceProfile(
+          shaped.workspaces,
+          client.workspaceProfileId,
+          shaped.defaultWorkspaceId,
+        )
+      : null;
   return redactMcpServerSecrets({
     ...shaped,
+    ...(vanillaWorkspace !== null
+      ? {
+          threadViews: vanillaWorkspace.threadViews,
+          mailboxQueueDeferrals: vanillaWorkspace.mailboxQueueDeferrals,
+        }
+      : {}),
     observability: mapObservabilityUrls(shaped.observability, redactConfiguredUrl),
     secretProviders: withoutUnknownSecretProviderConfigs(shaped),
     // Older clients decode only "cliproxy" sources and reject the whole settings payload otherwise.
@@ -493,14 +602,26 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     getSettings,
     updateSettings: (patch, guard) =>
       updateTestSettings(
-        (currentSettings) => Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+        (currentSettings) =>
+          Clock.currentTimeMillis.pipe(
+            Effect.map((nowMs) =>
+              applyServerSettingsPatch(
+                currentSettings,
+                withLegacySyncedSettingTimestamps(currentSettings, patch, nowMs),
+              ),
+            ),
+          ),
         guard,
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
-          const patched = applyServerSettingsPatch(currentSettings, patch);
+          const nowMs = yield* Clock.currentTimeMillis;
+          const patched = applyServerSettingsPatch(
+            currentSettings,
+            withLegacySyncedSettingTimestamps(currentSettings, patch, nowMs),
+          );
           return applyProviderInstanceMutation(patched, mutation);
         }),
       ),
@@ -2017,7 +2138,13 @@ const make = Effect.gen(function* () {
         patch,
         (current) =>
           ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
-            Effect.as(applyServerSettingsPatch(current, patch)),
+            Effect.andThen(Clock.currentTimeMillis),
+            Effect.map((nowMs) =>
+              applyServerSettingsPatch(
+                current,
+                withLegacySyncedSettingTimestamps(current, patch, nowMs),
+              ),
+            ),
           ),
         guard,
       ),
@@ -2026,7 +2153,11 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = applyServerSettingsPatch(current, patch);
+          const nowMs = yield* Clock.currentTimeMillis;
+          const patched = applyServerSettingsPatch(
+            current,
+            withLegacySyncedSettingTimestamps(current, patch, nowMs),
+          );
           return applyProviderInstanceMutation(patched, mutation);
         }),
       ),

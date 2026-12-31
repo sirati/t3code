@@ -38,6 +38,8 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 
 import * as Connectivity from "../connection/connectivity.ts";
@@ -50,6 +52,7 @@ import {
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import { isUsedInBackground } from "../connection/backgroundUse.ts";
+import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { isLostTransportCause } from "../rpc/client.ts";
@@ -65,8 +68,13 @@ import {
 } from "../state/orchestrationV2TestFixtures.ts";
 import { isAtomCommandOutcomeUnknown } from "../state/runtime.ts";
 import {
+  createWorkspaceProfileEnvironmentAtoms,
+  resetOptimisticThreadWorkspaceStatesForTests,
+} from "../state/workspaceProfiles.ts";
+import {
   confirmSideChatTurn,
   forkSideChat,
+  forkThreadFromRun,
   interruptThreadTurn,
   promoteQueuedRun,
   revertThreadCheckpoint,
@@ -1498,6 +1506,200 @@ describe("V2 environment commands", () => {
         expect(launches).toHaveLength(2);
         expect(launches[0]?.reuseExistingThread).toBe(true);
         expect(launches[1]?.reuseExistingThread).toBe(true);
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect(
+    "stamps optimistic workspace ownership for listed thread creation/launch/fork and rolls back on failure or interrupt while skipping forkSideChat",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const launches: OrchestrationV2ThreadLaunchInput[] = [];
+        let launchGate = yield* Deferred.make<void, Refused>();
+        let dispatchGate = yield* Deferred.make<void, Refused>();
+        const launchEntered = yield* Deferred.make<void>();
+        const interruptEntered = yield* Deferred.make<void>();
+        let launchAttempts = 0;
+
+        const client = {
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+            Effect.gen(function* () {
+              commands.push(command);
+              yield* Deferred.await(dispatchGate);
+              return { sequence: commands.length };
+            }),
+          [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: () => Effect.succeed(v2Projection),
+          [ORCHESTRATION_V2_WS_METHODS.launchThread]: (
+            launchInput: OrchestrationV2ThreadLaunchInput,
+          ) =>
+            Effect.gen(function* () {
+              launchAttempts += 1;
+              launches.push(launchInput);
+              if (launchAttempts === 1) {
+                yield* Deferred.succeed(launchEntered, undefined);
+              } else if (launchAttempts === 2) {
+                yield* Deferred.succeed(interruptEntered, undefined);
+              }
+              yield* Deferred.await(launchGate);
+              return {
+                threadId: launchInput.threadId ?? v2ThreadId,
+                projection: v2Projection,
+                resumed: false,
+              };
+            }),
+        } as unknown as WsRpcProtocolClient;
+        const session: RpcSession.RpcSession = {
+          client,
+          initialConfig: Effect.succeed({
+            environment: { capabilities: { repositoryIdentity: true } },
+          } as never),
+          subscribeServerConfig: (input = {}) => client.subscribeServerConfig(input),
+          ready: Effect.void,
+          probe: Effect.void,
+          inboundFrames: Effect.succeed(0),
+          awaitingReply: Effect.succeed(false),
+          closed: Effect.never,
+        };
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(CONNECTED_STATE),
+          session: yield* SubscriptionRef.make(Option.some(session)),
+          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+          followStream: () => Effect.never as never,
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+        );
+        const workspaceAtoms = createWorkspaceProfileEnvironmentAtoms(runtime);
+        const registry = AtomRegistry.make();
+        const readStates = () => registry.get(workspaceAtoms.statesAtom(TARGET.environmentId));
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            registry.dispose();
+            resetOptimisticThreadWorkspaceStatesForTests();
+          }),
+        );
+
+        const createdId = ThreadId.make("thread-optimistic-launch-fail");
+        const launchFailFiber = yield* Effect.forkChild(
+          startThreadTurn({
+            commandId: CommandId.make("cmd-launch-fail"),
+            threadId: createdId,
+            workspaceProfileId: "work",
+            message: {
+              messageId: MessageId.make("msg-launch-fail"),
+              role: "user",
+              text: "Hello",
+              attachments: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            resendAfterSocketLoss: false,
+            bootstrap: {
+              createThread: {
+                projectId: ProjectId.make("project-1"),
+                title: "New",
+                modelSelection: v2Projection.thread.modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                createdAt: "2026-06-20T00:00:00.000Z",
+                group: { id: "grp-work", name: "Work Group" },
+              },
+            },
+          }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor)),
+        );
+        yield* Deferred.await(launchEntered);
+        expect(
+          readStates()
+            .statesByThreadId.get(createdId)
+            ?.map((e) => e.workspaceId),
+        ).toEqual(["work"]);
+        expect(readStates().statesByThreadId.get(createdId)?.[0]?.group).toEqual({
+          id: "grp-work",
+          name: "Work Group",
+        });
+
+        yield* Deferred.fail(launchGate, new Refused());
+        const launchFailExit = yield* Fiber.await(launchFailFiber);
+        expect(Exit.isFailure(launchFailExit)).toBe(true);
+        expect(readStates().statesByThreadId.get(createdId)).toBeUndefined();
+
+        // Interrupting an in-flight bootstrap launch rolls back immediately too.
+        launchGate = yield* Deferred.make<void, Refused>();
+        const interruptedId = ThreadId.make("thread-optimistic-launch-interrupt");
+        const interruptFiber = yield* Effect.forkChild(
+          startThreadTurn({
+            commandId: CommandId.make("cmd-launch-interrupt"),
+            threadId: interruptedId,
+            workspaceProfileId: "work",
+            message: {
+              messageId: MessageId.make("msg-launch-interrupt"),
+              role: "user",
+              text: "Cancel me",
+              attachments: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            resendAfterSocketLoss: false,
+            bootstrap: {
+              prepareWorktree: {
+                projectCwd: "/workspace/project",
+                baseBranch: "main",
+              },
+            },
+          }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor)),
+        );
+        yield* Deferred.await(interruptEntered);
+        expect(
+          readStates()
+            .statesByThreadId.get(interruptedId)
+            ?.map((e) => e.workspaceId),
+        ).toEqual(["work"]);
+        yield* Fiber.interrupt(interruptFiber);
+        expect(readStates().statesByThreadId.get(interruptedId)).toBeUndefined();
+
+        // forkThreadFromRun stamps for listed user forks and keeps entry after RPC success; rollback on failure works.
+        dispatchGate = yield* Deferred.make<void, Refused>();
+        const forkTargetId = ThreadId.make("thread-optimistic-fork");
+        const forkFiber = yield* Effect.forkChild(
+          forkThreadFromRun({
+            commandId: CommandId.make("cmd-fork-ok"),
+            sourceThreadId: v2ThreadId,
+            targetThreadId: forkTargetId,
+            runId: RunId.make("run-1"),
+            workspaceProfileId: "work",
+          }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor)),
+        );
+        yield* Effect.yieldNow;
+        expect(
+          readStates()
+            .statesByThreadId.get(forkTargetId)
+            ?.map((e) => e.workspaceId),
+        ).toEqual(["work"]);
+        yield* Deferred.succeed(dispatchGate, undefined);
+        expect(Exit.isSuccess(yield* Fiber.await(forkFiber))).toBe(true);
+        expect(
+          readStates()
+            .statesByThreadId.get(forkTargetId)
+            ?.map((e) => e.workspaceId),
+        ).toEqual(["work"]);
+
+        // forkSideChat never stamps optimistic workspace ownership.
+        const sideChatId = ThreadId.make("thread-optimistic-side-chat");
+        yield* forkSideChat({
+          commandId: CommandId.make("cmd-side-chat"),
+          sourceThreadId: v2ThreadId,
+          targetThreadId: sideChatId,
+          workspaceProfileId: "work",
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        expect(readStates().statesByThreadId.get(sideChatId)).toBeUndefined();
       }).pipe(Effect.provide(layerTestRandom)),
   );
 });

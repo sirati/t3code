@@ -49,6 +49,10 @@ import {
 } from "@t3tools/contracts/providerPolicy";
 import type { ThreadTokenUsageSnapshot, TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
+import {
+  isAsyncInboxListenerCommand,
+  isPassiveBackgroundTask,
+} from "@t3tools/shared/asyncInboxListener";
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -1082,6 +1086,13 @@ export interface AcpAdapterFlavor {
   readonly sessionCarriesPullRequestLinking?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
+  /**
+   * True when this session's native system prompt carries T3's async inbox instructions, so
+   * turns omit them from `<t3_code_instructions>`.
+   */
+  readonly sessionCarriesAsyncInbox?: (
+    initializeResult: EffectAcpSchema.InitializeResponse,
+  ) => boolean;
 }
 
 /**
@@ -1102,6 +1113,24 @@ function acpSupportsImagePrompts(input: {
   readonly negotiatedImage?: boolean | undefined;
 }): boolean {
   return input.flavorSupportsImagePrompts === true || input.negotiatedImage === true;
+}
+
+function isPassiveAcpToolCall(tool: AcpToolCallState): boolean {
+  const rawInput = tool.data.rawInput;
+  const rawCommand =
+    rawInput !== null && typeof rawInput === "object"
+      ? [
+          Reflect.get(rawInput, "command"),
+          Reflect.get(rawInput, "CommandLine"),
+          Reflect.get(rawInput, "command_line"),
+          Reflect.get(rawInput, "commandLine"),
+        ].find((value): value is string => typeof value === "string")
+      : undefined;
+  return isPassiveBackgroundTask({
+    command: tool.command ?? tool.approvalCommand ?? rawCommand,
+    detail: tool.detail,
+    title: tool.title,
+  });
 }
 
 function hasWavAudio(bytes: Buffer): boolean {
@@ -3991,8 +4020,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const unassignedEndedDetachedAwaitedIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         // Ended detached awaited command ids owned by the currently offered continuation wake.
         const activeContinuationEndedAwaitedIds = yield* Ref.make<ReadonlySet<string>>(new Set());
+        const isRunningPassiveCommand = (tool: AcpToolCallState) =>
+          toolStatus(tool.status) === "running" && isPassiveAcpToolCall(tool);
         const isDetachableOpenPromptCommand = (tool: AcpToolCallState) =>
           toolStatus(tool.status) === "running" &&
+          !isPassiveAcpToolCall(tool) &&
           flavor.postSettleCommandHold?.isCommand(tool) === true;
         /** Progress of a command that runs on after the reply; it does not reopen the reply. */
         const isSilentCommandProgress = (
@@ -4008,7 +4040,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             return false;
           }
           const tool = context.tools.get(update.toolCallId);
-          return tool !== undefined && isDetachableOpenPromptCommand(tool);
+          return (
+            tool !== undefined &&
+            (isDetachableOpenPromptCommand(tool) ||
+              (flavor.postSettleCommandHold !== undefined && isRunningPassiveCommand(tool)))
+          );
         };
         const hasRunningDetachedOutlivingCommands = Effect.fnUntraced(function* (
           sessionId: string | null,
@@ -4026,7 +4062,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               continue;
             }
             const tool = owner.tools.get(toolCallId);
-            if (tool === undefined) continue;
+            if (tool === undefined || isPassiveAcpToolCall(tool)) continue;
             if (options?.commandsOnly) {
               if (isDetachableOpenPromptCommand(tool)) return true;
               continue;
@@ -4044,12 +4080,22 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ) {
               continue;
             }
+            if (
+              isPassiveBackgroundTask({
+                command: entry.command,
+                description: entry.description,
+                title: entry.title,
+              })
+            ) {
+              continue;
+            }
             const status = entry.status === undefined ? "running" : toolStatus(entry.status);
             if (status === "pending" || status === "running") return true;
           }
           const restored = yield* Ref.get(restoredDetachedAwaitedTasks);
           for (const [toolCallId, entry] of restored) {
             if (sessionId !== null && entry.nativeThreadId !== sessionId) continue;
+            if (isPassiveBackgroundTask(entry.task)) continue;
             if (awaitedIds.has(toolCallId)) return true;
           }
           return false;
@@ -4063,7 +4109,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const tasks: Array<OrchestrationV2PendingBackgroundTask> = [];
           const seen = new Set<string>();
           const appendIfRunning = (toolCallId: string, tool: AcpToolCallState | undefined) => {
-            if (seen.has(toolCallId) || tool === undefined) return;
+            if (seen.has(toolCallId) || tool === undefined || isPassiveAcpToolCall(tool)) return;
             const status = toolStatus(tool.status);
             if (status !== "pending" && status !== "running") return;
             seen.add(toolCallId);
@@ -4090,7 +4136,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           for (const toolCallId of awaitedIds.keys()) {
             if (seen.has(toolCallId)) continue;
             const entry = restored.get(toolCallId);
-            if (entry === undefined || entry.nativeThreadId !== nativeThreadId) continue;
+            if (
+              entry === undefined ||
+              entry.nativeThreadId !== nativeThreadId ||
+              isPassiveBackgroundTask(entry.task)
+            )
+              continue;
             seen.add(toolCallId);
             tasks.push({ ...entry.task, awaited: true });
           }
@@ -4098,13 +4149,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         });
         // A listed terminal is live until its `terminal_update` reports an exit status.
         const liveAgentBackgroundWork = (sessionId: string) =>
-          (agentBackgroundWork ?? []).filter(
-            (work) =>
-              work.type !== "terminal" ||
-              typeof work.terminalId !== "string" ||
-              agentTerminalsById.get(sessionScopedId(sessionId, work.terminalId))?.exitStatus ===
-                undefined,
-          );
+          (agentBackgroundWork ?? []).filter((work) => {
+            if (work.type !== "terminal" || typeof work.terminalId !== "string") return true;
+            const terminal = agentTerminalsById.get(sessionScopedId(sessionId, work.terminalId));
+            if (terminal?.exitStatus !== undefined) return false;
+            return !isAsyncInboxListenerCommand(terminal?.command);
+          });
         const pendingAgentBackgroundTerminals = (
           sessionId: string,
         ): ReadonlyArray<OrchestrationV2PendingBackgroundTask> =>
@@ -4116,6 +4166,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               agentTerminalsById
                 .get(sessionScopedId(sessionId, work.terminalId))
                 ?.command?.trim() || undefined;
+            if (isAsyncInboxListenerCommand(description)) return [];
             return [
               {
                 taskId,
@@ -4200,7 +4251,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (previous === undefined) return;
           const pendingBackgroundTasks = [
             // Awaited tool calls leave the roster on their own schedule.
-            ...(previous.pendingBackgroundTasks ?? []).filter((task) => task.awaited === true),
+            ...(previous.pendingBackgroundTasks ?? []).filter(
+              (task) => task.awaited === true && !isPassiveBackgroundTask(task),
+            ),
             ...pendingAgentBackgroundTerminals(sessionId),
           ];
           if (Equal.equals(previous.pendingBackgroundTasks ?? [], pendingBackgroundTasks)) return;
@@ -4283,7 +4336,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             return next;
           });
         });
-
         const failedTurnKeepsCommand = (
           detached: ReadonlyMap<string, ActiveAcpTurn>,
           nativeThreadId: string | undefined,
@@ -4673,7 +4725,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           for (const [toolCallId, owner] of yield* Ref.get(detachedUnawaitedTools)) {
             if (detachedByToolId.has(toolCallId)) continue;
             const tool = owner.tools.get(toolCallId);
-            if (tool === undefined) continue;
+            if (tool === undefined || isPassiveAcpToolCall(tool)) continue;
             const status = toolStatus(tool.status);
             if (status !== "pending" && status !== "running") continue;
             const description = tool.command?.trim() || tool.title?.trim() || undefined;
@@ -7168,7 +7220,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (flavor.toolOutlivesPrompt !== undefined) {
             // A tool that never started has nothing to report later.
             for (const tool of context.tools.values()) {
-              if (ignoreTool?.(tool) === true) continue;
+              if (isPassiveAcpToolCall(tool) || ignoreTool?.(tool) === true) continue;
               if (
                 toolStatus(tool.status) === "running" &&
                 !context.unawaitedToolCallIds.has(tool.toolCallId) &&
@@ -12687,6 +12739,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               task.awaited === true &&
               task.kind === "command" &&
               task.taskId.length > 0 &&
+              !isPassiveBackgroundTask(task) &&
               excludeToolCallIds?.has(task.taskId) !== true,
           );
           if (candidates.length === 0) return;
@@ -12780,6 +12833,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.update(restoredDetachedCommands, (current) => {
                 const next = new Map(current);
                 for (const entry of background.detachedCommands!) {
+                  if (
+                    isPassiveBackgroundTask({
+                      command: entry.command,
+                      description: entry.description,
+                      title: entry.title,
+                    })
+                  ) {
+                    continue;
+                  }
                   next.set(entry.toolCallId, entry);
                 }
                 return next;
@@ -12801,24 +12863,27 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     ...(entry.command === undefined ? {} : { command: entry.command }),
                     awaited: true,
                   };
-                  yield* Ref.update(detachedAwaitedToolIds, (current) => {
-                    if (current.has(entry.toolCallId)) return current;
-                    newlyAwaited.push(entry.toolCallId);
-                    return new Map(current).set(entry.toolCallId, entry.awaitedAtMs ?? nowMs);
-                  });
-                  yield* Ref.update(restoredDetachedAwaitedTasks, (current) =>
-                    current.has(entry.toolCallId)
-                      ? current
-                      : new Map(current).set(entry.toolCallId, {
-                          nativeThreadId: entry.nativeThreadId,
-                          task,
-                        }),
-                  );
+                  if (!isPassiveBackgroundTask(task)) {
+                    yield* Ref.update(detachedAwaitedToolIds, (current) => {
+                      if (current.has(entry.toolCallId)) return current;
+                      newlyAwaited.push(entry.toolCallId);
+                      return new Map(current).set(entry.toolCallId, entry.awaitedAtMs ?? nowMs);
+                    });
+                    yield* Ref.update(restoredDetachedAwaitedTasks, (current) =>
+                      current.has(entry.toolCallId)
+                        ? current
+                        : new Map(current).set(entry.toolCallId, {
+                            nativeThreadId: entry.nativeThreadId,
+                            task,
+                          }),
+                    );
+                  }
                 }
               }
             }
             if (background.restoredDetachedAwaitedTasks?.length) {
               for (const entry of background.restoredDetachedAwaitedTasks) {
+                if (isPassiveBackgroundTask(entry.task)) continue;
                 yield* Ref.update(detachedAwaitedToolIds, (current) => {
                   if (current.has(entry.task.taskId)) return current;
                   newlyAwaited.push(entry.task.taskId);
@@ -13011,6 +13076,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   yield* finalizeTurn(context, "completed");
                   return "detached" as const;
                 }
+                // A passive async inbox listener exits on run completion (`{"status":"turn_ended"}`);
+                // settle directly to Done without detaching it as awaited or recycling the runtime.
+                if (
+                  !settledCommandDetachOnly &&
+                  canDetachOpenPromptCommands &&
+                  [...context.tools.values()].some(isRunningPassiveCommand)
+                ) {
+                  context.unsettledReplyVerifyFiber = undefined;
+                  yield* Deferred.succeed(context.foregroundIdle, undefined).pipe(Effect.ignore);
+                  yield* finalizeTurn(context, "completed");
+                  return "detached" as const;
+                }
                 // Recycling would kill native swarm work; the inactivity watchdog keeps tracking it.
                 if (backgroundActivity !== undefined) return "skipped" as const;
                 context.unsettledReplyVerifyFiber = undefined;
@@ -13112,7 +13189,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             if (!context.promptSettled || context.finalized) return;
             const timeoutMillis = Duration.toMillis(hold.timeout);
             const isRunningCommand = (tool: AcpToolCallState) =>
-              toolStatus(tool.status) === "running" && hold.isCommand(tool);
+              toolStatus(tool.status) === "running" &&
+              !isPassiveAcpToolCall(tool) &&
+              hold.isCommand(tool);
             let quietSince = yield* Clock.currentTimeMillis;
             // Armed even without a command yet: a pending reply can still start one.
             yield* Effect.gen(function* () {
@@ -13167,7 +13246,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (openAgentRequests.size > 0) return true;
           if ((yield* Ref.get(pendingRuntimeRequests)).size > 0) return true;
           for (const tool of context.tools.values()) {
-            if (ignoreTool?.(tool) === true) continue;
+            if (isPassiveAcpToolCall(tool) || ignoreTool?.(tool) === true) continue;
             const status = toolStatus(tool.status);
             if (status === "pending" || status === "running" || status === "waiting") return true;
           }
@@ -13438,12 +13517,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           sessionId: string,
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const asyncInboxActive = yield* mcpSessions.isAsyncInboxActive;
+          const sessionSetup = yield* Ref.get(activeSessionSetup);
+          const sessionCarriesAsyncInbox =
+            sessionSetup !== null &&
+            flavor.sessionCarriesAsyncInbox?.(sessionSetup.initializeResult) === true;
           const toolExposure = mcpToolExposureMode(flavor.deferMcpTools);
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             hasBrowserTools: mcpSession?.capabilities?.has("preview") === true,
+            ...(asyncInboxActive && !sessionCarriesAsyncInbox ? { hasAsyncInbox: true } : {}),
             ...(toolExposure === undefined ? {} : { toolExposure }),
           } satisfies T3AcpInstructionState;
           const userText =
@@ -13499,7 +13584,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   ? {}
                   : { previousState: instructionState }),
               });
-          const sessionSetup = yield* Ref.get(activeSessionSetup);
           // The live value includes the agent's default; only the spec's category is named as effort.
           const thoughtLevel = (yield* runtime.getConfigOptions).find(
             (option) => option.type === "select" && option.category === "thought_level",
@@ -14512,7 +14596,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const knownPendingBackgroundTasks = (
               turnInput.providerThread.pendingBackgroundTasks ??
               previousProviderThread?.pendingBackgroundTasks
-            )?.filter((task) => task.awaited !== true || runningAwaitedTaskIds.has(task.taskId));
+            )?.filter(
+              (task) =>
+                !isPassiveBackgroundTask(task) &&
+                (task.awaited !== true || runningAwaitedTaskIds.has(task.taskId)),
+            );
             // Settling and refreshSettledGoal drop a goal nothing can continue, so a cached one is live.
             const goal =
               goalCommand?.type === "set"
@@ -15707,7 +15795,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     return { matched: matchedDetached };
                   }
                   const runningOutliving = [...context.tools.values()].filter(
-                    (tool) => toolStatus(tool.status) === "running" && outlives(tool),
+                    (tool) =>
+                      toolStatus(tool.status) === "running" &&
+                      !isPassiveAcpToolCall(tool) &&
+                      outlives(tool),
                   );
                   if (awaited) {
                     if (runningOutliving.length === 0) return { matched: matchedDetached };

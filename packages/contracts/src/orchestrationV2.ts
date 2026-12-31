@@ -1486,6 +1486,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   cliproxyRelayInstanceId: Schema.optional(TrimmedNonEmptyString),
   /** Last known CLIProxyAPI serving account ID for soft account affinity across respawns and forks. */
   cliproxyServingAccountId: Schema.optional(TrimmedNonEmptyString),
+  /** Whether this native session has already received the async terminal inbox instruction. */
+  asyncInboxPromptInjected: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;

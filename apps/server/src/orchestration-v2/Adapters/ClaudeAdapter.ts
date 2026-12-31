@@ -8,6 +8,7 @@ import {
   toolOutputImages,
   SEND_TO_USER_TOOL_NAME,
 } from "@t3tools/shared/toolOutput";
+import { isPassiveBackgroundTask } from "@t3tools/shared/asyncInboxListener";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
   canSuggestPrompt,
@@ -3367,6 +3368,7 @@ export function makeClaudeQueryOptions(input: {
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly homeWidgetsAvailable?: boolean;
+  readonly asyncInboxAvailable?: boolean;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -3545,6 +3547,7 @@ export function makeClaudeQueryOptions(input: {
             ? ""
             : t3CodeOrchestrationInstructions({
                 widgetRouting: input.homeWidgetsAvailable === true,
+                asyncInbox: input.asyncInboxAvailable === true,
               }) +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
               CLAUDE_SEND_TO_USER_INSTRUCTIONS +
@@ -8334,6 +8337,33 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const pendingBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Map<string, OrchestrationV2PendingBackgroundTask>>(),
         );
+        // Passive async inbox listener commands never enter the pending roster, awaited set, or
+        // wake-eligible set, even if a later background_tasks_changed omits the raw command.
+        const passiveBackgroundTaskIds = new Set<string>();
+        const passiveBackgroundToolUseIds = new Set<string>();
+        const rememberPassiveBackgroundTask = (taskId: string, toolUseId?: string) => {
+          passiveBackgroundTaskIds.add(taskId);
+          for (const oldest of passiveBackgroundTaskIds) {
+            if (passiveBackgroundTaskIds.size <= LISTED_BACKGROUND_TASK_IDS_MAX) break;
+            passiveBackgroundTaskIds.delete(oldest);
+          }
+          if (toolUseId !== undefined && toolUseId.length > 0) {
+            passiveBackgroundToolUseIds.add(toolUseId);
+            for (const oldest of passiveBackgroundToolUseIds) {
+              if (passiveBackgroundToolUseIds.size <= LISTED_BACKGROUND_TASK_IDS_MAX) break;
+              passiveBackgroundToolUseIds.delete(oldest);
+            }
+          }
+        };
+        const isTrackedPassiveBackgroundTask = (task: {
+          readonly taskId: string;
+          readonly nativeItemId?: string | undefined;
+          readonly command?: string | undefined;
+          readonly description?: string | undefined;
+        }): boolean =>
+          passiveBackgroundTaskIds.has(task.taskId) ||
+          (task.nativeItemId !== undefined && passiveBackgroundToolUseIds.has(task.nativeItemId)) ||
+          isPassiveBackgroundTask(task);
         // Survives roster REPLACE levels, which rebuild every entry without the agent's mark.
         const awaitedBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Set<string>>(),
@@ -9447,6 +9477,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
           for (const task of [...held, ...(previous?.pendingBackgroundTasks ?? [])]) {
             if (
+              !isTrackedPassiveBackgroundTask(task) &&
               !tasks.some((owed) => owed.taskId === task.taskId) &&
               !roster.has(task.taskId) &&
               (yield* isKnownOpaqueBackgroundTaskOnNativeThread(nativeThreadId, task.taskId))
@@ -9591,8 +9622,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           /* Provider events include streaming deltas; avoid a span for each update. */
           Effect.fnUntraced(function* (
             nativeThreadId: string,
-            tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+            rawTasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
           ) {
+            const tasks = rawTasks.filter((task) => {
+              if (isTrackedPassiveBackgroundTask(task)) {
+                rememberPassiveBackgroundTask(task.taskId, task.nativeItemId);
+                return false;
+              }
+              return true;
+            });
             yield* Ref.update(pendingBackgroundTasksByNativeThread, (current) => {
               const updated = new Map(current);
               if (tasks.length === 0) {
@@ -9638,6 +9676,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             nativeThreadId: string,
             task: OrchestrationV2PendingBackgroundTask,
           ) {
+            if (isTrackedPassiveBackgroundTask(task)) {
+              rememberPassiveBackgroundTask(task.taskId, task.nativeItemId);
+              return;
+            }
             const startedWait = yield* Ref.modify(
               pendingBackgroundTasksByNativeThread,
               (current) => {
@@ -14072,10 +14114,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const task = parseClaudeBackgroundTaskEntry(entry, monitorTasks, toolUseIds);
               if (task !== null) {
                 // A foreground command Claude moved to the background first appears here.
-                nextTasks.push({
+                const mergedTask = {
                   ...(yield* backgroundTaskLaunch(input.activeContext, task.nativeItemId)),
                   ...task,
-                });
+                };
+                if (isTrackedPassiveBackgroundTask(mergedTask)) {
+                  rememberPassiveBackgroundTask(mergedTask.taskId, mergedTask.nativeItemId);
+                  continue;
+                }
+                nextTasks.push(mergedTask);
               }
             }
             yield* replacePendingBackgroundTasks(input.nativeThreadId, nextTasks);
@@ -14108,11 +14155,29 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 return updated;
               });
             }
+            const launch = yield* backgroundTaskLaunch(input.activeContext, message.tool_use_id);
+            const candidateTask = {
+              ...launch,
+              ...claudePendingBackgroundTask({
+                taskId: message.task_id,
+                taskType: claudeTaskTypeFromSdkMessage(message),
+                startedByMonitor: false,
+                description:
+                  typeof message.description === "string" ? message.description : undefined,
+                parentTaskId: Reflect.get(message, "parent_task_id"),
+                toolUseId,
+              }),
+            };
+            if (isTrackedPassiveBackgroundTask(candidateTask)) {
+              rememberPassiveBackgroundTask(message.task_id, toolUseId);
+              yield* endClaudeMonitorTasks((taskId) => taskId === message.task_id);
+              return false;
+            }
             if (message.is_backgrounded === false) {
               return false;
             }
             yield* upsertPendingBackgroundTask(input.nativeThreadId, {
-              ...(yield* backgroundTaskLaunch(input.activeContext, message.tool_use_id)),
+              ...launch,
               ...claudePendingBackgroundTask({
                 taskId: message.task_id,
                 taskType: claudeTaskTypeFromSdkMessage(message),
@@ -17953,6 +18018,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
               (flags) => flags.homeWidgets,
             ),
+            asyncInboxAvailable: yield* mcpSessions.isAsyncInboxActive,
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}
@@ -18410,6 +18476,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 const awaitedIds: Array<string> = [];
                 const userActionIds: Array<string> = [];
                 for (const task of persistedTasks) {
+                  if (isTrackedPassiveBackgroundTask(task)) {
+                    rememberPassiveBackgroundTask(task.taskId, task.nativeItemId);
+                    continue;
+                  }
                   if (task.taskId === CLAUDE_SCHEDULED_WAKEUP_TASK.taskId) {
                     if (!scheduledWakeupsByNativeThread.has(nativeThreadId)) {
                       scheduledWakeupsByNativeThread.set(
@@ -20570,6 +20640,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   const awaitedIds: Array<string> = [];
                   const userActionIds: Array<string> = [];
                   for (const task of persistedTasks) {
+                    if (isTrackedPassiveBackgroundTask(task)) {
+                      rememberPassiveBackgroundTask(task.taskId, task.nativeItemId);
+                      continue;
+                    }
                     if (task.taskId === CLAUDE_SCHEDULED_WAKEUP_TASK.taskId) {
                       scheduledWakeupsByNativeThread.set(nativeThreadId, nowMillis);
                       continue;
@@ -20991,7 +21065,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }) {
             const requestedNativeThreadId = providerThread.nativeThreadRef?.nativeId;
             if (requestedNativeThreadId == null) return { matched: [] };
-            const requested = [...new Set(taskIds)];
+            const requested = [...new Set(taskIds)].filter(
+              (taskId) => !passiveBackgroundTaskIds.has(taskId),
+            );
+            if (requested.length === 0) return { matched: [] };
             const readTasks = Effect.gen(function* () {
               const nativeThreadId = resolveAdoptedNativeThreadId(requestedNativeThreadId);
               const roster = rosterForNativeThread(

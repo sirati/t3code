@@ -27,12 +27,14 @@ const QUIC_PORT_ENV = "T3CODE_QUIC_PORT";
 const QUIC_HOST_ENV = "T3CODE_QUIC_HOST";
 const QUIC_REDUNDANCY_ENV = "T3CODE_QUIC_REDUNDANCY";
 const KEEP_SESSIONS_ENV = "T3CODE_KEEP_SESSIONS";
+export const QUIC_SERVER_PROFILE_TOKEN_ENV = "T3CODE_QUIC_SERVER_PROFILE_TOKEN";
 
 export class QuicBridgeServer extends Context.Service<
   QuicBridgeServer,
   {
     readonly getAdvertisedTransport: Effect.Effect<QuicTransportCapability | undefined>;
     readonly advertisedTransportChanges: Stream.Stream<QuicTransportCapability | undefined>;
+    readonly serverProfileToken: string;
   }
 >()("t3/quic/QuicBridgeServer") {}
 
@@ -301,9 +303,11 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const advertisedRef = yield* SubscriptionRef.make<QuicTransportCapability | undefined>(undefined);
+  const serverProfileToken = NodeCrypto.randomBytes(32).toString("hex");
   const service = QuicBridgeServer.of({
     getAdvertisedTransport: SubscriptionRef.get(advertisedRef),
     advertisedTransportChanges: SubscriptionRef.changes(advertisedRef),
+    serverProfileToken,
   });
 
   if (env[QUIC_DISABLED_ENV] === "1") {
@@ -426,6 +430,10 @@ const make = Effect.gen(function* () {
           stdio: ["pipe", "pipe", "pipe"],
           detached: platform !== "win32",
           windowsHide: true,
+          env: {
+            ...process.env,
+            [QUIC_SERVER_PROFILE_TOKEN_ENV]: serverProfileToken,
+          },
         });
         spawned.stdout?.setEncoding("utf8");
         spawned.stdout?.on("data", onStdoutData);

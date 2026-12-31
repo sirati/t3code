@@ -73,6 +73,7 @@ import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
 import * as PullRequestHttp from "./pullRequest/http.ts";
 import * as PreviewHttp from "./preview/http.ts";
 import * as ThreadBrowser from "./preview/ThreadBrowser.ts";
+import * as AndroidApkUpdateRoute from "./mobileUpdate/AndroidApkUpdateRoute.ts";
 import * as SpeechCleanupTagger from "./speech/cleanup/CleanupTagger.ts";
 import * as SpeechModelStore from "./speech/SpeechModelStore.ts";
 import * as LocalSpeechSynthesis from "./speech/LocalSpeechSynthesis.ts";
@@ -1137,6 +1138,7 @@ const layerMakeRoutes = Layer.mergeAll(
     AsyncInboxService.routeLayer,
     PreviewTunnel.routeLayer,
     TerminalHttp.routeLayer,
+    AndroidApkUpdateRoute.layer.pipe(Layer.provide(layerQuicBridgeServer)),
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
     speechStreamRouteLayer,

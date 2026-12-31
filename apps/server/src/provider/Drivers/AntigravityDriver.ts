@@ -118,6 +118,7 @@ import {
 import { ProviderDriverError } from "../Errors.ts";
 import { makeAcpKeeperSpawner, unscopedAgentScope } from "../acpKeeper.ts";
 import { SessionKeeper } from "../SessionKeeper.ts";
+import { DevShellEnvironment, mergeDevShellEnvironment } from "../DevShellEnvironment.ts";
 import {
   AntigravityProbeIncompatibility,
   extractAntigravityThinkingConfigFromModel,
@@ -489,6 +490,8 @@ export const AntigravityDriver: ProviderDriver<
     );
     const capturedCliproxyModelsLookup = yield* CliproxyProviderModelsLookup;
     const capturedCliproxyModelsFetch = yield* CliproxyProviderModelsFetch;
+    const hostEnvironment = yield* HostProcess.Environment;
+    const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const auth: AntigravityAuthConfig = {
       authMethod: settings.authMethod,
@@ -499,7 +502,7 @@ export const AntigravityDriver: ProviderDriver<
     };
     const authConfigIssue = antigravityAuthConfigIssue(auth);
     const processEnvironment = yield* withVendorCliInstallPath(
-      yield* mergeProviderInstanceEnvironment(environment),
+      yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
     );
     const hostPlatform = yield* HostProcess.Platform;
     const userHome = resolveAntigravityUserHome(
@@ -723,16 +726,17 @@ export const AntigravityDriver: ProviderDriver<
         }),
     });
 
-    const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
-      cwd: string,
-      baseEnv: NodeJS.ProcessEnv,
-      profileMcpLogFile?: string,
-      targetModel?: string,
-      pinAccount?: string,
-      relayInstance?: string,
-      localGateway?: AntigravityLocalGatewayConfig,
-      isLocalGateway?: boolean,
-    ): Effect.fn.Return<
+    const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (input: {
+      readonly cwd: string;
+      readonly baseEnv: NodeJS.ProcessEnv;
+      readonly profileMcpLogFile?: string | undefined;
+      readonly includeDevShell?: boolean | undefined;
+      readonly targetModel?: string | undefined;
+      readonly pinAccount?: string | undefined;
+      readonly relayInstance?: string | undefined;
+      readonly localGateway?: AntigravityLocalGatewayConfig | undefined;
+      readonly isLocalGateway?: boolean | undefined;
+    }): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
         readonly spawn: AcpSessionRuntime.AcpSpawnInput;
@@ -741,7 +745,7 @@ export const AntigravityDriver: ProviderDriver<
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
-      const localGatewayMode = localGateway !== undefined || isLocalGateway === true;
+      const localGatewayMode = input.localGateway !== undefined || input.isLocalGateway === true;
       if (!localGatewayMode && authConfigIssue !== null) {
         return yield* new ProviderSetupError({
           instanceId,
@@ -761,11 +765,17 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
+      const devShellsDirectory =
+        devShells?.environment.BASH_ENV !== undefined &&
+        path.isAbsolute(devShells.environment.BASH_ENV)
+          ? path.dirname(devShells.environment.BASH_ENV)
+          : undefined;
       const profile = yield* prepareAntigravityProfile({
         profileDirectory,
         baseEnv: processEnvironment,
         auth,
         userHome,
+        ...(devShellsDirectory !== undefined ? { sandboxReadOnlyPaths: [devShellsDirectory] } : {}),
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -796,32 +806,38 @@ export const AntigravityDriver: ProviderDriver<
         Effect.orElseSucceed((): ReadonlyArray<string> => []),
       );
       const logFile =
-        profileMcpLogFile === undefined
+        input.profileMcpLogFile === undefined
           ? undefined
           : yield* fileSystem
-              .makeDirectory(path.dirname(profileMcpLogFile), { recursive: true })
+              .makeDirectory(path.dirname(input.profileMcpLogFile), { recursive: true })
               .pipe(
-                Effect.as(profileMcpLogFile),
+                Effect.as(input.profileMcpLogFile),
                 Effect.orElseSucceed(() => undefined),
               );
+      const spawnBaseEnv =
+        input.includeDevShell === true
+          ? mergeDevShellEnvironment(input.baseEnv, devShells?.environment, hostEnvironment, {
+              skipExecutable: executable.executablePath,
+            })
+          : input.baseEnv;
       return {
         executable,
         profileMcpNames,
         spawn: buildAntigravityAcpSpawnInput({
           installation: executable,
           profile,
-          cwd,
-          baseEnv,
+          cwd: input.cwd,
+          baseEnv: spawnBaseEnv,
           auth,
           logFile,
           ...(localGatewayMode
-            ? localGateway === undefined
+            ? input.localGateway === undefined
               ? {}
-              : { localGateway }
+              : { localGateway: input.localGateway }
             : {
-                targetModel,
-                pinAccount,
-                relayInstance,
+                targetModel: input.targetModel,
+                pinAccount: input.pinAccount,
+                relayInstance: input.relayInstance,
               }),
         }),
       };
@@ -918,8 +934,8 @@ export const AntigravityDriver: ProviderDriver<
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
-      // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
-      // agent's shell through `baseEnv`.
+      // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables and project
+      // dev-shell hooks only reach the agent's shell through `baseEnv`.
       const {
         processEnvironment: threadEnvironment,
         profileMcpLogFile,
@@ -932,6 +948,9 @@ export const AntigravityDriver: ProviderDriver<
         isLocalGateway: explicitIsLocalGateway,
         ...runtimeInput
       } = input;
+      if (devShells !== undefined) {
+        yield* devShells.prepare(runtimeInput.cwd);
+      }
       const mergedBaseEnv =
         threadEnvironment === undefined
           ? processEnvironment
@@ -973,16 +992,17 @@ export const AntigravityDriver: ProviderDriver<
           (scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId));
         resolvedRelayInstance = relayInstance ?? (yield* random.uuidV4());
       }
-      const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
-        runtimeInput.cwd,
-        mergedBaseEnv,
+      const { executable, spawn, profileMcpNames } = yield* prepareSpawn({
+        cwd: runtimeInput.cwd,
+        baseEnv: mergedBaseEnv,
         profileMcpLogFile,
-        localGatewayMode ? undefined : requestedModel,
-        resolvedPinAccount,
-        resolvedRelayInstance,
-        resolvedLocalGateway,
-        localGatewayMode,
-      );
+        includeDevShell: true,
+        targetModel: localGatewayMode ? undefined : requestedModel,
+        pinAccount: resolvedPinAccount,
+        relayInstance: resolvedRelayInstance,
+        localGateway: resolvedLocalGateway,
+        isLocalGateway: localGatewayMode,
+      });
       const agentScope = yield* AgentScope;
       const kept =
         sessionKeeper === undefined || keeperPath === undefined || session === undefined
@@ -1083,6 +1103,12 @@ export const AntigravityDriver: ProviderDriver<
         ...runtime,
         profileMcpLogFile: sharedLogFile,
         isSharedProcess,
+        prompt: (payload, promptOptions) =>
+          devShells === undefined
+            ? runtime.prompt(payload, promptOptions)
+            : devShells
+                .prepare(runtimeInput.cwd)
+                .pipe(Effect.andThen(runtime.prompt(payload, promptOptions))),
         setMode: (modeId: string) =>
           runtime.getModeState.pipe(
             Effect.flatMap((modeState) =>
@@ -1166,7 +1192,7 @@ export const AntigravityDriver: ProviderDriver<
               }),
           ),
         );
-      const { spawn } = yield* prepareSpawn(cwd, processEnvironment);
+      const { spawn } = yield* prepareSpawn({ cwd, baseEnv: processEnvironment });
       const failed = (detail: string, cause?: unknown) =>
         new ProviderSetupError({ instanceId, operation: "start", detail, cause });
       // Without a display it prints the link only, instead of opening a browser on this machine.

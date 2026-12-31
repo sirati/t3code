@@ -19,6 +19,7 @@ import {
 import {
   ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT,
   ANTIGRAVITY_YIELD_TO_FORK_PROMPT,
+  type BusyForkPolicy,
   CachePreservingForkError,
   DEFAULT_BUSY_FORK_MAX_AGE_MS,
   DEFAULT_BUSY_FORK_MAX_NEW_TOKENS,
@@ -43,6 +44,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
@@ -65,6 +67,7 @@ import {
   makeCliproxyAccountPinStore,
 } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapterSupport.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
@@ -152,6 +155,7 @@ function makeHarness(options: {
   readonly autoBindSideChat?: boolean;
   readonly pendingForkProviderThread?: boolean;
   readonly failBindStream?: boolean;
+  readonly busyForkPolicySetting?: Partial<BusyForkPolicy>;
   readonly configOverride?: Partial<SideChatCacheForkService.SideChatCacheForkConfig>;
   readonly sqlClient?: SqlClient.SqlClient;
   readonly onSteer?: (input: {
@@ -853,6 +857,16 @@ function makeHarness(options: {
         }),
     } as unknown as WorkspaceProfileService.WorkspaceProfileService["Service"];
 
+    const serverSettingsStub = {
+      getSettings: Effect.succeed({
+        ...DEFAULT_SERVER_SETTINGS,
+        busyForkPolicy: {
+          ...DEFAULT_SERVER_SETTINGS.busyForkPolicy,
+          ...options.busyForkPolicySetting,
+        },
+      }),
+    } as unknown as ServerSettings.ServerSettingsService["Service"];
+
     const deps = Layer.mergeAll(
       Layer.succeed(Orchestrator.OrchestratorV2, orchestratorStub),
       Layer.succeed(EventSink.EventSinkV2, eventSinkStub),
@@ -860,6 +874,7 @@ function makeHarness(options: {
       Layer.succeed(ProviderRegistry.ProviderRegistry, providerRegistryStub),
       Layer.succeed(ForkCacheMonitor.ForkCacheMonitor, monitorStub),
       Layer.succeed(WorkspaceProfileService.WorkspaceProfileService, workspaceProfilesStub),
+      Layer.succeed(ServerSettings.ServerSettingsService, serverSettingsStub),
       Layer.succeed(CliproxyAccountPinStore, pinStore),
       Layer.succeed(
         SideChatCacheForkService.SideChatCacheForkConfigOverride,
@@ -1630,15 +1645,13 @@ describe("SideChatCacheForkService (unified cache-preserving fork)", () => {
         expect(outFresh.strategy).toBe("passthrough");
         expect(outFresh.skipReason).toBe("busy_native_supported");
 
-        // 3. Busy Codex over busyForkPolicy threshold -> yields & continues
+        // 3. Busy Codex over ServerSettings busyForkPolicy threshold -> yields & continues
         const heavyCodex = yield* makeHarness({
           driver: "codex",
           busy: true,
           completedTurnTokenUsageUsed: 20_000,
           activeTurnTokenUsageUsed: 23_000,
-          configOverride: {
-            busyForkPolicy: { defaultStrategy: "auto", maxNewTokensForDirectFork: 2_000 },
-          },
+          busyForkPolicySetting: { defaultStrategy: "auto", maxNewTokensForDirectFork: 2_000 },
         });
         const cmdHeavy = makeMessageDispatchCommand({ threadId: heavyCodex.sideChatThreadId });
         const outHeavy = yield* Effect.flatMap(

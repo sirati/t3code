@@ -319,6 +319,10 @@ export const runForkLoop = Effect.fn("ForkSendService.runForkLoop")(function* (
           : {}),
         ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
         initialPrompt: input.taskPrompt,
+        ...(input.busyForkStrategy === undefined
+          ? {}
+          : { busyForkStrategy: input.busyForkStrategy }),
+        ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
         createdBy: "system",
         creationSource: "server",
       })

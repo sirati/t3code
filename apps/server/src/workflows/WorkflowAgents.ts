@@ -1,6 +1,7 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's Digest is effectful; a sync hash keeps agentMessageId a plain function.
 import * as NodeCrypto from "node:crypto";
 
+import type { BusyForkPolicy, BusyForkStrategy } from "@t3tools/contracts/forkCacheMonitor";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -147,6 +148,8 @@ export class WorkflowAgents extends Context.Service<
       readonly askSourceToListPreserved?: boolean | undefined;
       readonly sideChat?: boolean | undefined;
       readonly model?: AgentModel | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     }) => Effect.Effect<
       {
         readonly threadId: string;
@@ -168,6 +171,8 @@ export class WorkflowAgents extends Context.Service<
       readonly reflectionPrompt?: string | undefined;
       readonly title?: string | undefined;
       readonly model?: AgentModel | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     }) => Effect.Effect<
       {
         readonly baseThreadId: string;
@@ -185,6 +190,8 @@ export class WorkflowAgents extends Context.Service<
       readonly subject?: string | undefined;
       readonly body: string;
       readonly bypassTriage?: boolean | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     }) => Effect.Effect<
       {
         readonly messageId: string;

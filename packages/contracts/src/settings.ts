@@ -100,6 +100,11 @@ import {
 } from "./threadViews.ts";
 import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
 import { MailboxHarnessConfigMap } from "./agentCity.ts";
+import {
+  BusyForkPolicy,
+  BusyForkPolicyPatch,
+  DEFAULT_BUSY_FORK_POLICY,
+} from "./forkCacheMonitor.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -1907,6 +1912,10 @@ export const ServerSettings = Schema.Struct({
   mailboxHarnessConfigs: MailboxHarnessConfigMap.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Default strategy and freshness thresholds when forking a thread with an active turn. */
+  busyForkPolicy: BusyForkPolicy.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BUSY_FORK_POLICY)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1943,6 +1952,7 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "cloudSpeechCredentials",
   "observability",
   "sourceControlWritingStyle",
+  "busyForkPolicy",
 ]);
 
 const LEGACY_PROJECT_OVERRIDE_KEYS = [
@@ -2648,6 +2658,7 @@ export const ServerSettingsPatch = Schema.Struct({
   workspacesUpdatedAt: Schema.optionalKey(Schema.String),
   forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
   mailboxHarnessConfigs: Schema.optionalKey(MailboxHarnessConfigMap),
+  busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

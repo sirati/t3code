@@ -360,6 +360,56 @@ describe("ThreadCompactService", () => {
   );
 
   it.effect(
+    "forwards busyForkStrategy and busyForkPolicy from forkWithHandoff and runForkLoop into CachePreservingForkService",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeTestHarness({
+          driver: "claudeAgent",
+          useCachePreservingFork: true,
+          reflectionOutput: { hasNewInfo: false },
+          replyByThreadText: () => "Done.",
+        });
+        const sourceThread = ThreadId.make("thread:busy-claude-source");
+        harness.registerThread(sourceThread, "Busy Claude Thread");
+
+        yield* Effect.flatMap(ThreadCompactService.ThreadCompactService, (svc) =>
+          Effect.gen(function* () {
+            yield* svc.forkWithHandoff({
+              sourceThreadId: sourceThread,
+              role: "reviewer",
+              busyForkStrategy: "yield_current_turn",
+              busyForkPolicy: { maxNewTokensForDirectFork: 2_500 },
+              message: "Review active work at T = now.",
+            });
+
+            yield* svc.runForkLoop({
+              baseThreadId: sourceThread,
+              taskPrompt: "Check CI status without interrupting main.",
+              busyForkStrategy: "last_completed_turn",
+              busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 600_000 },
+            });
+          }),
+        ).pipe(Effect.provide(harness.layer));
+
+        expect(harness.cacheForkCalls).toHaveLength(2);
+        expect(harness.cacheForkCalls[0]).toMatchObject({
+          threadId: sourceThread,
+          forkKind: "fork",
+          busyForkStrategy: "yield_current_turn",
+          busyForkPolicy: { maxNewTokensForDirectFork: 2_500 },
+        });
+        expect(harness.cacheForkCalls[1]).toMatchObject({
+          threadId: sourceThread,
+          forkKind: "compact_loop",
+          asSubagent: true,
+          busyForkStrategy: "last_completed_turn",
+          busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 600_000 },
+        });
+        expect(harness.cacheForkCalls[1]?.sideChat).toBeUndefined();
+      }),
+  );
+
+  it.effect(
     "inherits workspace affinity only for listed forkWithHandoff calls and never for sideChat forks or runForkLoop",
     () =>
       Effect.gen(function* () {

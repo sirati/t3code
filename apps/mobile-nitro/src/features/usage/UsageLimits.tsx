@@ -19,6 +19,7 @@ import {
   collectExternalUsageLinks,
   collectLimitNotices,
   cursorUsageWindowDetails,
+  limitPoolHeading,
 } from "@t3tools/shared/usageLimitsCopy";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
@@ -424,7 +425,8 @@ const LimitPoolCard = memo(function LimitPoolCard(props: {
   const colors = useProviderColors();
   const m = useMessages();
   const single = pool.accounts.length === 1 ? pool.accounts[0] : undefined;
-  const label = providerClients.get(pool.driver)?.label ?? pool.driver;
+  const provider = providerClients.get(pool.driver)?.label ?? pool.driver;
+  const label = limitPoolHeading(pool, provider);
   const heading = (
     <View layout={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8 }}>
       <ProviderIcon driver={pool.driver} size={20} />
@@ -432,7 +434,7 @@ const LimitPoolCard = memo(function LimitPoolCard(props: {
         <Text fontSize={16} fontWeight="medium" color={theme.foreground} numberOfLines={2}>
           {label}
         </Text>
-        {single?.displayName && single.displayName !== label ? (
+        {single?.displayName && single.displayName !== provider ? (
           <Text fontSize={13} color={theme.secondary} numberOfLines={1}>
             {single.displayName}
           </Text>
@@ -630,7 +632,7 @@ export function useUsageLimitBlocks(props: {
     if (!enabled) return [];
     const selected = selectPresentations(presentations, selectedEnvironmentIds);
     const pools = collectLimitPools(collectLimitAccounts(selected), now);
-    const quotaSources = collectHttpQuotaSources(selected);
+    const quotaSources = collectHttpQuotaSources(selected, now);
     const notices = collectLimitNotices(selected, m);
     const externalLinks = collectExternalUsageLinks(selected, m);
     const blocks: { readonly key: string; readonly node: ReactNode; readonly signature: string }[] =
@@ -674,7 +676,7 @@ export function useUsageLimitBlocks(props: {
     }
     for (const pool of pools) {
       blocks.push({
-        key: `limits:pool:${pool.driver}`,
+        key: `limits:pool:${pool.id}`,
         signature: JSON.stringify([pool, now, environmentIds]),
         node: <LimitPoolCard pool={pool} now={now} environmentIds={environmentIds} />,
       });

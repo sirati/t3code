@@ -4,6 +4,8 @@ import type { EnvironmentScopeRequiredError } from "@t3tools/contracts/environme
 import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   WORKSPACE_PROFILES_CAPABILITY,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
 } from "@t3tools/contracts/environment";
 import {
   EnvironmentHttpApi,
@@ -140,25 +142,27 @@ const remoteApiBaseUrl = (httpBaseUrl: string): string => {
 // outside the CORS allowlist fails the preflight to other servers.
 const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration/");
 
-const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [WORKSPACE_PROFILES_CAPABILITY] as const;
+const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
+  WORKSPACE_PROFILES_CAPABILITY,
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
+].join(",");
 
 /** The URL an orchestration request sends, for signing; other URLs are returned as is. */
-export const withProxyLimitRecoveryCapability = (url: string): string => {
-  if (!isOrchestrationRequest(url)) return url;
-  const suffix = HTTP_ORCHESTRATION_CLIENT_CAPABILITIES.map(
-    (capability) => `${CLIENT_CAPABILITIES_QUERY_PARAM}=${capability}`,
-  ).join("&");
-  return `${url}${url.includes("?") ? "&" : "?"}${suffix}`;
-};
+export const withProxyLimitRecoveryCapability = (url: string): string =>
+  isOrchestrationRequest(url)
+    ? `${url}${url.includes("?") ? "&" : "?"}${CLIENT_CAPABILITIES_QUERY_PARAM}=${HTTP_ORCHESTRATION_CLIENT_CAPABILITIES}`
+    : url;
 
-const declareProxyLimitRecovery = HttpClient.mapRequest((request) => {
-  if (!isOrchestrationRequest(request.url)) return request;
-  let next = request;
-  for (const capability of HTTP_ORCHESTRATION_CLIENT_CAPABILITIES) {
-    next = HttpClientRequest.appendUrlParam(next, CLIENT_CAPABILITIES_QUERY_PARAM, capability);
-  }
-  return next;
-});
+const declareProxyLimitRecovery = HttpClient.mapRequest((request) =>
+  isOrchestrationRequest(request.url)
+    ? HttpClientRequest.appendUrlParam(
+        request,
+        CLIENT_CAPABILITIES_QUERY_PARAM,
+        HTTP_ORCHESTRATION_CLIENT_CAPABILITIES,
+      )
+    : request,
+);
 
 export const makeEnvironmentHttpApiClient = (httpBaseUrl: string) =>
   HttpApiClient.make(EnvironmentHttpApi, {

@@ -25,6 +25,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ScopedSwitchRow } from "../../components/ui/ScopedSwitchRow";
 import { useEnvironments } from "../../state/environments";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
+import { isMobileQuicAvailable } from "../../native/quicTunnel";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
@@ -94,6 +95,23 @@ export function SettingsLabsRouteScreen() {
                 onPress={() => void savePreferences({ hiddenSettingsUnlocked: false })}
               />
             )}
+          </View>
+        ) : null}
+        {isMobileQuicAvailable() ? (
+          <View className="gap-3">
+            <SettingsSection title={gt`Transport`}>
+              <SettingsSwitchRow
+                icon="bolt.horizontal.circle"
+                label={gt`QUIC + quinn-bulk transport`}
+                value={preferences.value.quicTransportEnabled !== false}
+                onValueChange={(value) => {
+                  void savePreferences({ quicTransportEnabled: value });
+                }}
+              />
+            </SettingsSection>
+            <Text className="px-2 text-sm text-foreground-muted">
+              {gt`Route remote endpoints over native QUIC with 0-RTT reconnects and parallel quinn-bulk transfers. Live per-endpoint health, charts, and traffic class controls are in Settings → Environments.`}
+            </Text>
           </View>
         ) : null}
         <MachineBetaSection

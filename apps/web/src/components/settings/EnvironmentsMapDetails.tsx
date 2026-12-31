@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
+import { connectionRoutes, connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import type { PeerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
 import { peerLinkStatusText } from "@t3tools/client-runtime/link-form";
 import { AuthMcpClientAccess } from "@t3tools/contracts/auth";
@@ -17,6 +17,7 @@ import { textDirection } from "~/textDirection";
 import type { EnvironmentPresentation } from "~/state/environments";
 import type { AddEnvironmentPrefill } from "~/state/linkedThreadView";
 import { peerLinkEnvironment } from "~/state/peerLinks";
+import { usePreparedConnection } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useClientSettings } from "../../hooks/useSettings";
 import { accessConfig } from "../auth/ConnectAgentSurface";
@@ -25,6 +26,11 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { formatAccessTimestamp } from "./ConnectionsSettings.logic";
 import { EnvironmentRow, EnvironmentTransportLabel } from "./EnvironmentRow";
+import {
+  EndpointQuicConnectivityPanel,
+  EndpointQuicConnectivityToggle,
+  useEndpointQuicConnectivity,
+} from "./EndpointQuicConnectivity";
 import {
   type FleetEnvironmentNode,
   type FleetFocus,
@@ -683,6 +689,52 @@ function LinkList({
   );
 }
 
+function NonSavedEnvironmentRow({
+  environment,
+}: {
+  readonly environment: EnvironmentPresentation;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const prepared = usePreparedConnection(environment.environmentId);
+  const quicConnectivity = useEndpointQuicConnectivity({
+    routes: connectionRoutes(environment.entry),
+    preparedHttpBaseUrl: prepared._tag === "Some" ? prepared.value.httpBaseUrl : null,
+  });
+  return (
+    <EnvironmentRow
+      kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+      label={environment.label}
+      subtitle={
+        <span className="flex min-w-0 items-center gap-1">
+          <span className="min-w-0 truncate">
+            <EnvironmentTransportLabel environment={environment} />
+            {" · "}
+            {connectionStatusTitle(environment.connection, m)}
+            {environment.serverConfig
+              ? ` · ${
+                  environment.connection.phase === "connected"
+                    ? environment.serverConfig.environment.serverVersion
+                    : gt`Last known host version ${{ version: environment.serverConfig.environment.serverVersion }}`
+                }`
+              : ""}
+          </span>
+          <EndpointQuicConnectivityToggle
+            environmentId={environment.environmentId}
+            connectivity={quicConnectivity}
+          />
+        </span>
+      }
+      detail={
+        <EndpointQuicConnectivityPanel
+          environmentId={environment.environmentId}
+          connectivity={quicConnectivity}
+        />
+      }
+    />
+  );
+}
+
 function NodeDetails({
   node,
   graph,
@@ -699,7 +751,6 @@ function NodeDetails({
   readonly onSelect: (focus: FleetFocus) => void;
 }) {
   const gt = useGT();
-  const m = useMessages();
   const labelOf = (id: string) => graph.nodes.find((entry) => entry.id === id)?.label ?? "";
   if (node.kind === "client") {
     const hosts = graph.nodes.filter((entry) => entry.kind === "environment");
@@ -792,27 +843,7 @@ function NodeDetails({
   const loaded = node.outgoing === "loaded";
   return (
     <>
-      {saved ??
-        (environment ? (
-          <EnvironmentRow
-            kind={resolveEnvironmentMachineKind(environment.serverConfig)}
-            label={environment.label}
-            subtitle={
-              <>
-                <EnvironmentTransportLabel environment={environment} />
-                {" · "}
-                {connectionStatusTitle(environment.connection, m)}
-                {environment.serverConfig
-                  ? ` · ${
-                      environment.connection.phase === "connected"
-                        ? environment.serverConfig.environment.serverVersion
-                        : gt`Last known host version ${{ version: environment.serverConfig.environment.serverVersion }}`
-                    }`
-                  : ""}
-              </>
-            }
-          />
-        ) : null)}
+      {saved ?? (environment ? <NonSavedEnvironmentRow environment={environment} /> : null)}
       <div className={cn(SECTION, "space-y-3 border-t border-border/60")}>
         {environment && saved !== null ? <Reconnect environment={environment} /> : null}
         {note ? <p className="max-w-2xl text-muted-foreground">{note}</p> : null}

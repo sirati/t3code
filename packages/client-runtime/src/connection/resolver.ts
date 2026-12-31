@@ -48,6 +48,7 @@ import {
   orchestrationProtocolCompatibilityError,
 } from "./compatibility.ts";
 import { credentialConnectionId } from "./routes.ts";
+import { isLoopbackHttpBaseUrl, resolveBearerWithQuic } from "./quicRoutePolicy.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 
 export class ConnectionResolver extends Context.Service<
@@ -78,34 +79,71 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
   const auth = yield* ClientCapabilities.PrimaryEnvironmentAuth;
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const quicGateway = yield* ClientCapabilities.QuicTunnelGateway;
 
   return Effect.fn("clientRuntime.connection.broker.primary")(function* (
     target: PrimaryConnectionTarget,
   ) {
+    const tunneled = !isLoopbackHttpBaseUrl(target.httpBaseUrl)
+      ? yield* quicGateway.resolvePinned !== undefined
+          ? quicGateway
+              .resolvePinned({
+                httpBaseUrl: target.httpBaseUrl,
+                wsBaseUrl: target.wsBaseUrl,
+              })
+              .pipe(
+                Effect.filterOrElse(Option.isSome, () =>
+                  quicGateway.resolve({
+                    httpBaseUrl: target.httpBaseUrl,
+                    wsBaseUrl: target.wsBaseUrl,
+                  }),
+                ),
+              )
+          : quicGateway.resolve({
+              httpBaseUrl: target.httpBaseUrl,
+              wsBaseUrl: target.wsBaseUrl,
+            })
+      : Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+    const httpBaseUrl = Option.isSome(tunneled) ? tunneled.value.httpBaseUrl : target.httpBaseUrl;
+    const wsBaseUrl = Option.isSome(tunneled) ? tunneled.value.wsBaseUrl : target.wsBaseUrl;
+    const quicRpc =
+      Option.isSome(tunneled) &&
+      tunneled.value.tunnelKey !== undefined &&
+      tunneled.value.quicRpcStreams !== false
+        ? {
+            tunnelKey: tunneled.value.tunnelKey,
+            httpBaseUrl: tunneled.value.httpBaseUrl,
+            ...(tunneled.value.quicChannelPool === true ? { quicChannelPool: true } : {}),
+          }
+        : undefined;
+
     const bearerToken = yield* auth.bearerToken;
     if (Option.isNone(bearerToken)) {
-      const url = rpcSocketUrl(target.wsBaseUrl);
+      const url = rpcSocketUrl(wsBaseUrl);
       yield* appendClientAnalyticsParams(url, presentation.metadata, "direct");
       return {
         environmentId: target.environmentId,
         label: target.label,
-        httpBaseUrl: target.httpBaseUrl,
+        httpBaseUrl,
         socketUrl: url.toString(),
         httpAuthorization: null,
         target,
+        ...(quicRpc === undefined ? {} : { quicRpc }),
       } satisfies PreparedConnection;
     }
 
     const authorized = yield* remote.authorizeBearer({
       expectedEnvironmentId: target.environmentId,
-      httpBaseUrl: target.httpBaseUrl,
-      wsBaseUrl: target.wsBaseUrl,
+      httpBaseUrl,
+      wsBaseUrl,
       bearerToken: bearerToken.value,
       connectionMethod: "direct",
+      ...(Option.isSome(tunneled) ? { tunneled: true } : {}),
     });
     return {
       ...authorized,
       target,
+      ...(quicRpc === undefined ? {} : { quicRpc }),
     } satisfies PreparedConnection;
   });
 });
@@ -113,6 +151,72 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
 const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")(function* () {
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const quicGateway = yield* ClientCapabilities.QuicTunnelGateway;
+  const httpClient = yield* HttpClient.HttpClient;
+
+  const authorizeWithEndpoint = Effect.fn("clientRuntime.connection.broker.authorizeWithEndpoint")(
+    function* (
+      entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
+      profile: BearerConnectionProfile,
+      httpBaseUrl: string,
+      wsBaseUrl: string,
+      tunneled: boolean,
+      quicTunnelKey?: string,
+      quicRpcEligible = true,
+      quicChannelPoolEligible = false,
+    ) {
+      const target = entry.target;
+      const quicRpc =
+        tunneled && quicTunnelKey !== undefined && quicRpcEligible
+          ? {
+              tunnelKey: quicTunnelKey,
+              httpBaseUrl,
+              ...(quicChannelPoolEligible ? { quicChannelPool: true } : {}),
+            }
+          : undefined;
+      if (profile.authorization === "t3-connect") {
+        const authorized = yield* remote.authorizeDpop({
+          expectedEnvironmentId: target.environmentId,
+          directEndpoint: { httpBaseUrl, wsBaseUrl, ...(tunneled ? { tunneled: true } : {}) },
+        });
+        return {
+          ...authorized,
+          target,
+          ...(quicRpc === undefined ? {} : { quicRpc }),
+        } satisfies PreparedConnection;
+      }
+      const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
+            onSome: Effect.succeed,
+          }),
+        ),
+      );
+      const authorized =
+        credential._tag === "DpopConnectionCredential"
+          ? yield* remote.authorizeDirectDpop({
+              expectedEnvironmentId: target.environmentId,
+              connectionId: credentialConnectionId(target.connectionId),
+              httpBaseUrl,
+              wsBaseUrl,
+              ...(tunneled ? { tunneled: true } : {}),
+            })
+          : yield* remote.authorizeBearer({
+              expectedEnvironmentId: target.environmentId,
+              httpBaseUrl,
+              wsBaseUrl,
+              bearerToken: credential.token,
+              connectionMethod: "direct",
+              ...(tunneled ? { tunneled: true } : {}),
+            });
+      return {
+        ...authorized,
+        target,
+        ...(quicRpc === undefined ? {} : { quicRpc }),
+      } satisfies PreparedConnection;
+    },
+  );
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
@@ -135,40 +239,33 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         actual: profile.environmentId,
       });
     }
-    if (profile.authorization === "t3-connect") {
-      const authorized = yield* remote.authorizeDpop({
-        expectedEnvironmentId: target.environmentId,
-        directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
-      });
-      return { ...authorized, target } satisfies PreparedConnection;
-    }
-    const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
-          onSome: Effect.succeed,
-        }),
-      ),
-    );
-    const authorized =
-      credential._tag === "DpopConnectionCredential"
-        ? yield* remote.authorizeDirectDpop({
-            expectedEnvironmentId: target.environmentId,
-            connectionId: credentialConnectionId(target.connectionId),
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
-          })
-        : yield* remote.authorizeBearer({
-            expectedEnvironmentId: target.environmentId,
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
-            bearerToken: credential.token,
-            connectionMethod: "direct",
-          });
-    return {
-      ...authorized,
-      target,
-    } satisfies PreparedConnection;
+
+    return yield* resolveBearerWithQuic({
+      entry,
+      profile,
+      quicGateway,
+      httpClient,
+      remote,
+      credentials,
+      authorizeWithEndpoint: (
+        httpBaseUrl,
+        wsBaseUrl,
+        tunneled,
+        quicTunnelKey,
+        quicRpcEligible,
+        quicChannelPoolEligible,
+      ) =>
+        authorizeWithEndpoint(
+          entry,
+          profile,
+          httpBaseUrl,
+          wsBaseUrl,
+          tunneled,
+          quicTunnelKey,
+          quicRpcEligible,
+          quicChannelPoolEligible,
+        ),
+    });
   });
 });
 
@@ -267,6 +364,7 @@ export const make = Effect.gen(function* () {
   const relay = yield* makeRelayBroker();
   const ssh = yield* makeSshBroker();
   const httpClient = yield* HttpClient.HttpClient;
+  const quicRpcTransport = yield* ClientCapabilities.QuicRpcTransport;
 
   const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
     entry: ConnectionCatalogEntry,
@@ -318,10 +416,25 @@ export const make = Effect.gen(function* () {
     if (compatibilityError !== null) {
       return yield* compatibilityError;
     }
+    const { quicRpc: candidateQuicRpc, ...restPrepared } = prepared;
+    const quicRpc =
+      candidateQuicRpc !== undefined &&
+      quicRpcTransport.available &&
+      descriptor.capabilities.quicTransport?.quicRpcStreams === true
+        ? {
+            tunnelKey: candidateQuicRpc.tunnelKey,
+            httpBaseUrl: candidateQuicRpc.httpBaseUrl,
+            ...(candidateQuicRpc.quicChannelPool === true &&
+            descriptor.capabilities.quicTransport?.quicChannelPool === true
+              ? { quicChannelPool: true }
+              : {}),
+          }
+        : undefined;
     return {
-      ...prepared,
+      ...restPrepared,
       descriptor,
       socketUrl: appendOrchestrationProtocol(prepared.socketUrl),
+      ...(quicRpc === undefined ? {} : { quicRpc }),
     };
   });
 

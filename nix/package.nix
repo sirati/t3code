@@ -25,6 +25,8 @@
   t3code-resource-monitor,
   t3code-session-keeper,
   t3code-dictation-addon,
+  t3code-quic-bridge,
+  t3code-quic-node,
   git,
   git-lfs,
   pnpmConfigHook,
@@ -162,6 +164,7 @@ stdenv.mkDerivation (
       makeWrapper ${lib.getExe nodejs} "$out"/bin/t3 \
         --set-default T3CODE_RESOURCE_MONITOR_PATH ${lib.getExe t3code-resource-monitor} \
         --set-default T3CODE_SESSION_KEEPER_PATH ${lib.getExe t3code-session-keeper} \
+        --set-default T3CODE_QUIC_BRIDGE_PATH ${lib.getExe t3code-quic-bridge} \
     ''
     + lib.optionalString (stdenv.hostPlatform.isLinux && chromium != null) ''
       --set-default T3CODE_PREVIEW_BROWSER_PATH ${lib.getExe chromium} \
@@ -179,6 +182,7 @@ stdenv.mkDerivation (
       makeWrapper ${lib.getExe electron} "$out"/bin/t3code-desktop \
         --add-flags "$out"/libexec/t3code/apps/desktop \
         --set-default T3CODE_RESOURCE_MONITOR_PATH ${lib.getExe t3code-resource-monitor} \
+        --set-default T3CODE_QUIC_ADDON_PATH ${t3code-quic-node}/lib/${t3code-quic-node.addonName} \
     ''
     + lib.optionalString (stdenv.hostPlatform.isLinux && chromium != null) ''
       --set-default T3CODE_PREVIEW_BROWSER_PATH ${lib.getExe chromium} \
@@ -259,6 +263,8 @@ stdenv.mkDerivation (
     passthru = {
       resourceMonitor = t3code-resource-monitor;
       sessionKeeper = t3code-session-keeper;
+      quicBridge = t3code-quic-bridge;
+      quicNode = t3code-quic-node;
     };
 
     meta = {

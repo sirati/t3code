@@ -4,9 +4,14 @@ import type {
   DesktopSshEnvironmentBootstrap,
   DesktopSshEnvironmentTarget,
 } from "@t3tools/contracts/ipc";
+import type {
+  QuicRpcStreamEvent,
+  QuicRpcStreamOpenRequest,
+} from "@t3tools/contracts/quicTransport";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import type * as Option from "effect/Option";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import type { ConnectionAttemptError } from "../connection/model.ts";
 
@@ -120,3 +125,75 @@ export class SshEnvironmentGateway extends Context.Service<
     ) => Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@t3tools/client-runtime/platform/capabilities/SshEnvironmentGateway") {}
+
+export interface QuicTunneledEndpoint {
+  readonly httpBaseUrl: string;
+  readonly wsBaseUrl: string;
+  readonly tunnelKey?: string;
+  readonly quicRpcStreams?: boolean;
+  readonly quicChannelPool?: boolean;
+}
+
+export class QuicRpcTransportError extends Schema.TaggedError<QuicRpcTransportError>()(
+  "QuicRpcTransportError",
+  {
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+export interface QuicRpcTransportService {
+  readonly available: boolean;
+  readonly openStream: (
+    request: QuicRpcStreamOpenRequest,
+  ) => Effect.Effect<number, QuicRpcTransportError>;
+  readonly closeStream: (streamId: number) => Effect.Effect<void>;
+  readonly subscribeEvents: (listener: (event: QuicRpcStreamEvent) => void) => () => void;
+  readonly resolveCookieRpcTicket?: (
+    httpBaseUrl: string,
+  ) => Effect.Effect<string, QuicRpcTransportError>;
+}
+
+/**
+ * Optional native direct QUIC RPC stream transport provided by Desktop (Electron IPC -> N-API)
+ * and Mobile (Expo NativeModule -> JNI / C-FFI). Defaults to unavailable so plain web browsers
+ * and tests keep using WebSocket `/ws`.
+ */
+export class QuicRpcTransport extends Context.Reference<QuicRpcTransportService>(
+  "@t3tools/client-runtime/platform/capabilities/QuicRpcTransport",
+  {
+    defaultValue: () => ({
+      available: false,
+      openStream: () =>
+        Effect.fail(
+          new QuicRpcTransportError({ message: "QUIC RPC stream transport is unavailable." }),
+        ),
+      closeStream: () => Effect.void,
+      subscribeEvents: () => () => {},
+    }),
+  },
+) {}
+
+/**
+ * Optional native QUIC flaky-link tunnel gateway provided by Desktop and Mobile.
+ * Defaults to a no-op so browser clients and tests keep using direct TCP.
+ */
+export class QuicTunnelGateway extends Context.Reference<{
+  /**
+   * Dial QUIC immediately using a previously pinned certificate fingerprint (no prior HTTPS
+   * discovery round-trip). Returns `Option.none()` when no pin exists yet or dialing fails.
+   */
+  readonly resolvePinned?: (input: {
+    readonly httpBaseUrl: string;
+    readonly wsBaseUrl: string;
+  }) => Effect.Effect<Option.Option<QuicTunneledEndpoint>>;
+  readonly resolve: (input: {
+    readonly httpBaseUrl: string;
+    readonly wsBaseUrl: string;
+  }) => Effect.Effect<Option.Option<QuicTunneledEndpoint>>;
+}>("@t3tools/client-runtime/platform/capabilities/QuicTunnelGateway", {
+  defaultValue: () => ({
+    resolvePinned: () => Effect.succeed(Option.none<QuicTunneledEndpoint>()),
+    resolve: () => Effect.succeed(Option.none<QuicTunneledEndpoint>()),
+  }),
+}) {}

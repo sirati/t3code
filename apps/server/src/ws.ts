@@ -221,6 +221,7 @@ import {
   layerWorkspaceProfilesWsRpc,
   WORKSPACE_PROFILES_WS_RPC_TAGS,
 } from "./workspaceProfiles/wsRpc.ts";
+import { makeQuicRpcPostRoute } from "./quic/quicRpcRoute.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -256,7 +257,6 @@ import {
   coalesceThreadLiveStream,
 } from "./orchestration-v2/ThreadLiveEventCoalescer.ts";
 import {
-  buildBoundedThreadStreamSnapshot,
   decideThreadResume,
   isThreadReplayRawPayloadSafe,
   threadReplayEncodedBytes,
@@ -265,8 +265,8 @@ import {
 } from "./orchestration-v2/ThreadStream.ts";
 import {
   buildBoundedThreadProjection,
-  THREAD_HISTORY_PAGE_POLICY,
   THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+  type ThreadHistoryPagePolicy,
 } from "./orchestration-v2/threadHistoryPaging.ts";
 import {
   compactThreadStreamItemForWire,
@@ -277,7 +277,6 @@ import {
   projectThreadProjectionForWire,
   threadStreamEventItem,
 } from "./orchestration-v2/WireProjection.ts";
-import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
@@ -310,8 +309,19 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
-import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
+import {
+  makeClientLinkProfile,
+  terminalOutputStream,
+  withOutputWindow,
+  type ClientLinkProfile,
+} from "./terminal/OutputProtocol.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
+import { withPrioritySocketWriter } from "./socketWriteScheduler.ts";
+import {
+  CurrentClientLinkProfile,
+  makeThreadSnapshotLoader,
+  withCompactThreadSnapshotPolicy,
+} from "./wsLinkProfile.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
@@ -398,9 +408,10 @@ import { isNetworkPath } from "@t3tools/shared/path";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
   parseSocketAckWindow,
+  SERVER_ADVERTISED_SOCKET_ACK_WINDOW,
   SOCKET_ACK_WINDOW_QUERY_PARAM,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
-  splitLargeSocketFrames,
+  SOCKET_FRAME_PARTS_V2_QUERY_PARAM,
 } from "@t3tools/shared/socketFrameParts";
 import { isTelemetryIdHash } from "@t3tools/shared/telemetryId";
 import {
@@ -1501,11 +1512,25 @@ function readSettingsClient(url: URL) {
   };
 }
 
-function shouldUseBoundedThreadSnapshot(input: {
-  readonly acceptBoundedSnapshot?: boolean;
-  readonly acceptDeferredWork?: boolean;
-}): boolean {
-  return input.acceptBoundedSnapshot === true;
+export function readRpcWireCacheKey(
+  _url: URL,
+  _headers: Readonly<Record<string, string | undefined>>,
+  settingsClient: ServerSettings.SettingsClient,
+): string {
+  return Object.entries(settingsClient)
+    .toSorted(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}=${value ? 1 : 0}`)
+    .join(":");
+}
+
+export function decorateRpcProtocol(
+  url: URL,
+  protocol: RpcServer.Protocol["Service"],
+): RpcServer.Protocol["Service"] {
+  return PostboxVanillaProjection.forClientUrl(
+    url,
+    ProxyLimitRecoveryWire.forClientUrl(url, protocol),
+  );
 }
 
 // Keep telemetry per socket; several client types can connect simultaneously.
@@ -1626,6 +1651,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       readonly acceptHistoryGap?: boolean;
       readonly postboxUi?: boolean;
       readonly providerErrorRecovery?: boolean;
+      readonly snapshotPolicy?: ThreadHistoryPagePolicy;
+      readonly snapshotRowLimit?: number;
     },
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
@@ -1635,8 +1662,6 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     const dedupeBodies = input.acceptDedupedBodies === true;
     const textDeltas = input.acceptTextDeltas === true;
     const compactItemBodies = input.acceptCompactItemBodies === true;
-    const pruneOffWindowMessages =
-      input.acceptBoundedSnapshot === true && input.acceptPrunedOffWindowMessages === true;
     // Replay, snapshot, and live tail share one encoder and deduper: each must see every delivered record.
     // Compact after delta encoding: a settling item's final chunk must match its full streamed text.
     const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) => {
@@ -1663,62 +1688,23 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       .ensureLegacyTranscript(input.threadId)
       .pipe(Effect.mapError(threadError(`Failed to hydrate migrated thread ${input.threadId}`)));
 
-    const loadThreadSnapshotItem = Effect.fn("ws.orchestrationV2.loadThreadSnapshotItem")(
-      function* () {
-        const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
-        const snapshot = yield* (
-          useBoundedSnapshot
-            ? threadManagement.getThreadSnapshotWindow(input.threadId, {
-                rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
-                deferWork:
-                  input.acceptDeferredWork === true
-                    ? input.acceptDeferredTurns === true
-                      ? "turn"
-                      : true
-                    : false,
-                pruneOffWindowMessages,
-                detachPrompt: input.acceptHistoryGap === true,
-                userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
-              })
-            : threadManagement.getThreadSnapshot(input.threadId)
-        ).pipe(
-          Effect.mapError(threadError(`Failed to load orchestration V2 thread ${input.threadId}`)),
-        );
-        if (preloadAdapter)
-          yield* preloadAdapter(snapshot.projection.thread.modelSelection.instanceId);
-        const baseThreads = projectPostboxVanilla
-          ? yield* loadPostboxBaseThreadsMap(agentCityOption, true)
-          : undefined;
-        const normalizedProjection = projectPostboxVanilla
-          ? PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
-              snapshot.projection,
-              baseThreads,
-            )
-          : snapshot.projection;
-        const { snapshotSequence } = snapshot;
-        const snapshotItem: OrchestrationV2ThreadStreamItem = useBoundedSnapshot
-          ? buildBoundedThreadStreamSnapshot({
-              ...snapshot,
-              projection: normalizedProjection,
-              compactTurnItems: input.acceptCompactTurnItems === true,
-              dedupeBodies,
-              compactIds: input.acceptCompactIds === true,
-              compactItemBodies,
-              pruneOffWindowMessages,
-            })
-          : (() => {
-              const projection = projectThreadProjectionForWire(normalizedProjection, {
-                compactItemBodies,
-              });
-              return {
-                kind: "snapshot" as const,
-                snapshotSequence,
-                projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
-              };
-            })();
-        return { snapshotItem, snapshotSequence };
-      },
-    );
+    const loadThreadSnapshotItem = makeThreadSnapshotLoader({
+      threadManagement,
+      input,
+      ...(preloadAdapter === undefined ? {} : { preloadAdapter }),
+      ...(projectPostboxVanilla
+        ? {
+            transformProjection: (projection) =>
+              Effect.gen(function* () {
+                const baseThreads = yield* loadPostboxBaseThreadsMap(agentCityOption, true);
+                return PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
+                  projection,
+                  baseThreads,
+                );
+              }),
+          }
+        : {}),
+    });
 
     const needsProviderErrorSnapshotReplacement = (item: OrchestrationV2ThreadStreamItem) =>
       input.providerErrorRecovery !== true &&
@@ -1824,7 +1810,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ).pipe(Stream.concat(eventStreamFrom(liveAfterSequence)), withLiveDedupe);
 
     const snapshotThenLive = Effect.fn("ws.orchestrationV2.threadSnapshotThenLive")(function* () {
-      const { snapshotItem, snapshotSequence } = yield* loadThreadSnapshotItem();
+      const { snapshotSequence, snapshotItem } = yield* loadThreadSnapshotItem();
       return initialThenLive([snapshotItem], snapshotSequence);
     });
 
@@ -3510,15 +3496,19 @@ const layerOrchestrationReadWsRpcForClient = (
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
           Stream.unwrap(
-            Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-              Effect.andThen(threadViewers.view(input.threadId)),
-              Effect.andThen(
-                subscribeOrchestrationV2Thread(
-                  { ...input, postboxUi, providerErrorRecovery },
-                  providers.preloadAdapter,
-                ),
-              ),
-            ),
+            Effect.gen(function* () {
+              yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId });
+              yield* threadViewers.view(input.threadId);
+              const linkProfile = yield* CurrentClientLinkProfile;
+              return yield* subscribeOrchestrationV2Thread(
+                withCompactThreadSnapshotPolicy(input, {
+                  linkProfile,
+                  postboxUi,
+                  providerErrorRecovery,
+                }),
+                providers.preloadAdapter,
+              );
+            }),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
           Stream.unwrap(
@@ -5593,6 +5583,7 @@ export interface WsConnectionContext {
   readonly clientAnalyticsProps: Readonly<Record<string, unknown>>;
   readonly settingsClient: ServerSettings.SettingsClient;
   readonly directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"] | undefined;
+  readonly linkProfile?: ClientLinkProfile | undefined;
   readonly middleware: Layer.Layer<RpcScopeAuthorization | RpcInstrumentation.RpcInstrumentation>;
 }
 
@@ -5604,8 +5595,54 @@ export const makeWsRoute = <E, R>(
     E,
     R | RpcServer.Protocol | RpcSerialization.RpcSerialization | Scope.Scope
   >,
-) =>
-  HttpRouter.add(
+) => {
+  const buildConnectionContext = (
+    request: HttpServerRequest.HttpServerRequest,
+    url: URL,
+    session: EnvironmentAuth.AuthenticatedSession,
+    analytics: AnalyticsService.AnalyticsService["Service"],
+  ) => {
+    const clientAnalyticsProps = readClientAnalyticsProps(request);
+    const isRemoteClient = session.subject !== "desktop-bootstrap";
+    const linkState = makeClientLinkProfile(isRemoteClient);
+    const middleware = Layer.merge(
+      RpcAuthorization.layer(session.scopes, (method, payload) => {
+        // Usage event with the feature and its enum variant,
+        // credited to the connecting client's surface only.
+        const usage = featureUsage(method, payload);
+        return usage === undefined
+          ? Effect.void
+          : analytics
+              .record("feature.used", {
+                ...usage,
+                ...(clientAnalyticsProps.surface === undefined
+                  ? {}
+                  : { surface: clientAnalyticsProps.surface }),
+              })
+              .pipe(Effect.ignore);
+      }),
+      RpcInstrumentation.makeRpcInstrumentationLayer({
+        userAgent: request.headers["user-agent"],
+        surface: clientAnalyticsProps.surface,
+      }),
+    );
+    const connection: WsConnectionContext = {
+      session,
+      clientAnalyticsProps,
+      settingsClient: readSettingsClient(url),
+      directFileAttachments: isDirectRouteRequest(request)
+        ? {
+            maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
+            ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
+          }
+        : undefined,
+      linkProfile: linkState.profile,
+      middleware,
+    };
+    return { connection, linkState, isRemoteClient };
+  };
+
+  const wsGetRoute = HttpRouter.add(
     "GET",
     "/ws",
     Effect.gen(function* () {
@@ -5640,64 +5677,37 @@ export const makeWsRoute = <E, R>(
       if (session.subject === "desktop-bootstrap") {
         delete NodeHttpServerRequest.toIncomingMessage(request).headers["sec-websocket-extensions"];
       }
-      const clientAnalyticsProps = readClientAnalyticsProps(request);
       yield* analytics.watchOwners(readClientOwners(request), "client");
-      const ackWindow = parseSocketAckWindow(
-        url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM),
+      const ackWindow = Math.min(
+        parseSocketAckWindow(url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM)),
+        SERVER_ADVERTISED_SOCKET_ACK_WINDOW,
       );
-      const middleware = Layer.merge(
-        RpcAuthorization.layer(session.scopes, (method, payload) => {
-          // Usage event with the feature and its enum variant,
-          // credited to the connecting client's surface only.
-          const usage = featureUsage(method, payload);
-          return usage === undefined
-            ? Effect.void
-            : analytics
-                .record("feature.used", {
-                  ...usage,
-                  ...(clientAnalyticsProps.surface === undefined
-                    ? {}
-                    : { surface: clientAnalyticsProps.surface }),
-                })
-                .pipe(Effect.ignore);
-        }),
-        RpcInstrumentation.makeRpcInstrumentationLayer({
-          userAgent: request.headers["user-agent"],
-          surface: clientAnalyticsProps.surface,
-        }),
-      );
-      const connection: WsConnectionContext = {
+      const { connection, linkState, isRemoteClient } = buildConnectionContext(
+        request,
+        url.value,
         session,
-        clientAnalyticsProps,
-        settingsClient: readSettingsClient(url.value),
-        directFileAttachments: isDirectRouteRequest(request)
-          ? {
-              maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-              ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
-            }
-          : undefined,
-        middleware,
-      };
+        analytics,
+      );
       const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
         const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
         yield* startRpcServer(connection).pipe(
           Effect.provideService(
             RpcServer.Protocol,
-            withOutputWindow(
-              PostboxVanillaProjection.forClientUrl(
-                url.value,
-                ProxyLimitRecoveryWire.forClientUrl(url.value, protocol),
-              ),
-              {
-                ackWindow,
-              },
-            ),
+            withOutputWindow(decorateRpcProtocol(url.value, protocol), {
+              ackWindow,
+              isRemoteClient,
+              onLinkStateChange: linkState.update,
+            }),
           ),
+          Effect.provideService(CurrentClientLinkProfile, linkState.profile),
           Effect.forkScoped,
         );
         return httpEffect;
       }).pipe(Effect.provide(RpcSerialization.layerJson));
-      const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
+      const splitFrames =
+        url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM) ||
+        url.value.searchParams.has(SOCKET_FRAME_PARTS_V2_QUERY_PARAM);
+      const interleavedParts = url.value.searchParams.has(SOCKET_FRAME_PARTS_V2_QUERY_PARAM);
       const framedRpcWebSocketHttpEffect = rpcWebSocketHttpEffect.pipe(
         Effect.provideService(
           HttpServerRequest.HttpServerRequest,
@@ -5706,7 +5716,12 @@ export const makeWsRoute = <E, R>(
           Object.create(request, {
             upgrade: {
               value: Effect.map(request.upgrade, (socket) =>
-                withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                withSocketHeartbeat(
+                  withPrioritySocketWriter(socket, {
+                    splitFrames,
+                    interleavedParts,
+                  }),
+                ),
               ),
             },
           }),
@@ -5734,6 +5749,22 @@ export const makeWsRoute = <E, R>(
       }),
     ),
   );
+
+  const quicRpcPostRoute = makeQuicRpcPostRoute({
+    startRpcServer,
+    buildConnectionContext,
+    hasCompatibleOrchestrationProtocol,
+    requestUrl,
+    readSettingsClient,
+    readRpcWireCacheKey,
+    decorateRpcProtocol,
+    readClientOwners,
+    isDirectRouteRequest,
+    isTailscalePeerRequest,
+  });
+
+  return Layer.merge(wsGetRoute, quicRpcPostRoute);
+};
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {

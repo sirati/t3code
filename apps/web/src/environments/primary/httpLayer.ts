@@ -6,6 +6,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
+import { wrapFetchWithBrowserWebTransport } from "~/connection/quicPlatform";
 import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 import { resolvePrimaryEnvironmentHttpUrl } from "./target";
 
@@ -42,7 +43,9 @@ function withPrimaryBearerToken(client: HttpClient.HttpClient): HttpClient.HttpC
 export function layerForCurrentOrigin() {
   return Layer.unwrap(
     Effect.sync(() => {
-      const layerBase = layerRemoteHttpClient(globalThis.fetch);
+      const layerBase = layerRemoteHttpClient(
+        wrapFetchWithBrowserWebTransport((input, init) => globalThis.fetch(input, init)),
+      );
       if (isSameOriginBrowserPrimary()) {
         return Layer.merge(
           layerBase,

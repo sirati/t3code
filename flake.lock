@@ -60,13 +60,13 @@
       "inputs": {
         "dictation-api": "dictation-api",
         "nixpkgs": "nixpkgs",
-        "nixpkgs-darwin-intel": "nixpkgs-darwin-intel"
+        "nixpkgs-darwin-intel": "nixpkgs-darwin-intel",
+        "unit2nix": "unit2nix"
       }
     },
     "rust-overlay": {
       "inputs": {
         "nixpkgs": [
-          "dictation-api",
           "unit2nix",
           "nixpkgs"
         ]
@@ -89,7 +89,6 @@
     "unit2nix": {
       "inputs": {
         "nixpkgs": [
-          "dictation-api",
           "nixpkgs"
         ],
         "rust-overlay": "rust-overlay"

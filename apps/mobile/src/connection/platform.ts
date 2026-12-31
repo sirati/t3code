@@ -1,3 +1,4 @@
+import type { QuicTransportCapability } from "@t3tools/contracts/environment";
 import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
 import {
   ConnectionBlockedError,
@@ -16,14 +17,25 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import Constants from "expo-constants";
 import * as Network from "expo-network";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 
 import { authClientMetadata } from "../lib/authClientMetadata";
 import * as Runtime from "../lib/runtime";
+import * as MobilePreferences from "../persistence/mobile-preferences";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { mobileApplicationActiveWakeup } from "./app-state-wakeups";
 import { appState } from "./background-activity";
+import {
+  closeMobileQuicRpcStream,
+  ensureMobileQuicTunnel,
+  isMobileQuicAvailable,
+  isMobileQuicRpcSupported,
+  migrateMobileQuicTunnels,
+  openMobileQuicRpcStream,
+  subscribeMobileQuicRpcEvents,
+} from "../native/quicTunnel";
+import { createMobileQuicTunnelGateway } from "./quicGateway";
 import * as EnvironmentOwnedDataCleanup from "./environment-owned-data-cleanup";
 import { createMobileNetworkState } from "./network-state";
 import * as ConnectionStorage from "./storage";
@@ -52,6 +64,7 @@ const layerWakeups = Wakeups.layer({
                 return;
               }
               if (state === "active") {
+                migrateMobileQuicTunnels();
                 const wakeup = mobileApplicationActiveWakeup(backgroundedAtMs, Date.now());
                 if (wakeup !== null) Queue.offerUnsafe(queue, wakeup);
                 backgroundedAtMs = null;
@@ -64,7 +77,7 @@ const layerWakeups = Wakeups.layer({
       managedRelayAccountChanges(appAtomRegistry).pipe(
         Stream.map(() => "credentials-changed" as const),
       ),
-      networkPathChanges,
+      networkPathChanges.pipe(Stream.tap(() => Effect.sync(migrateMobileQuicTunnels))),
     ],
     { concurrency: "unbounded" },
   ),
@@ -73,6 +86,7 @@ const layerWakeups = Wakeups.layer({
 const layerCapabilities = Layer.effectContext(
   Effect.gen(function* () {
     const storage = yield* MobileStorage.MobileStorage;
+    const preferencesStore = yield* MobilePreferences.MobilePreferencesStore;
     return Context.make(
       ClientCapabilities.CloudSession,
       ClientCapabilities.CloudSession.of({
@@ -171,6 +185,36 @@ const layerCapabilities = Layer.effectContext(
           ),
         }),
       ),
+      Context.add(
+        ClientCapabilities.QuicTunnelGateway,
+        createMobileQuicTunnelGateway({
+          loadPins: storage.loadQuicCertificatePins.pipe(
+            Effect.orElseSucceed(() => ({}) as Readonly<Record<string, QuicTransportCapability>>),
+          ),
+          savePins: (pins) => storage.saveQuicCertificatePins(pins).pipe(Effect.ignore),
+          loadPreferences: preferencesStore.load.pipe(
+            Effect.orElseSucceed(() => ({}) as MobilePreferences.Preferences),
+          ),
+          isAvailable: isMobileQuicAvailable,
+          ensureTunnel: ensureMobileQuicTunnel,
+          platformOs: Platform.OS,
+        }),
+      ),
+      Context.add(ClientCapabilities.QuicRpcTransport, {
+        available: isMobileQuicRpcSupported(),
+        openStream: (request) =>
+          Effect.tryPromise({
+            try: () => openMobileQuicRpcStream(request),
+            catch: (cause) =>
+              new ClientCapabilities.QuicRpcTransportError({
+                message:
+                  cause instanceof Error ? cause.message : "Failed to open mobile QUIC RPC stream.",
+                cause,
+              }),
+          }),
+        closeStream: (streamId) => Effect.sync(() => closeMobileQuicRpcStream(streamId)),
+        subscribeEvents: subscribeMobileQuicRpcEvents,
+      }),
     );
   }),
 );

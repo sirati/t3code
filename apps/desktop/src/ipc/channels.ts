@@ -173,3 +173,12 @@ export const START_FILE_DRAG_CHANNEL = "desktop:start-file-drag";
 export const IS_CUSTOM_FRONTEND_CHANNEL = "desktop:is-custom-frontend";
 export const RESTORE_BUNDLED_FRONTEND_CHANNEL = "desktop:restore-bundled-frontend";
 export const CHOOSE_CUSTOM_FRONTEND_CHANNEL = "desktop:choose-custom-frontend";
+
+export const QUIC_ENSURE_TUNNEL_CHANNEL = "desktop:quic-ensure-tunnel";
+export const QUIC_GET_TUNNEL_STATUSES_CHANNEL = "desktop:quic-get-tunnel-statuses";
+export const QUIC_MIGRATE_TUNNELS_CHANNEL = "desktop:quic-migrate-tunnels";
+export const QUIC_SET_REDUNDANCY_MODE_CHANNEL = "desktop:quic-set-redundancy-mode";
+export const QUIC_SET_DISABLED_CLASSES_CHANNEL = "desktop:quic-set-disabled-classes";
+export const QUIC_OPEN_RPC_STREAM_CHANNEL = "desktop:quic-open-rpc-stream";
+export const QUIC_CLOSE_RPC_STREAM_CHANNEL = "desktop:quic-close-rpc-stream";
+export const QUIC_RPC_STREAM_EVENT_CHANNEL = "desktop:quic-rpc-stream-event";

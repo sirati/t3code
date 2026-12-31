@@ -34,6 +34,8 @@ import { issueRemoteWebSocketTicket } from "../authorization/remote.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+import * as ClientCapabilities from "../platform/capabilities.ts";
+import { checkRouteWithQuic, isLoopbackHttpBaseUrl } from "./quicRoutePolicy.ts";
 
 export type ConnectionDriverProgress =
   | {
@@ -370,10 +372,9 @@ export const make = Effect.gen(function* () {
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
   const routeOrder = yield* ConnectionRouteOrder;
   const httpClient = yield* HttpClient.HttpClient;
+  const quicGateway = yield* ClientCapabilities.QuicTunnelGateway;
 
-  // The descriptor is public, so this sends no credential to whatever
-  // answers at a saved LAN address on a different network.
-  const checkDescriptor = (httpBaseUrl: string, environmentId: string, keepsItsHost: boolean) =>
+  const fetchRouteDescriptor = (httpBaseUrl: string) =>
     fetchRemoteEnvironmentDescriptor({
       httpBaseUrl,
       timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
@@ -381,6 +382,15 @@ export const make = Effect.gen(function* () {
       hedge: false,
     }).pipe(
       Effect.option,
+      // A cached descriptor would answer for a host that cannot be reached.
+      Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+
+  // The descriptor is public, so this sends no credential to whatever
+  // answers at a saved LAN address on a different network.
+  const checkDescriptor = (httpBaseUrl: string, environmentId: string, keepsItsHost: boolean) =>
+    fetchRouteDescriptor(httpBaseUrl).pipe(
       // The connect this check leads to skips its own read. Every answer, even a
       // failure, replaces what an older check remembered.
       Effect.tap((descriptor) =>
@@ -391,26 +401,45 @@ export const make = Effect.gen(function* () {
           ? "answered"
           : "silent",
       ),
-      // A cached descriptor would answer for a host that cannot be reached.
-      Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
-  const checkRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) => {
+  const checkRoute = Effect.fn("ConnectionDriver.checkRoute")(function* (
+    entry: ConnectionCatalogEntry,
+    route: ConnectionRoute,
+  ) {
+    yield* Effect.annotateCurrentSpan({ "connection.target.kind": route.target._tag });
     const httpBaseUrl = routeHttpBaseUrl(route);
-    if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
-    return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
-      Effect.withSpan("ConnectionDriver.checkRoute", {
-        attributes: { "connection.target.kind": route.target._tag },
-      }),
-    );
-  };
+    if (httpBaseUrl === null) return "unchecked" as const;
+    const keepsItsHost = routeKeepsItsHost(route);
+    const environmentId = entry.target.environmentId;
+    const resolvePinned = quicGateway.resolvePinned;
+
+    if (
+      route.target._tag !== "BearerConnectionTarget" ||
+      resolvePinned === undefined ||
+      Option.isNone(route.profile) ||
+      route.profile.value._tag !== "BearerConnectionProfile"
+    ) {
+      return yield* checkDescriptor(httpBaseUrl, environmentId, keepsItsHost);
+    }
+
+    return yield* checkRouteWithQuic({
+      httpBaseUrl,
+      wsBaseUrl: route.profile.value.wsBaseUrl,
+      environmentId,
+      keepsItsHost,
+      resolvePinned,
+      fetchRouteDescriptor,
+      checkDescriptor,
+      remote,
+    });
+  });
 
   const checkHost = (prepared: PreparedConnection) =>
     checkDescriptor(
       prepared.httpBaseUrl,
       prepared.environmentId,
-      prepared.httpBaseUrl.startsWith("https:"),
+      prepared.httpBaseUrl.startsWith("https:") || isLoopbackHttpBaseUrl(prepared.httpBaseUrl),
     ).pipe(
       Effect.withSpan("ConnectionDriver.checkHost", {
         attributes: { "connection.target.kind": prepared.target._tag },

@@ -407,7 +407,8 @@ import { NativeChildWorkDialog } from "./chat/NativeChildWorkDialog";
 import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
-import { ChatHeader } from "./chat/ChatHeader";
+import { ChatHeader, type ChatHeaderHandle } from "./chat/ChatHeader";
+import { registerThreadRenameStarter } from "./chat/threadRenameBus";
 import { AgentCityBar } from "./agentCity/AgentCityBar";
 import { postboxEnvironment } from "../state/agentCity";
 import { useSideChat } from "./chat/useSideChat";
@@ -2419,6 +2420,7 @@ export default function ChatView(props: ChatViewProps) {
     }
   };
   const sendAppMessageStable = useStableCallback(sendAppMessage);
+  const chatHeaderRef = useRef<ChatHeaderHandle>(null);
   const queuedRunsControlRef = useRef<QueuedRunsControlHandle>(null);
   const steerNextQueuedMessage = (repeat = false) =>
     routeKind !== "draft" && queuedRunsControlRef.current?.steerNext(repeat) === true;
@@ -3117,6 +3119,7 @@ export default function ChatView(props: ChatViewProps) {
     activePendingUserInput,
     localCheckoutBranchMismatch,
     gitStatusQuery,
+    chatHeaderRef,
     composerRef,
     composerDraftTarget,
     sendInFlightRef,
@@ -3577,6 +3580,16 @@ export default function ChatView(props: ChatViewProps) {
     if (rightPanelTabsRef.current?.closeSelectedTabs()) return;
     if (activeRightPanelSurface) closeRightPanelSurface(activeRightPanelSurface);
   });
+
+  const canRegisterMainWindowRename =
+    !embedded && !backgroundThread && !poppedOut && isServerThread && !rightPanelMaximized;
+  const startActiveThreadRename = () => chatHeaderRef.current?.startRename() === true;
+  const startActiveThreadRenameStable = useStableCallback(startActiveThreadRename);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the main window's header rename handle for the command palette
+  useEffect(() => {
+    if (!canRegisterMainWindowRename || activeThreadKey === null) return;
+    return registerThreadRenameStarter(activeThreadKey, startActiveThreadRenameStable);
+  }, [canRegisterMainWindowRename, activeThreadKey, startActiveThreadRenameStable]);
 
   const findStepRef = useChatShortcuts({
     enabled: activeThreadId !== null && !backgroundThread,
@@ -4429,6 +4442,7 @@ export default function ChatView(props: ChatViewProps) {
             {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
             {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
             <ChatHeader
+              ref={chatHeaderRef}
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               isServerThread={isServerThread}

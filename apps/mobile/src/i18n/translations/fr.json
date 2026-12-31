@@ -29357,5 +29357,36 @@
   ],
   "b163685d371e9562": "Install now",
   "4b8e5b217e1ad91b": "Allow app installs",
-  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved."
+  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved.",
+  "0c8ce837097695ac": "Tout envoyer",
+  "5762b81c5ebb5adc": [
+    "Impossible d’envoyer les messages en file d’attente. ",
+    [
+      "reason"
+    ]
+  ],
+  "dda30421d5aadcde": "Impossible d’envoyer les messages en file d’attente",
+  "59a5986fcb74e47f": "Terminez la modification avant d’envoyer tous les messages en file d’attente",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Envoyer ",
+          [
+            "count"
+          ],
+          " message en file d’attente dans le tour en cours"
+        ],
+        "other": [
+          "Envoyer les ",
+          [
+            "count"
+          ],
+          " messages en file d’attente dans le tour en cours"
+        ]
+      }
+    ]
+  ]
 }

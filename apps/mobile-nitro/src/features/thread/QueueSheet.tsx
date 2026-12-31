@@ -4,8 +4,14 @@ import {
   composerModelMentionsToPlainText,
 } from "@t3tools/client-runtime/composer-model-mentions";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
-import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
-import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  atomCommandFailureMessage,
+  isAtomCommandInterrupted,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  queuedRunMoves,
+  selectSteerableQueuedRunIds,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import {
   forkDisruptionQueuedLabelKey,
   canOpenInterAgentSender,
@@ -50,6 +56,7 @@ import {
   removeQueuedRun,
   reorderQueuedRun,
   resumeQueue,
+  sendAllQueuedRuns,
   sendQueuedRunNow,
   useQueuedRunEdit,
   useQueuedRunEditSaving,
@@ -198,13 +205,22 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   const savingEdit = useQueuedRunEditSaving(target);
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const [resuming, setResuming] = useState(false);
-  const [failure, setFailure] = useState<{ reason: string; move?: boolean } | null>(null);
+  const [sendingAll, setSendingAll] = useState(false);
+  const [failure, setFailure] = useState<{
+    reason: string;
+    kind: "send" | "sendAll" | "move";
+  } | null>(null);
+  const busyRef = useRef(false);
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const steerableRunIds = selectSteerableQueuedRunIds(workflow);
   const mentionedModels = useMentionedModels(
     target.environmentId,
     queuedRuns.map(({ text, message }) => message?.text ?? text).join("\n"),
   );
   const canOperate = useEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope);
+  const isBusy = resuming || busyRunId !== null || sendingAll;
+  const showSendAll = canOperate && !workspaceMissing && steerableRunIds.length >= 2;
+  const sendAllDisabled = isBusy || savingEdit || editing !== null;
   const movesFor = (index: number) => (canOperate ? queuedRunMoves(queuedRuns, index, m) : []);
   const editBlockedReason = queuedRunEditBlockedReason(
     { openQuestionCount: pendingRequests?.userInputs.length ?? 0 },
@@ -220,7 +236,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   }, [queuedRuns.length]);
 
   const act = async (runId: RunId, action: QueueAction) => {
-    if (resuming || busyRunId !== null) return;
+    if (busyRef.current || isBusy) return;
     const index = queuedRuns.findIndex(({ run }) => run.id === runId);
     const entry = queuedRuns[index];
     if (entry === undefined) return;
@@ -268,6 +284,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     const beforeRunId = movesFor(index).find(({ id }) => id === action)?.beforeRunId;
     if (action !== "steer" && action !== "remove" && beforeRunId === undefined) return;
     if (action === "steer" && workspaceMissing) return;
+    busyRef.current = true;
     setBusyRunId(runId);
     setFailure(null);
     const result =
@@ -276,10 +293,37 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
         : action === "remove"
           ? await removeQueuedRun(target, runId)
           : await sendQueuedRunNow(target, runId);
+    busyRef.current = false;
     setBusyRunId(null);
-    if (action !== "remove" && result?._tag === "Failure") {
+    if (action !== "remove" && result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const reason = atomCommandFailureMessage(result, mNow);
-      setFailure({ reason, move: beforeRunId !== undefined });
+      setFailure({ reason, kind: beforeRunId !== undefined ? "move" : "send" });
+    }
+  };
+
+  const sendAll = async () => {
+    if (
+      busyRef.current ||
+      isBusy ||
+      !canOperate ||
+      workspaceMissing ||
+      savingEdit ||
+      isQueuedRunEditSaving(target) ||
+      editing !== null
+    ) {
+      return;
+    }
+    const runIds = selectSteerableQueuedRunIds(workflow);
+    if (runIds.length < 2) return;
+    busyRef.current = true;
+    setSendingAll(true);
+    setFailure(null);
+    const result = await sendAllQueuedRuns(target, runIds);
+    busyRef.current = false;
+    setSendingAll(false);
+    if (result.failure !== undefined && !isAtomCommandInterrupted(result.failure)) {
+      const reason = atomCommandFailureMessage(result.failure, mNow);
+      setFailure({ reason, kind: "sendAll" });
     }
   };
 
@@ -292,26 +336,43 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           </Text>
           <Button
             label={m(msg("Resume queue"))}
-            disabled={workspaceMissing || resuming || busyRunId !== null}
+            disabled={workspaceMissing || isBusy}
             onPress={() => {
-              if (workspaceMissing) return;
+              if (workspaceMissing || busyRef.current || isBusy) return;
+              busyRef.current = true;
               setResuming(true);
+              setFailure(null);
               void resumeQueue(target).then((result) => {
+                busyRef.current = false;
                 setResuming(false);
-                if (result._tag === "Failure") {
+                if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
                   const reason = atomCommandFailureMessage(result, mNow);
-                  setFailure({ reason });
+                  setFailure({ reason, kind: "send" });
                 }
               });
             }}
           />
         </View>
       ) : null}
+      {showSendAll ? (
+        <View key="send-all" layout={{ paddingTop: 12, paddingBottom: 12 }}>
+          <Button
+            label={m(msg("Send all"))}
+            icon="arrow.up"
+            tone="primary"
+            compact
+            disabled={sendAllDisabled}
+            onPress={() => void sendAll()}
+          />
+        </View>
+      ) : null}
       {failure === null ? null : (
         <Text key="failure" fontSize={14} color={theme.danger} layout={{ paddingTop: 12 }}>
-          {failure.move
+          {failure.kind === "move"
             ? failure.reason
-            : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
+            : failure.kind === "sendAll"
+              ? m(msg`Could not send queued messages. ${{ reason: failure.reason }}`)
+              : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
         </Text>
       )}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
@@ -335,189 +396,202 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           {m(msg("No messages waiting in this queue."))}
         </Text>
       ) : null}
-      {queuedRuns.map(({ run, text, attachments, context, message, startsOwnTurn }, index) => {
-        const isEditing = editing?.runId === run.id;
-        const busy = resuming || busyRunId !== null;
-        const canSteer =
-          !workspaceMissing &&
-          (workflow?.canPromoteToSteer ?? false) &&
-          (!startsOwnTurn || workflow?.promoteSkipsCompaction === true);
-        const canSend =
-          !busy && !workspaceMissing && (canSteer || (workflow?.canSendNow ?? false)) && !isEditing;
-        const presentation = resolveUserMessagePresentation(
-          message ?? { id: run.userMessageId, role: "user", text },
-        );
-        const attribution = presentation.attribution;
-        const isForkDisruption =
-          attribution === "fork-disruption" && presentation.forkDisruption !== undefined;
-        const canEdit =
-          !busy &&
-          !savingEdit &&
-          !isEditing &&
-          context?.guest === undefined &&
-          !isForkDisruption &&
-          editBlockedReason === null;
-        const displayText = composerModelMentionsToPlainText(
-          queuedDisplayText(withoutVoiceReferences(presentation.text, context, attachments)),
-          (source) => mentionedModels.find((model) => model.source === source)?.label,
-        );
-        const title =
-          isForkDisruption && presentation.forkDisruption
-            ? m(
-                forkDisruptionQueuedLabelKey(
-                  presentation.forkDisruption.kind,
-                  presentation.forkDisruption.reason,
-                ),
-              )
-            : displayText ||
-              (attachments.length > 0 ? m(msg("Attachments")) : m(msg("Queued message")));
-        return (
-          <View key={run.id}>
-            <View layout={{ flexDirection: "row", alignItems: "center" }}>
-              <Pressable
-                onPress={() => {
-                  if (canEdit) void act(run.id, "edit");
-                }}
-                layout={{
-                  flex: 1,
-                  minHeight: 56,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 10,
-                  paddingTop: 10,
-                  paddingBottom: 10,
-                }}
-              >
-                {isForkDisruption ? (
-                  <View layout={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <Icon
-                      name={
-                        presentation.forkDisruption?.reason === "memory-recycle"
-                          ? "arrow.clockwise"
-                          : "arrow.triangle.branch"
-                      }
-                      size={13}
-                      color={theme.iconSubtle}
-                    />
-                    <Text
-                      fontSize={14}
-                      color={theme.muted}
-                      numberOfLines={1}
-                      iosRenderer="label"
-                      layout={{ flex: 1 }}
-                    >
-                      {title}
-                    </Text>
-                  </View>
-                ) : (
-                  <View layout={{ flex: 1, gap: 2 }}>
-                    {attribution === "automation" ? (
-                      <QueuedAutomationSender
-                        environmentId={target.environmentId}
-                        scheduledTaskId={presentation.scheduledTaskId}
-                      />
-                    ) : attribution === "agent" && message ? (
-                      <QueuedAgentSender environmentId={target.environmentId} message={message} />
-                    ) : attribution === "t3code" ? (
-                      <Text fontSize={11} fontWeight="medium" color={theme.muted}>
-                        {m(msg("Sent by T3 Code"))}
-                      </Text>
-                    ) : null}
-                    <Text
-                      fontSize={14}
-                      color={isEditing ? theme.muted : theme.foreground}
-                      numberOfLines={1}
-                      iosRenderer="label"
-                    >
-                      {context?.guest === undefined ? title : `${context.guest.name}  ${title}`}
-                    </Text>
-                  </View>
-                )}
-                {isEditing ? (
-                  <Text fontSize={11} color={theme.primaryText}>
-                    {m(
-                      msg({ context: "status badge on the queued message being edited" })`Editing`,
-                    ).toUpperCase()}
-                  </Text>
-                ) : null}
-                <MenuOverlay
-                  accessibilityTitle={m(msg`Actions for queued message ${{ number: index + 1 }}`)}
-                  items={[
-                    ...(offersSend
-                      ? [
-                          {
-                            id: "steer",
-                            title: m(msg("Send now")),
-                            systemImage: "arrow.up",
-                            disabled: !canSend,
-                            group: "",
-                            on: false,
-                          },
-                        ]
-                      : []),
-                    ...movesFor(index).map(({ id, title, beforeRunId }) => ({
-                      id,
-                      title,
-                      systemImage: id === "moveUp" ? "chevron.up" : "chevron.down",
-                      disabled: busy || beforeRunId === undefined,
-                      group: "",
-                      on: false,
-                    })),
-                    {
-                      id: "edit",
-                      title: m(msg({ context: "verb, menu action" })`Edit`),
-                      systemImage: "pencil",
-                      disabled: !canEdit,
-                      group: "",
-                      on: false,
-                    },
-                    {
-                      id: "remove",
-                      title: m(msg({ context: "verb, menu action" })`Remove`),
-                      destructive: true,
-                      disabled: busy,
-                      group: "",
-                      on: false,
-                    },
-                  ]}
-                  onSelect={(id) => void act(run.id, id as QueueAction)}
-                  onPress={() => void act(run.id, "edit")}
-                />
-              </Pressable>
-              {offersSend ? (
+      {queuedRuns.map(
+        (
+          { run, text, attachments, context, message, startsOwnTurn, stopBlocksPromotion },
+          index,
+        ) => {
+          const isEditing = editing?.runId === run.id;
+          const busy = isBusy;
+          const canSteer =
+            !workspaceMissing &&
+            (workflow?.canPromoteToSteer ?? false) &&
+            !stopBlocksPromotion &&
+            (!startsOwnTurn || workflow?.promoteSkipsCompaction === true);
+          const canSend =
+            !busy &&
+            !workspaceMissing &&
+            (canSteer || (workflow?.canSendNow ?? false)) &&
+            !isEditing;
+          const presentation = resolveUserMessagePresentation(
+            message ?? { id: run.userMessageId, role: "user", text },
+          );
+          const attribution = presentation.attribution;
+          const isForkDisruption =
+            attribution === "fork-disruption" && presentation.forkDisruption !== undefined;
+          const canEdit =
+            !busy &&
+            !savingEdit &&
+            !isEditing &&
+            context?.guest === undefined &&
+            !isForkDisruption &&
+            editBlockedReason === null;
+          const displayText = composerModelMentionsToPlainText(
+            queuedDisplayText(withoutVoiceReferences(presentation.text, context, attachments)),
+            (source) => mentionedModels.find((model) => model.source === source)?.label,
+          );
+          const title =
+            isForkDisruption && presentation.forkDisruption
+              ? m(
+                  forkDisruptionQueuedLabelKey(
+                    presentation.forkDisruption.kind,
+                    presentation.forkDisruption.reason,
+                  ),
+                )
+              : displayText ||
+                (attachments.length > 0 ? m(msg("Attachments")) : m(msg("Queued message")));
+          return (
+            <View key={run.id}>
+              <View layout={{ flexDirection: "row", alignItems: "center" }}>
                 <Pressable
                   onPress={() => {
-                    if (canSend) void act(run.id, "steer");
+                    if (canEdit) void act(run.id, "edit");
                   }}
-                  layout={{ paddingLeft: 16, alignSelf: "stretch", justifyContent: "center" }}
+                  layout={{
+                    flex: 1,
+                    minHeight: 56,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 10,
+                    paddingTop: 10,
+                    paddingBottom: 10,
+                  }}
                 >
-                  <View
-                    layout={{
-                      minHeight: 36,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      paddingLeft: 16,
-                      paddingRight: 16,
-                    }}
-                    style={{
-                      background: theme.primary,
-                      cornerRadius: 18,
-                      opacity: canSend ? 1 : 0.4,
-                    }}
-                  >
-                    <Icon name="arrow.up" size={13} color={theme.primaryForeground} />
-                    <Text fontSize={14} fontWeight="medium" color={theme.primaryForeground}>
-                      {m(msg("Send now"))}
+                  {isForkDisruption ? (
+                    <View layout={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Icon
+                        name={
+                          presentation.forkDisruption?.reason === "memory-recycle"
+                            ? "arrow.clockwise"
+                            : "arrow.triangle.branch"
+                        }
+                        size={13}
+                        color={theme.iconSubtle}
+                      />
+                      <Text
+                        fontSize={14}
+                        color={theme.muted}
+                        numberOfLines={1}
+                        iosRenderer="label"
+                        layout={{ flex: 1 }}
+                      >
+                        {title}
+                      </Text>
+                    </View>
+                  ) : (
+                    <View layout={{ flex: 1, gap: 2 }}>
+                      {attribution === "automation" ? (
+                        <QueuedAutomationSender
+                          environmentId={target.environmentId}
+                          scheduledTaskId={presentation.scheduledTaskId}
+                        />
+                      ) : attribution === "agent" && message ? (
+                        <QueuedAgentSender environmentId={target.environmentId} message={message} />
+                      ) : attribution === "t3code" ? (
+                        <Text fontSize={11} fontWeight="medium" color={theme.muted}>
+                          {m(msg("Sent by T3 Code"))}
+                        </Text>
+                      ) : null}
+                      <Text
+                        fontSize={14}
+                        color={isEditing ? theme.muted : theme.foreground}
+                        numberOfLines={1}
+                        iosRenderer="label"
+                      >
+                        {context?.guest === undefined ? title : `${context.guest.name}  ${title}`}
+                      </Text>
+                    </View>
+                  )}
+                  {isEditing ? (
+                    <Text fontSize={11} color={theme.primaryText}>
+                      {m(
+                        msg({
+                          context: "status badge on the queued message being edited",
+                        })`Editing`,
+                      ).toUpperCase()}
                     </Text>
-                  </View>
+                  ) : null}
+                  <MenuOverlay
+                    accessibilityTitle={m(msg`Actions for queued message ${{ number: index + 1 }}`)}
+                    items={[
+                      ...(offersSend
+                        ? [
+                            {
+                              id: "steer",
+                              title: m(msg("Send now")),
+                              systemImage: "arrow.up",
+                              disabled: !canSend,
+                              group: "",
+                              on: false,
+                            },
+                          ]
+                        : []),
+                      ...movesFor(index).map(({ id, title, beforeRunId }) => ({
+                        id,
+                        title,
+                        systemImage: id === "moveUp" ? "chevron.up" : "chevron.down",
+                        disabled: busy || beforeRunId === undefined,
+                        group: "",
+                        on: false,
+                      })),
+                      {
+                        id: "edit",
+                        title: m(msg({ context: "verb, menu action" })`Edit`),
+                        systemImage: "pencil",
+                        disabled: !canEdit,
+                        group: "",
+                        on: false,
+                      },
+                      {
+                        id: "remove",
+                        title: m(msg({ context: "verb, menu action" })`Remove`),
+                        destructive: true,
+                        disabled: busy,
+                        group: "",
+                        on: false,
+                      },
+                    ]}
+                    onSelect={(id) => void act(run.id, id as QueueAction)}
+                    onPress={() => {
+                      if (canEdit) void act(run.id, "edit");
+                    }}
+                  />
                 </Pressable>
-              ) : null}
+                {offersSend ? (
+                  <Pressable
+                    onPress={() => {
+                      if (canSend) void act(run.id, "steer");
+                    }}
+                    layout={{ paddingLeft: 16, alignSelf: "stretch", justifyContent: "center" }}
+                  >
+                    <View
+                      layout={{
+                        minHeight: 36,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        paddingLeft: 16,
+                        paddingRight: 16,
+                      }}
+                      style={{
+                        background: theme.primary,
+                        cornerRadius: 18,
+                        opacity: canSend ? 1 : 0.4,
+                      }}
+                    >
+                      <Icon name="arrow.up" size={13} color={theme.primaryForeground} />
+                      <Text fontSize={14} fontWeight="medium" color={theme.primaryForeground}>
+                        {m(msg("Send now"))}
+                      </Text>
+                    </View>
+                  </Pressable>
+                ) : null}
+              </View>
+              <View layout={{ height: 1 }} style={{ background: theme.border }} />
             </View>
-            <View layout={{ height: 1 }} style={{ background: theme.border }} />
-          </View>
-        );
-      })}
+          );
+        },
+      )}
     </ScrollPage>
   );
 }

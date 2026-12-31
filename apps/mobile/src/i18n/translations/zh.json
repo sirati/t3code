@@ -26514,5 +26514,29 @@
   ],
   "b163685d371e9562": "Install now",
   "4b8e5b217e1ad91b": "Allow app installs",
-  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved."
+  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved.",
+  "0c8ce837097695ac": "全部发送",
+  "5762b81c5ebb5adc": [
+    "无法发送排队消息。",
+    [
+      "reason"
+    ]
+  ],
+  "dda30421d5aadcde": "无法发送排队消息",
+  "59a5986fcb74e47f": "发送所有排队消息前请先完成编辑",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "other": [
+          "将全部 ",
+          [
+            "count"
+          ],
+          " 条排队消息发送到当前这一轮"
+        ]
+      }
+    ]
+  ]
 }

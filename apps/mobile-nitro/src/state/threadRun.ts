@@ -17,7 +17,11 @@ import {
   deriveThreadStructureRuntime,
   threadRuntimeHasInterruptibleRun,
 } from "@t3tools/client-runtime/state/thread-execution";
-import { runStopRequested } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  promoteAllQueuedRuns,
+  resolveSteerableTargetRunId,
+  runStopRequested,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import {
   type EnvironmentId,
   type RunId,
@@ -244,6 +248,22 @@ export function sendQueuedRunNow(ref: ThreadRef, runId: RunId) {
     });
   }
   return Promise.resolve(null);
+}
+
+/** The queue sheet's Send all: steers queued runs into the live active turn in queue order. */
+export function sendAllQueuedRuns(ref: ThreadRef, runIds: ReadonlyArray<RunId>) {
+  return promoteAllQueuedRuns({
+    runIds,
+    readTargetRunId: () =>
+      resolveSteerableTargetRunId(
+        appAtomRegistry.get(environmentThreadDetails.queueWorkflowAtom(ref)),
+      ),
+    promote: ({ queuedRunId, targetRunId }) =>
+      runAtomCommand(appAtomRegistry, threadEnvironment.promoteQueuedRun, {
+        environmentId: ref.environmentId,
+        input: { threadId: ref.threadId, queuedRunId, targetRunId },
+      }),
+  });
 }
 
 export function removeQueuedRun(ref: ThreadRef, runId: RunId) {

@@ -1,4 +1,8 @@
-import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import {
+  AuthOrchestrationReadScope,
+  AuthThreadNotifyScope,
+  AuthThreadTitleReadScope,
+} from "@t3tools/contracts/auth";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   CLIENT_CAPABILITIES_HEADER,
@@ -6,11 +10,15 @@ import {
   POSTBOX_UI_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
 } from "@t3tools/contracts/environment";
-import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import { EnvironmentHttpApi, type ThreadTitleParent } from "@t3tools/contracts/environmentHttp";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
-import { OrchestrationV2ThreadBoundedSnapshot } from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestrationV2ThreadBoundedSnapshot,
+  isDelegatedAppThread,
+} from "@t3tools/contracts/orchestrationV2";
 import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -27,6 +35,7 @@ import {
   failEnvironmentInternal,
   failEnvironmentInvalidRequest,
   failEnvironmentNotFound,
+  requireAnyEnvironmentScope,
   requireEnvironmentScope,
 } from "../auth/http.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -43,6 +52,8 @@ import {
   OLDER_THREAD_USER_TURN_LIMIT,
   type DeferredWorkMode,
 } from "./threadHistoryPaging.ts";
+import * as EmergencyService from "./EmergencyService.ts";
+import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
@@ -87,6 +98,7 @@ export const layer = HttpApiBuilder.group(
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const emergencyServiceOption = yield* Effect.serviceOption(EmergencyService.EmergencyService);
     const digest = yield* Digest.Digest;
     const workspaceProfilesOption = yield* Effect.serviceOption(
       WorkspaceProfileService.WorkspaceProfileService,
@@ -262,6 +274,147 @@ export const layer = HttpApiBuilder.group(
     );
 
     return handlers
+      .handle(
+        "notifyThread",
+        Effect.fn("environment.orchestration.notifyThread")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadNotifyScope);
+          const result = yield* ThreadMessageIntake.notifyThread(
+            args.params.threadId,
+            args.payload,
+          ).pipe(
+            Effect.provideService(
+              ThreadManagementService.ThreadManagementService,
+              threadManagement,
+            ),
+            Effect.provideService(Digest.Digest, digest),
+            Effect.provide(SecureRandom.layerWebCrypto),
+            Effect.catch(
+              Effect.fnUntraced(function* (error) {
+                switch (error._tag) {
+                  case "ThreadManagementThreadNotFoundError":
+                    return yield* failEnvironmentNotFound("thread_not_found");
+                  case "OrchestratorCommandIdConflictError":
+                    return yield* failEnvironmentInvalidRequest("notification_id_conflict");
+                  case "OrchestratorCommandRejectedError":
+                  case "OrchestratorCommandPreviouslyRejectedError":
+                  case "OrchestratorSteerBlockedByQuestionError":
+                  case "OrchestratorSubagentThreadReadOnlyError":
+                  case "ThreadManagementNoSteerableRunError":
+                  case "ThreadManagementThreadArchivedError":
+                  case "ThreadManagementProviderInstanceDisabledError":
+                    return yield* failEnvironmentInvalidRequest("thread_not_sendable");
+                  default:
+                    return yield* failEnvironmentInternal(
+                      "orchestration_notification_failed",
+                      error,
+                    );
+                }
+              }),
+            ),
+          );
+          if (result.kind === "conflict")
+            return yield* failEnvironmentInvalidRequest("notification_id_conflict");
+          if (result.kind === "missing") return yield* failEnvironmentNotFound("thread_not_found");
+          if (result.kind === "unavailable")
+            return yield* failEnvironmentInvalidRequest("thread_not_sendable");
+          return result.receipt;
+        }),
+      )
+      .handle(
+        "triggerEmergency",
+        Effect.fn("environment.orchestration.triggerEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadNotifyScope);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value
+            .trigger(args.params.threadId, args.payload)
+            .pipe(
+              Effect.catchTags({
+                EmergencyThreadNotFoundError: () => failEnvironmentNotFound("thread_not_found"),
+              }),
+            );
+        }),
+      )
+      .handle(
+        "ackEmergency",
+        Effect.fn("environment.orchestration.ackEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadNotifyScope);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value
+            .acknowledge(args.params.emergencyId, args.payload)
+            .pipe(
+              Effect.catchTags({
+                EmergencyNotFoundError: () => failEnvironmentNotFound("emergency_not_found"),
+                EmergencyForbiddenError: (error) =>
+                  failEnvironmentInternal("orchestration_emergency_failed", error),
+              }),
+            );
+        }),
+      )
+      .handle(
+        "getEmergency",
+        Effect.fn("environment.orchestration.getEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireAnyEnvironmentScope([AuthThreadNotifyScope, AuthOrchestrationReadScope]);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value.getStatus(args.params.emergencyId).pipe(
+            Effect.catchTags({
+              EmergencyNotFoundError: () => failEnvironmentNotFound("emergency_not_found"),
+            }),
+          );
+        }),
+      )
+      .handle(
+        "threadTitle",
+        Effect.fn("environment.orchestration.threadTitle")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadTitleReadScope);
+          const target = yield* threadManagement
+            .getThreadShell(args.params.threadId)
+            .pipe(
+              Effect.catch((error) =>
+                failEnvironmentInternal("orchestration_thread_title_failed", error),
+              ),
+            );
+          if (!target) return yield* failEnvironmentNotFound("thread_not_found");
+          const isSubagent = isDelegatedAppThread(target);
+          let parent: ThreadTitleParent | null = null;
+          if (target.lineage.relationshipToParent === "subagent" && target.lineage.parentThreadId) {
+            const parentThreadId = target.lineage.parentThreadId;
+            const titles = yield* threadManagement
+              .getThreadTitles([parentThreadId])
+              .pipe(
+                Effect.catch((error) =>
+                  failEnvironmentInternal("orchestration_thread_title_failed", error),
+                ),
+              );
+            parent = {
+              threadId: parentThreadId,
+              title: titles[parentThreadId] ?? null,
+            };
+          } else if (target.delegatedFrom != null) {
+            parent = {
+              threadId: target.delegatedFrom.threadId,
+              title: target.delegatedFrom.title,
+              environmentId: target.delegatedFrom.environmentId,
+            };
+          }
+          return {
+            threadId: target.id,
+            title: target.title,
+            isSubagent,
+            parent,
+          };
+        }),
+      )
       .handle(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {

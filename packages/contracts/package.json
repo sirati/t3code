@@ -31,6 +31,7 @@
     "./desktopBrowser": "./src/desktopBrowser.ts",
     "./device": "./src/device.ts",
     "./editor": "./src/editor.ts",
+    "./emergency": "./src/emergency.ts",
     "./environment": "./src/environment.ts",
     "./environmentConnectHttp": "./src/environmentConnectHttp.ts",
     "./environmentHttp": "./src/environmentHttp.ts",

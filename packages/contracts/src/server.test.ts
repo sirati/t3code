@@ -645,6 +645,7 @@ describe("SERVER_SETTINGS_DEFAULTS_DIGEST", () => {
         "agentFeedback",
         "busyForkPolicy",
         "cloudSpeechCredentials",
+        "emergency",
         "observability",
         "sourceControlWritingStyle",
         "storageCleanup",

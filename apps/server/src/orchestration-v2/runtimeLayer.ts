@@ -4,6 +4,9 @@ import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as EmergencyService from "./EmergencyService.ts";
+import * as GpuSwitchClient from "./GpuSwitchClient.ts";
+import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
 import * as ProviderErrorRetryService from "./ProviderErrorRetryService.ts";
 import * as ProviderMemoryRecycleService from "./ProviderMemoryRecycleService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -524,6 +527,18 @@ export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
 
 export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
 
+const layerEmergencyServiceProvided = EmergencyService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerThreadManagementProvided,
+      layerThreadLaunchProvided,
+      layerOrchestratorProvided,
+      CliproxyRecovery.layer,
+      GpuSwitchClient.layer,
+    ),
+  ),
+);
+
 export const layerProduction = Layer.mergeAll(
   layerCommandReceiptStoreProvided,
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),
@@ -537,6 +552,7 @@ export const layerProduction = Layer.mergeAll(
   layerScheduledTaskProvided,
   layerSelfForkProvided,
   layerTurnCompletionVerifierProvided,
+  layerEmergencyServiceProvided,
   layerWorkflowsProvided,
   layerThreadCompactProvided,
   layerAsyncInboxProvided,

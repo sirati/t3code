@@ -2,11 +2,17 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
 import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
-import type { CommandId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import type { ThreadNotification } from "@t3tools/contracts/environmentHttp";
+import {
+  isProviderNativeSubagentThread,
+  type OrchestrationV2Command,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import { extractedTextPath } from "../attachmentPaths.ts";
@@ -375,6 +381,53 @@ export const makeAttachmentSender = Effect.gen(function* () {
       }),
     );
   });
+});
+
+export const notifyThread = Effect.fn("ThreadMessageIntake.notifyThread")(function* (
+  threadId: ThreadId,
+  input: ThreadNotification,
+) {
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const target = yield* threads.getThreadShell(threadId);
+  if (!target) return { kind: "missing" } as const;
+  if (target.archivedAt !== null || isProviderNativeSubagentThread(target))
+    return { kind: "unavailable" } as const;
+  const requestId = input.clientRequestId ?? (yield* (yield* SecureRandom.SecureRandom).uuidV4());
+  const digest = yield* Digest.Digest;
+  const key = yield* digest.digestHex(
+    Digest.sha256,
+    new TextEncoder().encode(`${threadId.length}:${threadId}:${requestId}`),
+  );
+  const messageId = MessageId.make(`notification:${key}`);
+  const text = `[External notification] ${input.message}`;
+  const result = yield* threads.sendToThread({
+    threadId,
+    projectId: target.projectId,
+    commandId: CommandId.make(`notification:${key}`),
+    messageId,
+    text,
+    attachments: [],
+    mode:
+      (input.mode ?? "auto") === "auto" && target.pendingRuntimeRequest != null
+        ? "queue"
+        : (input.mode ?? "auto"),
+    createdBy: "agent",
+    // Use agent-message semantics for delegated follow-ups and live question guards.
+    creationSource: "mcp",
+  });
+  if (result.message.text !== text) return { kind: "conflict" } as const;
+  return {
+    kind: "sent",
+    receipt: {
+      threadId,
+      messageId,
+      runId: result.run.id,
+      status: result.run.status,
+      delivery: result.delivery,
+      ...(result.read === undefined ? {} : { read: result.read }),
+      ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
+    },
+  } as const;
 });
 
 export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(function* (

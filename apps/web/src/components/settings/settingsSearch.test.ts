@@ -80,6 +80,16 @@ describe("searchSettings", () => {
         scope: "environment-defaults",
       });
     }
+    expect(searchSettings("emergency workers")[0]).toMatchObject({
+      id: "emergency-workers",
+      to: "/settings/threads",
+      scope: "environment-defaults",
+    });
+    expect(searchSettings("gpu-switch")[0]).toMatchObject({
+      id: "emergency-gpu-switch-socket",
+      to: "/settings/threads",
+      scope: "environment-defaults",
+    });
   });
 
   it("finds settings by the section heading they sit under", () => {
@@ -176,6 +186,9 @@ describe("searchSettings", () => {
       "linked-environments",
       "agent-feedback",
       "fold-background-updates",
+      "emergency-workers",
+      "emergency-ack-timeout",
+      "emergency-gpu-switch-socket",
     ]);
     expect(available.map((item) => item.id).filter((id) => gatedIds.has(id))).toEqual([]);
   });

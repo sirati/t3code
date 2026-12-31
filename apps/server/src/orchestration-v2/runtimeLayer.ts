@@ -5,6 +5,7 @@ import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as ProviderErrorRetryService from "./ProviderErrorRetryService.ts";
+import * as ProviderMemoryRecycleService from "./ProviderMemoryRecycleService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -550,6 +551,15 @@ export const layerProduction = Layer.mergeAll(
   ),
   ProviderErrorRetryService.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
+  ),
+  ProviderMemoryRecycleService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerProviderSessionManagerProvided,
+        ProcessRunner.layer,
+      ),
+    ),
   ),
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,

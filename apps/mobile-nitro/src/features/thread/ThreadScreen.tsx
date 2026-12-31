@@ -48,6 +48,10 @@ import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   threadErrorText,
 } from "@t3tools/client-runtime/state/threads";
+import {
+  deriveForkDisruptionTimelineState,
+  resolveUserMessagePresentation,
+} from "@t3tools/client-runtime/user-message";
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import {
   buildThreadFeed,
@@ -218,6 +222,7 @@ import { threadStreamHaptics } from "./threadStreamHaptics.ts";
 import {
   automationRowId,
   isAutomationMessage,
+  isForkDisruptionMessage,
   LoadEarlier,
   PendingGuestMessageRow,
   type TimelineActions,
@@ -242,6 +247,7 @@ import { resolveWorktreeSetupAnchorIndex } from "./worktreeSetupState.ts";
 const ENTRY_CELL_TYPES = [
   "user-message",
   "automation-message",
+  "fork-disruption",
   "assistant-message",
   "run-fold",
   "thinking",
@@ -265,7 +271,8 @@ function entryCellType(entry: TimelineRow["entry"]): EntryCellType {
   switch (entry.type) {
     case "message":
       if (entry.message.role !== "user") return "assistant-message";
-      return isAutomationMessage(entry.message) ? "automation-message" : "user-message";
+      if (isAutomationMessage(entry.message)) return "automation-message";
+      return isForkDisruptionMessage(entry.message) ? "fork-disruption" : "user-message";
     case "run-fold":
     case "thinking":
     case "work-toggle":
@@ -354,6 +361,10 @@ const sameEntryRow = (
   left.data.showAssistantMeta === right.data.showAssistantMeta &&
   left.data.continuesSteer === right.data.continuesSteer &&
   left.data.compactionActive === right.data.compactionActive &&
+  left.data.forkDisruption?.kind === right.data.forkDisruption?.kind &&
+  left.data.forkDisruption?.reason === right.data.forkDisruption?.reason &&
+  left.data.forkDisruption?.continued === right.data.forkDisruption?.continued &&
+  left.data.forkDisruption?.active === right.data.forkDisruption?.active &&
   left.data.foldLoadFailed === right.data.foldLoadFailed &&
   left.data.worktreeSetupFold?.snapshot === right.data.worktreeSetupFold?.snapshot &&
   left.data.worktreeSetupFold?.turnStarted === right.data.worktreeSetupFold?.turnStarted &&
@@ -1920,6 +1931,17 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
       locale,
     );
     foldExpansion.syncPresentedFolds(presented);
+    const forkDisruptionState = deriveForkDisruptionTimelineState(
+      feed.flatMap((entry) => (entry.type === "message" ? [entry.message] : [])),
+    );
+    const visiblePresented =
+      forkDisruptionState.absorbedContinueMessageIds.size === 0
+        ? presented
+        : presented.filter(
+            (entry) =>
+              entry.type !== "message" ||
+              !forkDisruptionState.absorbedContinueMessageIds.has(entry.message.id),
+          );
     const unsettledRunId = threadFeedRunIsUnsettled(latestRun) ? latestRun.runId : null;
     const failedRunIds = failedFeedRunIds(feed, latestRun, feedCache);
     const terminalAnswers = terminalAnswerIds(feed);
@@ -1928,10 +1950,12 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
       worktreeSetupHandedOff(worktreeSetupProps) &&
       worktreeSetupProps.snapshot.phase === "running";
     const setupFoldRowId = showSetupFoldChip
-      ? presented.find((entry) => entry.type === "run-fold" && entry.workingSince !== undefined)?.id
+      ? visiblePresented.find(
+          (entry) => entry.type === "run-fold" && entry.workingSince !== undefined,
+        )?.id
       : undefined;
     const setupAnchorIndex = resolveWorktreeSetupAnchorIndex(
-      presented,
+      visiblePresented,
       worktreeSetupProps !== null && worktreeSetupHandedOff(worktreeSetupProps)
         ? worktreeSetupProps.snapshot
         : null,
@@ -1959,6 +1983,38 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
         unsettledRunId !== null &&
         entry.runId === unsettledRunId &&
         entry.activities[0]?.projectedItem.item.status === "running";
+      const forkPresentation =
+        message !== null && isForkDisruptionMessage(message)
+          ? resolveUserMessagePresentation(message)
+          : null;
+      const forkDisruption =
+        message !== null && forkPresentation?.forkDisruption !== undefined
+          ? (() => {
+              const reason = forkPresentation.forkDisruption.reason;
+              if (forkPresentation.forkDisruption.kind === "continue") {
+                return {
+                  kind: "continue" as const,
+                  ...(reason === undefined ? {} : { reason }),
+                  continued: false,
+                  active: false,
+                };
+              }
+              const yieldState = forkDisruptionState.byYieldMessageId.get(message.id);
+              const continued = yieldState?.continued === true;
+              const active =
+                !continued &&
+                forkDisruptionState.openYieldMessageId === message.id &&
+                (message.projectedItem?.item.status === "pending" ||
+                  message.projectedItem?.item.status === "running" ||
+                  (unsettledRunId !== null && message.runId === unsettledRunId));
+              return {
+                kind: "yield" as const,
+                ...(reason === undefined ? {} : { reason }),
+                continued,
+                active,
+              };
+            })()
+          : undefined;
       return {
         type: entryCellType(entry),
         key: entry.id,
@@ -1968,6 +2024,7 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
           showAssistantMeta,
           ...(continuesSteer ? { continuesSteer } : {}),
           compactionActive,
+          ...(forkDisruption === undefined ? {} : { forkDisruption }),
           foldLoadFailed: isRunFoldLoadFailed(entry, failedAnchorsByRun),
           dimmed: syncingMessages,
           ...(entry.id === setupFoldRowId ? { worktreeSetupFold: worktreeSetupProps } : {}),
@@ -1976,10 +2033,13 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
     };
 
     const listed: Array<ListItem<Rows>> = [];
-    for (let index = 0; index < presented.length; index += 1) {
+    for (let index = 0; index < visiblePresented.length; index += 1) {
       // The worktree setup card sits between two messages, so the second starts a group of its own.
       listed.push(
-        toRow(presented[index]!, index - 1 === setupAnchorIndex ? undefined : presented[index - 1]),
+        toRow(
+          visiblePresented[index]!,
+          index - 1 === setupAnchorIndex ? undefined : visiblePresented[index - 1],
+        ),
       );
       if (index === setupAnchorIndex && (worktreeSetupProps !== null || preparingWorktree)) {
         listed.push({
@@ -1996,7 +2056,7 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
         data: { setup: worktreeSetupProps, chipCarried: setupFoldRowId !== undefined },
       });
     }
-    if (pendingEntry !== null && presented.length === 0) {
+    if (pendingEntry !== null && visiblePresented.length === 0) {
       listed.unshift({
         type: "user-message",
         key: pendingEntry.id,

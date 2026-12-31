@@ -15,6 +15,7 @@ import {
   subagentThreadTarget,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import {
+  forkDisruptionTimelineLabelKey,
   resolveUserMessageFileCards,
   resolveUserMessageDelivery,
   resolveUserMessagePresentation,
@@ -119,6 +120,7 @@ import { useMcpSignIn } from "./McpSignInSheet.tsx";
 import { ThreadGuestPendingMessage } from "./ThreadGuestShareBar.tsx";
 import {
   ContextDividerLabel,
+  ThreadContextDivider,
   ThreadHandoffRow,
   ThreadModelSwitchNote,
   ThreadMovedDivider,
@@ -188,6 +190,14 @@ export interface TimelineRow {
   /** A steer straight after another steer; only the first of them is labelled. */
   readonly continuesSteer?: boolean;
   readonly compactionActive: boolean;
+  readonly forkDisruption?: {
+    readonly kind: "yield" | "continue";
+    readonly reason?:
+      | import("@t3tools/client-runtime/user-message").ForkDisruptionReason
+      | undefined;
+    readonly continued: boolean;
+    readonly active: boolean;
+  };
   readonly foldLoadFailed?: boolean;
   readonly worktreeSetupFold?: WorktreeSetupCardProps | null;
   /** The cached entry can be out of date while the thread checks in. */
@@ -499,6 +509,16 @@ export function isAutomationMessage(
   );
 }
 
+export function isForkDisruptionMessage(
+  message: Extract<ThreadFeedEntry, { type: "message" }>["message"],
+): boolean {
+  return (
+    message.role === "user" &&
+    !isThreadMoveMessage(message) &&
+    resolveUserMessagePresentation(message).attribution === "fork-disruption"
+  );
+}
+
 function UserMessageBubbleContent(props: {
   readonly threadRef: ScopedThreadRef;
   readonly citations: ReturnType<typeof collectAssistantCitations>;
@@ -779,6 +799,37 @@ const AutomationMessage = memo(function AutomationMessage(props: {
   );
 });
 
+const ForkDisruptionMessage = memo(function ForkDisruptionMessage(props: {
+  readonly entry: Extract<TimelineRow["entry"], { type: "message" }>;
+  readonly forkDisruption: NonNullable<TimelineRow["forkDisruption"]>;
+}) {
+  const m = useMessages();
+  const { threadRef } = useActions();
+  const { message } = props.entry;
+  const modelSwitch =
+    message.projectedItem?.item.type === "user_message"
+      ? message.projectedItem.item.modelSwitch
+      : undefined;
+  const forkDisruptionIcon =
+    props.forkDisruption.reason === "memory-recycle" ? "arrow.clockwise" : "arrow.triangle.branch";
+  return (
+    <View>
+      <ThreadContextDivider
+        icon={forkDisruptionIcon}
+        label={m(forkDisruptionTimelineLabelKey(props.forkDisruption))}
+        active={props.forkDisruption.active}
+      />
+      {modelSwitch ? (
+        <View layout={MOVED_NOTE_LAYOUT}>
+          <ThreadModelSwitchNote
+            environmentId={threadRef.environmentId}
+            modelSwitch={modelSwitch}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+});
 const UserMessage = memo(function UserMessage(props: {
   readonly entry: Extract<TimelineRow["entry"], { type: "message" }>;
   readonly continuesSteer: boolean;
@@ -2140,6 +2191,17 @@ function TimelineEntryContent(props: { readonly row: TimelineRow }) {
             continuesSteer={props.row.continuesSteer === true}
           />
         );
+      }
+      if (isForkDisruptionMessage(entry.message)) {
+        const presentation = resolveUserMessagePresentation(entry.message);
+        const reason = presentation.forkDisruption?.reason;
+        const forkDisruption = props.row.forkDisruption ?? {
+          kind: presentation.forkDisruption?.kind ?? "yield",
+          ...(reason === undefined ? {} : { reason }),
+          continued: false,
+          active: false,
+        };
+        return <ForkDisruptionMessage entry={entry} forkDisruption={forkDisruption} />;
       }
       return <UserMessage entry={entry} continuesSteer={props.row.continuesSteer === true} />;
     case "run-fold":

@@ -16,7 +16,9 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadEnvMode, WorktreeSubmodules } from "@t3tools/contracts/environment";
 import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
 import {
+  clampAntigravityMemoryRecycleLimitMb,
   codexMcpToolApprovalKey,
+  DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type AgentFeedbackMode,
   type ResponseStreamingMode,
@@ -41,6 +43,8 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { DatabaseStorageNotice } from "./components/DatabaseStorageNotice";
 import { ListChoiceRow as SettingsChoiceRow } from "../../components/ui/ListChoiceRow";
+import * as Dialog from "../../components/ui/Dialog";
+import { ListActionRow } from "../../components/ui/ListActionRow";
 import { type AppSymbolName, SymbolView } from "../../components/ui/AppSymbol";
 import { SettingsSection } from "./components/SettingsSection";
 import { ScopedSwitchRow } from "../../components/ui/ScopedSwitchRow";
@@ -928,6 +932,18 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                       onValueChange={(value) => write({ keepAwakeWhileAgentsWork: value })}
                     />
                   </View>
+                  <AntigravityMemoryLimitRow
+                    value={reference.settings.antigravityMemoryRecycleLimitMb}
+                    mixed={isMixed("antigravityMemoryRecycleLimitMb")}
+                    subtitle={managedSubtitle(
+                      "antigravityMemoryRecycleLimitMb",
+                      projectSelected
+                        ? gt`Environment-wide setting. Select All projects to change it.`
+                        : gt`0 disables automatic recycling.`,
+                    )}
+                    disabled={disabledFor("antigravityMemoryRecycleLimitMb")}
+                    onChange={(limitMb) => write({ antigravityMemoryRecycleLimitMb: limitMb })}
+                  />
                 </SettingsSection>
                 {!projectSelected ? (
                   <AgentFeedbackSection targets={selectedTargets} writable={writableEnvironments} />
@@ -978,6 +994,96 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
         />
       )}
     </SettingsScreen>
+  );
+}
+
+const ANTIGRAVITY_MEMORY_LIMIT_STEP_MB = 256;
+
+function AntigravityMemoryLimitRow(props: {
+  readonly value: number;
+  readonly mixed: boolean;
+  readonly subtitle: string;
+  readonly disabled: boolean;
+  readonly onChange: (limitMb: number) => void;
+}) {
+  const gt = useGT();
+  const commit = (raw: number) => {
+    const next = clampAntigravityMemoryRecycleLimitMb(raw);
+    if (!props.mixed && next === props.value) return;
+    props.onChange(next);
+  };
+  const openPrompt = () => {
+    if (props.disabled) return;
+    void Dialog.prompt({
+      title: gt`Antigravity harness memory limit (MB)`,
+      message: gt`0 disables automatic recycling.`,
+      initialValue: String(props.value),
+      confirmText: gt`Save`,
+      onConfirm: (raw) => {
+        const parsed = Number(raw.trim());
+        if (!Number.isFinite(parsed)) return;
+        commit(parsed);
+      },
+    });
+  };
+
+  return (
+    <>
+      <View className="flex-row items-center gap-3 border-t border-border-subtle px-4 py-3">
+        <View className="min-w-0 flex-1 gap-0.5">
+          <Text textRole="body" className="text-foreground">
+            <T>Antigravity harness memory limit (MB)</T>
+          </Text>
+          <Text textRole="footnote" className="text-foreground-muted">
+            {props.subtitle}
+          </Text>
+        </View>
+        <View className="flex-row items-center gap-1.5">
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Decrease Antigravity memory limit`}
+            disabled={props.disabled || (!props.mixed && props.value <= 0)}
+            className="size-8 items-center justify-center rounded-full bg-subtle active:opacity-60 disabled:opacity-40"
+            onPress={() => commit(props.value - ANTIGRAVITY_MEMORY_LIMIT_STEP_MB)}
+          >
+            <SymbolView name="minus" size={14} tintColorClassName="accent-foreground" />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Edit Antigravity harness memory limit`}
+            disabled={props.disabled}
+            className="min-w-20 items-center justify-center rounded-lg bg-subtle px-2.5 py-1.5 active:opacity-60 disabled:opacity-50"
+            onPress={openPrompt}
+          >
+            <Text className="text-sm font-t3-medium text-foreground">
+              {props.mixed
+                ? gt`Mixed`
+                : props.value === 0
+                  ? gt({ context: "setting value" })`Off`
+                  : gt`${{ limitMb: props.value }} MB`}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Increase Antigravity memory limit`}
+            disabled={props.disabled}
+            className="size-8 items-center justify-center rounded-full bg-subtle active:opacity-60 disabled:opacity-40"
+            onPress={() => commit(props.value + ANTIGRAVITY_MEMORY_LIMIT_STEP_MB)}
+          >
+            <SymbolView name="plus" size={14} tintColorClassName="accent-foreground" />
+          </Pressable>
+        </View>
+      </View>
+      {!props.mixed && props.value !== DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB ? (
+        <View className="border-t border-border-subtle">
+          <ListActionRow
+            label={gt`Reset memory limit to ${{ limitMb: DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB }} MB`}
+            disabled={props.disabled}
+            onPress={() => commit(DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB)}
+          />
+        </View>
+      ) : null}
+    </>
   );
 }
 

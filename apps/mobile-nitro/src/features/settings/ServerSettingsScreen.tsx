@@ -24,15 +24,17 @@ import type { PullRequestMergeMethod } from "@t3tools/contracts/pullRequest";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   type AgentFeedbackMode,
-  type ProjectScopedServerSettingKey,
-  type ResponseStreamingMode,
-  type ServerSettings,
-  type ServerSettingsPatch,
+  clampAntigravityMemoryRecycleLimitMb,
   codexMcpToolApprovalKey,
+  DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB,
   DEFAULT_SERVER_SETTINGS,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
+  type ProjectScopedServerSettingKey,
+  type ResponseStreamingMode,
+  type ServerSettings,
+  type ServerSettingsPatch,
 } from "@t3tools/contracts/settings";
 import { msg, part, plural, type Msg } from "gt-i18n";
 import { type ReactNode, useRef, useState } from "react";
@@ -56,6 +58,7 @@ import { useTheme } from "../../ui/theme.ts";
 import { alert, dismissKeyboard, prompt } from "../../ui/uikit.ts";
 import { MERGE_METHOD_LABELS } from "../pull-requests/pullRequestPresentation.ts";
 import {
+  ActionRow,
   ChoiceMenuRow,
   Note,
   ScopedToggleRow,
@@ -1100,6 +1103,11 @@ export function ServerSettingsScreen() {
           <MaintenanceSections
             projectSelected={projectSelected}
             toggle={toggle}
+            memoryLimitMb={reference.settings.antigravityMemoryRecycleLimitMb}
+            memoryLimitMixed={isMixed("antigravityMemoryRecycleLimitMb")}
+            memoryLimitDisabled={disabledFor("antigravityMemoryRecycleLimitMb")}
+            memoryLimitManaged={managed("antigravityMemoryRecycleLimitMb")}
+            onChangeMemoryLimit={(limitMb) => write({ antigravityMemoryRecycleLimitMb: limitMb })}
             onOpenEnvironment={(environmentId) => navigation.push("Environment", { environmentId })}
             targets={selectedTargets}
           />
@@ -1110,6 +1118,84 @@ export function ServerSettingsScreen() {
 }
 
 const footerOf = (footer: string | undefined) => (footer === undefined ? {} : { footer });
+
+const ANTIGRAVITY_MEMORY_LIMIT_STEP_MB = 256;
+
+function AntigravityMemoryLimitField(props: {
+  readonly value: number;
+  readonly mixed: boolean;
+  readonly disabled: boolean;
+  readonly onValueChange: (limitMb: number) => void;
+}) {
+  const theme = useTheme();
+  const m = useMessages();
+  const canDecrease = !props.disabled && (props.mixed || props.value > 0);
+  const canIncrease = !props.disabled;
+  const label = props.mixed
+    ? m(msg("Mixed"))
+    : props.value === 0
+      ? m(msg({ context: "setting value" })`Off`)
+      : m(msg`${{ limitMb: props.value }} MB`);
+  const enterLimit = async () => {
+    if (props.disabled) return;
+    const raw = await prompt({
+      title: m(msg("Antigravity harness memory limit (MB)")),
+      initialValue: String(props.value),
+      confirmText: m(msg("Save")),
+    });
+    if (raw === undefined) return;
+    const parsed = Number(raw.trim());
+    if (!Number.isFinite(parsed)) return;
+    const clamped = clampAntigravityMemoryRecycleLimitMb(parsed);
+    if (props.mixed || clamped !== props.value) props.onValueChange(clamped);
+  };
+  return (
+    <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <Pressable
+        onPress={() => {
+          if (canDecrease) {
+            props.onValueChange(
+              clampAntigravityMemoryRecycleLimitMb(props.value - ANTIGRAVITY_MEMORY_LIMIT_STEP_MB),
+            );
+          }
+        }}
+        layout={{ width: 32, height: 32, alignItems: "center", justifyContent: "center" }}
+        style={{ background: theme.subtle, cornerRadius: 16, opacity: canDecrease ? 1 : 0.4 }}
+      >
+        <Icon name="minus" size={14} color={theme.foreground} />
+      </Pressable>
+      <Pressable
+        onPress={() => void enterLimit()}
+        layout={{
+          minWidth: 80,
+          height: 32,
+          paddingLeft: 10,
+          paddingRight: 10,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+        style={{ background: theme.subtle, cornerRadius: 10, opacity: props.disabled ? 0.5 : 1 }}
+      >
+        <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
+          {label}
+        </Text>
+      </Pressable>
+      <Pressable
+        onPress={() => {
+          if (canIncrease) {
+            props.onValueChange(
+              clampAntigravityMemoryRecycleLimitMb(props.value + ANTIGRAVITY_MEMORY_LIMIT_STEP_MB),
+            );
+          }
+        }}
+        layout={{ width: 32, height: 32, alignItems: "center", justifyContent: "center" }}
+        style={{ background: theme.subtle, cornerRadius: 16, opacity: canIncrease ? 1 : 0.4 }}
+      >
+        <Icon name="plus" size={14} color={theme.foreground} />
+      </Pressable>
+    </View>
+  );
+}
 
 function MaintenanceSections(props: {
   readonly projectSelected: boolean;
@@ -1122,8 +1208,14 @@ function MaintenanceSections(props: {
     title: string,
     description: string,
   ) => ReactNode;
+  readonly memoryLimitMb: number;
+  readonly memoryLimitMixed: boolean;
+  readonly memoryLimitDisabled: boolean;
+  readonly memoryLimitManaged: string | undefined;
+  readonly onChangeMemoryLimit: (limitMb: number) => void;
   readonly onOpenEnvironment: (environmentId: SettingsTarget["environmentId"]) => void;
 }) {
+  const theme = useTheme();
   const m = useMessages();
   const symbolOf = useEnvironmentSymbol();
   const feedback = props.projectSelected
@@ -1131,6 +1223,13 @@ function MaintenanceSections(props: {
     : props.targets.filter(
         (entry) => entry.serverConfig.environment.capabilities.agentFeedback === true,
       );
+  const memorySubtitle = props.projectSelected
+    ? m(msg("Environment-wide setting. Select All projects to change it."))
+    : m(msg("0 disables automatic recycling."));
+  const fullMemorySubtitle =
+    props.memoryLimitManaged === undefined
+      ? memorySubtitle
+      : m(msg`${{ subtitle: memorySubtitle }} ${{ reason: props.memoryLimitManaged }}`);
   return (
     <View layout={{ gap: SETTINGS_SECTION_GAP }}>
       {props.projectSelected ? null : (
@@ -1178,6 +1277,44 @@ function MaintenanceSections(props: {
             ),
           ),
         )}
+        <View
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 12,
+            minHeight: 52,
+            paddingLeft: 18,
+            paddingRight: 18,
+            paddingTop: 10,
+            paddingBottom: 10,
+          }}
+        >
+          <View layout={{ flex: 1, gap: 2 }}>
+            <Text fontSize={17} color={theme.foreground}>
+              {m(msg("Antigravity harness memory limit (MB)"))}
+            </Text>
+            <Text fontSize={13} color={theme.muted} numberOfLines={0}>
+              {fullMemorySubtitle}
+            </Text>
+          </View>
+          <AntigravityMemoryLimitField
+            value={props.memoryLimitMb}
+            mixed={props.memoryLimitMixed}
+            disabled={props.memoryLimitDisabled}
+            onValueChange={props.onChangeMemoryLimit}
+          />
+        </View>
+        {!props.memoryLimitMixed &&
+        props.memoryLimitMb !== DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB ? (
+          <ActionRow
+            icon="arrow.counterclockwise"
+            title={m(
+              msg`Reset memory limit to ${{ limitMb: DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB }} MB`,
+            )}
+            disabled={props.memoryLimitDisabled}
+            onPress={() => props.onChangeMemoryLimit(DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB)}
+          />
+        ) : null}
       </GroupedSection>
       {feedback.map((entry) => (
         <AgentFeedbackSection

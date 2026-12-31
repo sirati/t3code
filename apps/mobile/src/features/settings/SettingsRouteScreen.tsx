@@ -248,8 +248,12 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
 function useSettingsIndexSections(): SettingsListSection[] {
   const gt = useGT();
   const { activeWorkspace } = useMobileWorkspaces();
-  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
+  const { availableTargets, selectedTargets, projectGroups, selectedProjectKey } =
+    useSettingsEnvironmentFilter();
   const showsHiddenSettings = hiddenSettingsVisible(useHiddenSettingsState());
+  const hasDeleteOldToolCalls = availableTargets.some(
+    (target) => target.serverConfig.environment.capabilities.deleteOldToolCalls === true,
+  );
   const noServerTargets = selectedTargets.length === 0;
   const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
   const scopedProjectMembers =
@@ -331,7 +335,10 @@ function useSettingsIndexSections(): SettingsListSection[] {
         },
         {
           ...page("SettingsLabs", "flask", gt`Labs`),
-          terms: showsHiddenSettings ? [msg("Fold background updates")] : [],
+          terms: [
+            ...(showsHiddenSettings ? [msg("Fold background updates")] : []),
+            ...(hasDeleteOldToolCalls ? [msg("Delete old tool calls")] : []),
+          ],
         },
         page("SettingsAbout", "info.circle", gt`About`),
         page("SettingsArchive", "archivebox", gt`Archive`),

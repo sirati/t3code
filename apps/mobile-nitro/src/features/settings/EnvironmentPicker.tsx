@@ -175,6 +175,7 @@ export function useSettingsEnvironmentMenu({
   readonly scope: string | null;
   readonly noServerTargets: boolean;
   readonly hasAgentFeedback: boolean;
+  readonly hasDeleteOldToolCalls: boolean;
 } {
   const m = useMessages();
   const {
@@ -263,6 +264,9 @@ export function useSettingsEnvironmentMenu({
     hasAgentFeedback:
       selectedProjectKey === null &&
       selectedTargets.some((target) => target.serverConfig.environment.capabilities.agentFeedback),
+    hasDeleteOldToolCalls: availableTargets.some(
+      (target) => target.serverConfig.environment.capabilities.deleteOldToolCalls === true,
+    ),
     filters:
       items.length === 0
         ? null

@@ -2949,3 +2949,104 @@ it.effect(
       }).pipe(Effect.provide(layerServerSettings()));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect(
+  "deleteOldToolCalls is permanently disabled across defaults, disk loads, patches, tests, and managed policies",
+  () =>
+    Effect.gen(function* () {
+      assert.isFalse(DEFAULT_SERVER_SETTINGS.deleteOldToolCalls);
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const config = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+
+          assert.isFalse((yield* service.getSettings).deleteOldToolCalls);
+
+          yield* fs.writeFileString(
+            config.settingsPath,
+            JSON.stringify({ deleteOldToolCalls: true }, null, 2),
+          );
+          assert.isFalse(
+            (yield* ServerSettingsModule.readServerSettingsFromDisk).deleteOldToolCalls,
+          );
+
+          const changes = yield* service.subscribeChanges;
+          const updated = yield* service.updateSettings({ deleteOldToolCalls: true });
+          assert.isFalse(updated.deleteOldToolCalls);
+          const emitted = Option.getOrThrow(yield* Stream.runHead(changes));
+          assert.isFalse(emitted.deleteOldToolCalls);
+
+          const persisted = JSON.parse(yield* fs.readFileString(config.settingsPath)) as Record<
+            string,
+            unknown
+          >;
+          assert.notEqual(persisted.deleteOldToolCalls, true);
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(layerServerSettings(), ManagedPolicy.layerTest()).pipe(
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ deleteOldToolCalls: true }, null, 2),
+        );
+        const loaded = yield* ServerSettingsModule.ServerSettingsService.pipe(
+          Effect.flatMap((service) => service.getSettings),
+          Effect.provide(
+            ServerSettingsModule.layer.pipe(
+              Layer.provide(ServerSecretStore.layer),
+              Layer.provide(ManagedPolicy.layerTest()),
+              Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+            ),
+          ),
+        );
+        assert.isFalse(loaded.deleteOldToolCalls);
+      }).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), {
+            prefix: "t3code-server-settings-disk-disabled-",
+          }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+        ),
+      );
+
+      const fromLayerTest = yield* ServerSettingsModule.ServerSettingsService.pipe(
+        Effect.flatMap((service) => service.getSettings),
+        Effect.provide(
+          ServerSettingsModule.ServerSettingsService.layerTest({ deleteOldToolCalls: true }),
+        ),
+      );
+      assert.isFalse(fromLayerTest.deleteOldToolCalls);
+
+      const forcingPolicy: ManagedPolicyDocument = {
+        schemaVersion: 1,
+        organization: "Example Corp",
+        settings: {
+          deleteOldToolCalls: { value: true, locked: true },
+        },
+      };
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        assert.isFalse((yield* service.getSettings).deleteOldToolCalls);
+        assert.isFalse((yield* ServerSettingsModule.readServerSettingsFromDisk).deleteOldToolCalls);
+        const afterUnrelated = yield* service.updateSettings({ defaultAutoPull: true });
+        assert.isTrue(afterUnrelated.defaultAutoPull);
+        assert.isFalse(afterUnrelated.deleteOldToolCalls);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerServerSettings(forcingPolicy),
+            ManagedPolicy.layerTest(forcingPolicy),
+          ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+        ),
+      );
+    }),
+);

@@ -205,6 +205,7 @@ function settingsSections(input: {
   readonly accountLoaded: boolean;
   readonly noServerTargets: boolean;
   readonly hasAgentFeedback: boolean;
+  readonly hasDeleteOldToolCalls: boolean;
   readonly hiddenSettings: boolean;
   readonly m: MessageResolver;
 }): ReadonlyArray<SettingsListSection> {
@@ -659,7 +660,7 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`linked environments`,
             msg({ context: "settings search keyword" })`background compaction`,
             ...(input.hiddenSettings ? [msg("Fold background updates")] : []),
-            msg("Delete old tool calls"),
+            ...(input.hasDeleteOldToolCalls ? [msg("Delete old tool calls")] : []),
           ],
           open: openPage("Labs"),
         },
@@ -734,7 +735,7 @@ export function SettingsScreen() {
       ? m(msg("Sign in"))
       : (account.email ?? m(msg("Signed in")));
   const environmentCount = catalog.entries.size;
-  const { noServerTargets, hasAgentFeedback } = environmentMenu;
+  const { noServerTargets, hasAgentFeedback, hasDeleteOldToolCalls } = environmentMenu;
   const hiddenSettings = hiddenSettingsVisible(preferences);
   const allSections = useMemo(
     () =>
@@ -745,6 +746,7 @@ export function SettingsScreen() {
         accountLoaded,
         noServerTargets,
         hasAgentFeedback,
+        hasDeleteOldToolCalls,
         hiddenSettings,
         m,
       }),
@@ -755,6 +757,7 @@ export function SettingsScreen() {
       accountLoaded,
       noServerTargets,
       hasAgentFeedback,
+      hasDeleteOldToolCalls,
       hiddenSettings,
       m,
     ],

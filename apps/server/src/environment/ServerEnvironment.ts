@@ -257,7 +257,10 @@ export const make = Effect.gen(function* () {
       threadAutoSettlement: true,
       storageCleanup: true,
       storageCleanupRun: true,
-      deleteOldToolCalls: true,
+      // FORK POLICY: Permanently disabled; never advertise deleteOldToolCalls capability to clients.
+      // ON EVERY UPSTREAM MERGE: recheck if upstream promoted deleteOldToolCalls/StepRetention to default,
+      // renamed or bypassed the flag, or added another pruning capability, and undo it.
+      deleteOldToolCalls: false,
       databaseStorage: true,
       otlpEndpointCheck: true,
       textGeneratorUpdates: true,

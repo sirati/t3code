@@ -80,6 +80,7 @@ import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
 import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
 import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
+import * as UserMessageService from "../userMessage/UserMessageService.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
@@ -378,6 +379,28 @@ const layerAgentCityProvided = AgentCityService.layer.pipe(
     ),
   ),
 );
+const layerUserMessageNotifier = Layer.effect(
+  UserMessageService.UserMessageNotifier,
+  Effect.map(Effect.serviceOption(ServerLifecycleEvents.ServerLifecycleEvents), (lifecycleEvents) =>
+    Option.isSome(lifecycleEvents)
+      ? ({
+          notify: (record) =>
+            lifecycleEvents.value
+              .publish({
+                version: 1,
+                type: "userMessage",
+                payload: record,
+              })
+              .pipe(Effect.asVoid),
+        } satisfies UserMessageService.UserMessageNotifierShape)
+      : undefined,
+  ),
+);
+const layerUserMessageServiceProvided = UserMessageService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(layerEventSink, layerOrchestratorProvided, layerUserMessageNotifier),
+  ),
+);
 const layerWorkflowsProvided = WorkflowRuntime.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -558,6 +581,7 @@ export const layerProduction = Layer.mergeAll(
   layerAsyncInboxProvided,
   AgentCityStore.layer,
   layerAgentCityProvided,
+  layerUserMessageServiceProvided,
   layerThreadWorkspaceServiceProvided,
   layerSecretRequestsProvided,
   layerFeedbackStoreProvided,

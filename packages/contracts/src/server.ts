@@ -47,6 +47,7 @@ import {
 } from "./settings.ts";
 import { DesktopUpdateChannelSchema } from "./ipc.ts";
 import { ServerLifecycleStreamForkCacheMissEvent } from "./forkCacheMonitor.ts";
+import { ServerLifecycleStreamUserMessageEvent } from "./userMessage.ts";
 
 const KeybindingsMalformedConfigIssue = Schema.Struct({
   kind: Schema.Literal("keybindings.malformed-config"),
@@ -1754,6 +1755,7 @@ export const ServerLifecycleStreamEvent = Schema.Union([
   ServerLifecycleStreamReadyEvent,
   ServerLifecycleStreamLegacyThreadMigrationEvent,
   ServerLifecycleStreamForkCacheMissEvent,
+  ServerLifecycleStreamUserMessageEvent,
 ]);
 export type ServerLifecycleStreamEvent = typeof ServerLifecycleStreamEvent.Type;
 

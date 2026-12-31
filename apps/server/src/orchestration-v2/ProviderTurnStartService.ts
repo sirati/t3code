@@ -2106,6 +2106,7 @@ export const layer: Layer.Layer<
               run,
               checkpointScope,
               sourceOrdinalWithinScope,
+              workspaceFolders: resolvedRuntimePolicy.workspace?.folders ?? [],
             });
       const brokenNativeThread = providerThread.status === "error";
       const initialNativeThreadId = brokenNativeThread

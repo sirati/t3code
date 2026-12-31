@@ -52,6 +52,7 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
+import type * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
 import { makeTurnUsageCheckpoints } from "./turnUsageCheckpoints.ts";
 import { shouldPrepareBackgroundCompaction } from "./BackgroundCompaction.ts";
@@ -875,7 +876,10 @@ export interface RunExecutionServiceV2StartRootRunInput {
 type RunBaselineInput = Pick<
   RunExecutionServiceV2StartRootRunInput,
   "appThread" | "run" | "checkpointScope"
-> & { readonly sourceOrdinalWithinScope?: number | undefined };
+> & {
+  readonly sourceOrdinalWithinScope?: number | undefined;
+  readonly workspaceFolders?: ReadonlyArray<WorkspaceFolders.ThreadFolder> | undefined;
+};
 
 export interface RunExecutionServiceV2Shape {
   readonly startRootRun: (
@@ -1394,6 +1398,9 @@ export const layer: Layer.Layer<
           ordinalWithinScope: Math.max(0, input.run.ordinal - 1),
           sourceOrdinalWithinScope: input.sourceOrdinalWithinScope,
           thread: input.appThread,
+          ...(input.workspaceFolders === undefined
+            ? {}
+            : { workspaceFolders: input.workspaceFolders }),
         })
         .pipe(
           Effect.catchCause((cause) =>
@@ -1466,7 +1473,13 @@ export const layer: Layer.Layer<
             ),
           );
           if (input.adopted === undefined) {
-            yield* input.baseline ?? captureRunBaseline(input);
+            yield* (
+              input.baseline ??
+              captureRunBaseline({
+                ...input,
+                workspaceFolders: input.runtimePolicy.workspace?.folders ?? [],
+              })
+            );
           }
           if (
             input.shouldStartProviderTurn !== undefined &&

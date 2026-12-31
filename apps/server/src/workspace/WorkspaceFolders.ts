@@ -20,6 +20,7 @@ import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import { directoryCandidateNames } from "@t3tools/shared/directoryEntries";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -33,6 +34,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 
@@ -90,6 +92,9 @@ const DETECTION_CONCURRENCY = 8;
 // guards holds one for about 5 s per call, so at most 2 probes run at once, leaving the rest free.
 const probePermits = Semaphore.makeUnsafe(2);
 const probe = probePermits.withPermits(1);
+// Wrapper directories holding thousands of artifact folders (for example training runs or build
+// caches) are not repository containers; probing each child starves turn starts across the server.
+const MAX_WRAPPER_CHILDREN = 512;
 // What `ProjectTrackedFolder.name` allows.
 const FOLDER_NAME_MAX = 128;
 const boundedName = (name: string) => graphemePrefix(name.trim(), FOLDER_NAME_MAX).trimEnd();
@@ -368,6 +373,13 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
       .map(({ name }) => path.join(folder, name));
   };
   const isIgnored = (folder: string) => ignored.some((entry) => isWithinRoot(path, folder, entry));
+  const rootGitignore: IgnoreFile | undefined = yield* readRegularFile(
+    path.join(root, ".gitignore"),
+  ).pipe(
+    Effect.map(parseIgnoreFile),
+    Effect.orElseSucceed(() => undefined),
+  );
+  const isGitignoredWrapper = (name: string) => rootGitignore?.decide(name, true) === "ignored";
   const nestedRepositories = (folders: ReadonlyArray<string>) =>
     Effect.filter(folders, (folder) => ownsHistory(folder), {
       concurrency: DETECTION_CONCURRENCY,
@@ -379,24 +391,7 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
         })),
       ),
     );
-  const staged = yield* Effect.forEach(
-    eligible,
-    (name) => {
-      const folderPath = path.join(root, name);
-      return Effect.gen(function* () {
-        const entry = yield* gitEntry(folderPath);
-        if (entry !== undefined && (yield* ownsHistory(folderPath, entry)))
-          return [{ path: folderPath, name: boundedName(name) }];
-        if (entry !== undefined || name.startsWith(".")) return [];
-        const listing = yield* readEntries(folderPath).pipe(Effect.orElseSucceed(() => []));
-        const names = folderNames(listing);
-        const nested = names.map((nestedName) => path.join(folderPath, nestedName));
-        if (ignored.length === 0) return yield* nestedRepositories(nested);
-        return { wrapper: folderPath, nested, links: linkCandidates(folderPath, listing, names) };
-      });
-    },
-    { concurrency: DETECTION_CONCURRENCY },
-  );
+  const rootLinks = linkCandidates(root, entries, eligible);
   // A folder link in or into an ignored folder is another spelling of a folder the scan dedupes
   // by sort order, so skipping ignored folders could change which spelling is kept.
   const realIgnored = yield* Effect.forEach(ignored, realPath);
@@ -408,15 +403,44 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
       (entry) => isWithinRoot(path, real, entry) || isWithinRoot(path, entry, real),
     );
   });
-  const links = [
-    ...linkCandidates(root, entries, eligible),
-    ...staged.flatMap((child) => (Array.isArray(child) ? [] : child.links)),
-  ];
+  const rootLinksOverlapIgnored =
+    ignored.length > 0 &&
+    (yield* Effect.forEach(rootLinks, overlapsIgnored, {
+      concurrency: DETECTION_CONCURRENCY,
+    })).some(Boolean);
+  const staged = yield* Effect.forEach(
+    eligible,
+    (name) => {
+      const folderPath = path.join(root, name);
+      return Effect.gen(function* () {
+        const entry = yield* gitEntry(folderPath);
+        if (entry !== undefined && (yield* ownsHistory(folderPath, entry)))
+          return [{ path: folderPath, name: boundedName(name) }];
+        if (entry !== undefined || name.startsWith(".")) return [];
+        // Skip listing wrapper directories that t3.json ignores or root .gitignore excludes.
+        if (
+          (ignored.length > 0 && !rootLinksOverlapIgnored && isIgnored(folderPath)) ||
+          isGitignoredWrapper(name)
+        ) {
+          return [];
+        }
+        const listing = yield* readEntries(folderPath).pipe(Effect.orElseSucceed(() => []));
+        const names = folderNames(listing);
+        if (names.length > MAX_WRAPPER_CHILDREN) return [];
+        const nested = names.map((nestedName) => path.join(folderPath, nestedName));
+        if (ignored.length === 0) return yield* nestedRepositories(nested);
+        return { wrapper: folderPath, nested, links: linkCandidates(folderPath, listing, names) };
+      });
+    },
+    { concurrency: DETECTION_CONCURRENCY },
+  );
+  const nestedLinks = staged.flatMap((child) => (Array.isArray(child) ? [] : child.links));
   const prunable =
     ignored.length > 0 &&
-    !(yield* Effect.forEach(links, overlapsIgnored, { concurrency: DETECTION_CONCURRENCY })).some(
-      Boolean,
-    );
+    !rootLinksOverlapIgnored &&
+    !(yield* Effect.forEach(nestedLinks, overlapsIgnored, {
+      concurrency: DETECTION_CONCURRENCY,
+    })).some(Boolean);
   const children = yield* Effect.forEach(
     staged,
     (child) =>
@@ -614,13 +638,53 @@ const make = Effect.gen(function* () {
 
   const classifyAll = (folders: ReadonlyArray<ProjectTrackedFolder>) =>
     Effect.forEach(folders, classify, { concurrency: DETECTION_CONCURRENCY });
+  // Coalesce concurrent discoveries of the same workspace root so parallel turn starts and
+  // baseline captures share one in-flight walk instead of contending on `probePermits`.
+  const inFlightDiscoveries = new Map<
+    string,
+    Deferred.Deferred<ReadonlyArray<ProjectTrackedFolder>, "retry">
+  >();
+  // Untraced: called inside `WorkspaceFolders.forThread` and `WorkspaceFolders.list`.
+  const discoverWorkspaceFolders: (
+    workspaceRoot: string,
+  ) => Effect.Effect<ReadonlyArray<ProjectTrackedFolder>> = Effect.fnUntraced(function* (
+    workspaceRoot: string,
+  ) {
+    const key = path.resolve(
+      expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
+    );
+    return yield* Effect.uninterruptibleMask((restore) => {
+      const existing = inFlightDiscoveries.get(key);
+      if (existing !== undefined) {
+        return restore(Deferred.await(existing)).pipe(
+          Effect.catch(() => restore(discoverWorkspaceFolders(workspaceRoot))),
+        );
+      }
+      const deferred = Deferred.makeUnsafe<ReadonlyArray<ProjectTrackedFolder>, "retry">();
+      inFlightDiscoveries.set(key, deferred);
+      return restore(
+        discoverFolders(workspaceRoot).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        ),
+      ).pipe(
+        Effect.onExit((exit) => {
+          if (inFlightDiscoveries.get(key) === deferred) {
+            inFlightDiscoveries.delete(key);
+          }
+          return Exit.isSuccess(exit)
+            ? Deferred.succeed(deferred, exit.value)
+            : Deferred.fail(deferred, "retry");
+        }),
+      );
+    });
+  });
   const foldersOf = (project: {
     readonly workspaceRoot: string;
     readonly trackedFolders: ReadonlyArray<ProjectTrackedFolder>;
   }) =>
-    projectFolders(project).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
+    discoverWorkspaceFolders(project.workspaceRoot).pipe(
+      Effect.map((discovered) => mergeProjectFolders(discovered, project.trackedFolders)),
     );
 
   // `identity` is `root` in the checkout the thread's was made from: it names the same submodule

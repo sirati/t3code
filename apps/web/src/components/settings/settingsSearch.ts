@@ -562,6 +562,15 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
+    id: "workspaces",
+    targetId: "workspaces",
+    title: msg("Workspaces"),
+    to: "/settings/general",
+    searchTerms: [
+      msg("workspace workspaces profiles default switch workspace create workspace views inbox"),
+    ],
+  },
+  {
     id: "working-shelf",
     title: msg("Working section"),
     to: "/settings/general",
@@ -671,6 +680,13 @@ const SETTINGS_ROWS = [
     to: "/settings/labs",
     scope: "environment-defaults",
     searchTerms: [msg("beta workflow durable runs automation steps schedule webhook folder")],
+  },
+  {
+    id: "triage-model",
+    title: msg("Postbox & router triage model"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    searchTerms: [msg("agent city postbox mailbox router hydrogen lightweight triage model")],
   },
   {
     id: "background-compaction-beta",

@@ -416,42 +416,53 @@ const hub = (
 
 it.each([
   {
-    name: "earliest refill when every account is spent, each at its latest spent window",
+    name: "earliest refill when every confirmed account is spent, each at its latest spent window",
     accounts: [
-      { windows: [spent("five_hour", 1), spent("seven_day", 3)] },
-      { windows: [spent("five_hour", 2)] },
-      { driver: "codex", windows: [] },
+      { models: ["claude-haiku-5-5"], windows: [spent("five_hour", 1), spent("seven_day", 3)] },
+      { models: ["claude-haiku-5-5"], windows: [spent("five_hour", 2)] },
+      { driver: "codex", models: ["gpt-5.4"], windows: [] },
     ],
     model: "claude-haiku-5-5",
     expected: at(2),
   },
   {
-    name: "unknown while an account still has room",
-    accounts: [{ windows: [spent("five_hour", 1)] }, { windows: [] }],
+    name: "unknown while a confirmed account still has unobserved windows",
+    accounts: [
+      { models: ["claude-haiku-5-5"], windows: [spent("five_hour", 1)] },
+      { models: ["claude-haiku-5-5"], windows: [] },
+    ],
     model: "claude-haiku-5-5",
     expected: null,
   },
   {
-    name: "unknown while an account could not be read",
-    accounts: [{ windows: [spent("five_hour", 1)] }, { unavailable: true as const }],
+    name: "unknown while a confirmed account could not be read",
+    accounts: [
+      { models: ["claude-haiku-5-5"], windows: [spent("five_hour", 1)] },
+      { models: ["claude-haiku-5-5"], unavailable: true as const },
+    ],
     model: "claude-haiku-5-5",
     expected: null,
   },
   {
     name: "unknown when a spent window has no reset",
-    accounts: [{ windows: [{ ...spent("five_hour", 1), resetsAt: undefined }] }],
+    accounts: [
+      {
+        models: ["claude-haiku-5-5"],
+        windows: [{ ...spent("five_hour", 1), resetsAt: undefined }],
+      },
+    ],
     model: "claude-haiku-5-5",
     expected: null,
   },
   {
     name: "a model-scoped weekly window does not block another model",
-    accounts: [{ windows: [spent("seven_day_fable", 5)] }],
+    accounts: [{ models: ["claude-haiku-5-5"], windows: [spent("seven_day_fable", 5)] }],
     model: "claude-haiku-5-5",
     expected: null,
   },
   {
     name: "a model-scoped weekly window blocks its own model",
-    accounts: [{ windows: [spent("seven_day_fable", 5)] }],
+    accounts: [{ models: ["claude-fable-5-2"], windows: [spent("seven_day_fable", 5)] }],
     model: "claude-fable-5-2",
     expected: at(5),
   },
@@ -464,6 +475,82 @@ it.each([
     ],
     model: "gpt-5.6-sol",
     expected: at(3),
+  },
+  {
+    name: "an account that lists no models is left out of account-wide pool resets",
+    accounts: [{ windows: [spent("five_hour", 1)] }, { models: [], windows: [] }],
+    model: null,
+    expected: at(1),
+  },
+  {
+    name: "an unmapped alias with no account confirming it returns null (fail-closed)",
+    accounts: [{ windows: [spent("five_hour", 1)] }, { models: [], windows: [] }],
+    model: "opus",
+    expected: null,
+  },
+  {
+    name: "a spent Gemini quota does not hold back Claude on Antigravity",
+    accounts: [
+      {
+        driver: "antigravity",
+        models: ["claude-opus-4-6-thinking"],
+        windows: [spent("3p-5h", 1), spent("gemini-5h", 24)],
+      },
+    ],
+    model: "claude-opus-4-6-thinking",
+    expected: at(1),
+  },
+  {
+    name: "a hub thinking suffix routes by its base model",
+    accounts: [
+      { driver: "codex", models: ["gpt-5.2"], windows: [spent("five_hour", 3)] },
+      { models: ["claude-sonnet-4-6"], windows: [] },
+    ],
+    model: "gpt-5.2(high)",
+    expected: at(3),
+  },
+  {
+    name: "a prefixed Gemini model is held back by the Gemini quota",
+    accounts: [
+      {
+        driver: "antigravity",
+        models: ["ag/gemini-3.1-pro-high"],
+        windows: [spent("3p-5h", 1), spent("gemini-5h", 24)],
+      },
+    ],
+    model: "ag/gemini-3.1-pro-high",
+    expected: at(24),
+  },
+  {
+    name: "an alias of unknown family is held back by every Antigravity quota",
+    accounts: [{ driver: "antigravity", models: ["fast"], windows: [spent("gemini-5h", 24)] }],
+    model: "fast",
+    expected: at(24),
+  },
+  {
+    name: "an unprobed account omitting models is ignored and cannot override confirmed accounts",
+    accounts: [
+      { windows: [] },
+      {
+        driver: "antigravity",
+        models: ["claude-sonnet-4-6"],
+        windows: [spent("3p-5h", 8)],
+      },
+    ],
+    model: "claude-sonnet-4-6",
+    expected: at(8),
+  },
+  {
+    name: "an Argon model waits only for the Argon quota and matches effort variants",
+    accounts: [
+      {
+        driver: "antigravity",
+        models: ["gemini-4-argon"],
+        windows: [spent("gemini-argon-5h", 2), spent("gemini-carbon-weekly", 96)],
+      },
+    ],
+    model: "gemini-4-argon-high",
+    expected: at(2),
   },
 ])("hub pool reset: $name", ({ accounts, model, expected }) => {
   expect(
@@ -506,6 +593,7 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
               UsageLimitSources.UsageLimitSources.of({
                 current: Effect.sync(() => current),
                 refresh: Effect.suspend(() => refresh),
+                refreshFresh: Effect.suspend(() => refresh),
                 streamChanges: Stream.empty,
                 consumeResetCredit: () => Effect.die("unused"),
               }),

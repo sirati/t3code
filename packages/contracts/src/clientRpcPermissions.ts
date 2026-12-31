@@ -102,6 +102,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // The server runs this file: saving it is running code there, as a terminal does.
   [WS_METHODS.workflowsSaveDefinition]: AuthTerminalOperateScope,
   [WS_METHODS.workflowsDeleteDefinition]: AuthTerminalOperateScope,
+  [WS_METHODS.agentCityCreate]: AuthOrchestrationOperateScope,
+  [WS_METHODS.agentCityRouteMessage]: AuthOrchestrationOperateScope,
+  [WS_METHODS.agentCityCompactThread]: AuthOrchestrationOperateScope,
+  [WS_METHODS.agentCityForkHandoff]: AuthOrchestrationOperateScope,
+  [WS_METHODS.agentCityMailboxSend]: AuthOrchestrationOperateScope,
   // Force stop kills agent processes, as Stop on a terminal does.
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   // A guest link hands thread access to someone outside, like a pairing link.
@@ -118,6 +123,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.threadHandoffAdopt]: AuthOrchestrationOperateScope,
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workspaceProfilesCreate]: AuthSettingsWriteScope,
+  [WS_METHODS.workspaceProfilesRename]: AuthSettingsWriteScope,
+  [WS_METHODS.workspaceProfilesDelete]: AuthSettingsWriteScope,
+  [WS_METHODS.workspaceProfilesSetDefault]: AuthSettingsWriteScope,
+  [WS_METHODS.workspaceProfilesSetThreadVisibility]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 

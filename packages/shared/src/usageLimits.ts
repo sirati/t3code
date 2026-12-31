@@ -649,6 +649,16 @@ function hasDuplicateCursorTotal(pool: LimitPool): boolean {
 }
 
 export function displayLimitWindows(pool: LimitPool) {
+  if (pool.driver === "antigravity") {
+    return [...pool.windows].sort(
+      (left, right) =>
+        Number(!left.id.startsWith("gemini-")) - Number(!right.id.startsWith("gemini-")) ||
+        left.id
+          .replace(/-(5h|weekly|quota)$/, "")
+          .localeCompare(right.id.replace(/-(5h|weekly|quota)$/, "")) ||
+        WINDOW_KIND_ORDER[left.kind] - WINDOW_KIND_ORDER[right.kind],
+    );
+  }
   if (pool.driver !== "cursor") return pool.windows;
   const hasAuto = pool.windows.some((window) => window.id === "autoPercentUsed");
   const hasApi = pool.windows.some((window) => window.id === "apiPercentUsed");
@@ -1164,6 +1174,43 @@ export function instanceHubs(
   return endpoint === undefined ? [] : sources.filter((source) => source.origin === endpoint);
 }
 
+// Antigravity meters Gemini Argon, Gemini Carbon, other Gemini, and Claude/GPT models apart.
+function antigravityQuotaFamily(id: string) {
+  if (!id.startsWith("gemini")) return "shared";
+  return id.includes("argon") ? "argon" : id.includes("carbon") ? "carbon" : "gemini";
+}
+
+export type AntigravityBudgetBucket = "gemini-argon" | "gemini-carbon" | "gemini" | "3p";
+
+export function antigravityBudgetBucketForModel(
+  model: string | null | undefined,
+): AntigravityBudgetBucket | undefined {
+  const trimmed = model?.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  const base = trimmed.slice(trimmed.lastIndexOf("/") + 1);
+  if (!/^(gemini|claude|gpt)/.test(base)) return undefined;
+  const family = antigravityQuotaFamily(base);
+  return family === "argon"
+    ? "gemini-argon"
+    : family === "carbon"
+      ? "gemini-carbon"
+      : family === "gemini"
+        ? "gemini"
+        : "3p";
+}
+
+/** Each Antigravity quota blocks only the models it meters. */
+export function antigravityWindowLimitsModel(
+  window: Pick<ServerProviderUsageWindow, "id">,
+  model: string | null,
+): boolean {
+  // A hub can prefix model ids, such as "ag/gemini-3.1-pro".
+  const base = model?.slice(model.lastIndexOf("/") + 1);
+  // An alias such as "fast" may route to either quota, so both hold it back.
+  if (base === undefined || !/^(gemini|claude|gpt)/.test(base)) return true;
+  return antigravityQuotaFamily(window.id) === antigravityQuotaFamily(base);
+}
+
 /** The hub accounts that serve a model: those that list it, else every account of the driver. */
 export function hubRoutes(
   sources: UsageLimitSourceSnapshots,
@@ -1188,6 +1235,70 @@ export function hubRoutes(
   // An account whose model list was unreadable may serve the model too.
   return (account) =>
     account.models ? listed(account) : serving.has(account.driver) || account.driver === driver;
+}
+
+const canonicalHubModel = (model: string): string =>
+  model
+    .trim()
+    .replace(/\[1m\]$/i, "")
+    .replace(/\([^)]*\)$/, "")
+    .trim()
+    .toLowerCase();
+
+const stripHubModelPrefix = (model: string): string => {
+  const slash = model.lastIndexOf("/");
+  return slash === -1 ? model : model.slice(slash + 1);
+};
+
+const stripAntigravityEffortSuffix = (model: string): string =>
+  model.replace(/(?:-(?:low|medium|high|xhigh|max|minimal|thinking))+$/i, "");
+
+function hubAccountListsModel(account: UsageLimitSourceAccount, requestedModel: string): boolean {
+  if (!Array.isArray(account.models) || account.models.length === 0) return false;
+  const targetFull = requestedModel
+    .trim()
+    .replace(/\[1m\]$/i, "")
+    .trim()
+    .toLowerCase();
+  const targetBase = canonicalHubModel(requestedModel);
+  if (!targetBase) return false;
+  const targetNoPrefix = stripHubModelPrefix(targetBase);
+  const targetSuffixless = stripAntigravityEffortSuffix(targetNoPrefix);
+  const isAntigravity = account.driver === "antigravity";
+
+  return account.models.some((candidate) => {
+    const candidateFull = candidate
+      .trim()
+      .replace(/\[1m\]$/i, "")
+      .trim()
+      .toLowerCase();
+    if (!candidateFull) return false;
+    if (candidateFull === targetFull || candidateFull === targetBase) return true;
+    const candidateBase = canonicalHubModel(candidate);
+    if (candidateBase === targetBase) return true;
+    if (isAntigravity) {
+      const candidateNoPrefix = stripHubModelPrefix(candidateBase);
+      if (candidateNoPrefix === targetNoPrefix) return true;
+      if (stripAntigravityEffortSuffix(candidateNoPrefix) === targetSuffixless) return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * Strict model-confirmed hub account matcher for quota holds and pool-reset calculations.
+ * When `model !== null`, only matches accounts whose non-empty `models` list explicitly covers it.
+ */
+export function hubConfirmedRoutes(
+  _sources: UsageLimitSourceSnapshots,
+  driver: ServerProvider["driver"],
+  model: string | null,
+): (account: UsageLimitSourceAccount) => boolean {
+  const trimmed = model?.trim();
+  if (!trimmed) {
+    return (account) => account.driver === driver && account.models?.length !== 0;
+  }
+  return (account) => hubAccountListsModel(account, trimmed);
 }
 
 export function collectProviderUsageLimits(

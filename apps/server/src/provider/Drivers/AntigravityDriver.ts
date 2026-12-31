@@ -17,6 +17,7 @@ import {
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderMaintenanceManagedAction } from "@t3tools/provider-core/server/maintenance";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   NodeRuntimeUnavailableError,
@@ -26,7 +27,7 @@ import {
 } from "@t3tools/shared/nodeRuntime";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Digest from "effect/crypto/Digest";
-import type * as SecureRandom from "effect/crypto/SecureRandom";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -72,12 +73,18 @@ import {
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
+  CliproxyAccountPinStore,
+  hasAntigravityRelayUrl,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
+  probeAntigravityRelayStatusAccount,
   resolveAntigravityInstanceDirectories,
+  sanitizeAntigravityRelayPinAccount,
   splitSessionEnvironment,
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import { makeCliproxyAffinityLookup } from "../../usage/cliproxyApi.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
 import { makeAntigravitySessionShell } from "../acp/AntigravitySessionShell.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -94,6 +101,8 @@ import type {
   AntigravityAdapterRuntimeInput,
 } from "../../orchestration-v2/Adapters/AntigravityAdapter.ts";
 import { ProviderDriverError } from "../Errors.ts";
+import { makeAcpKeeperSpawner, unscopedAgentScope } from "../acpKeeper.ts";
+import { SessionKeeper } from "../SessionKeeper.ts";
 import {
   AntigravityProbeIncompatibility,
   makeAntigravityProvider,
@@ -435,6 +444,7 @@ export const AntigravityDriver: ProviderDriver<
     config,
   }) {
     const digest = yield* Digest.Digest;
+    const random = yield* SecureRandom.SecureRandom;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -446,6 +456,16 @@ export const AntigravityDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER);
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    // With the session keeper on, agents outlive a server restart while they work.
+    const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
+    const keeperPath = sessionKeeper?.keeperPath;
+    const secretResolver = Option.getOrUndefined(
+      yield* Effect.serviceOption(SecretResolver.SecretResolver),
+    );
+    const cliproxyAffinity = yield* makeCliproxyAffinityLookup({
+      getSettings: host.settings.get.pipe(Effect.orElseSucceed(() => undefined)),
+      secretResolver,
+    });
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const auth: AntigravityAuthConfig = {
       authMethod: settings.authMethod,
@@ -659,6 +679,9 @@ export const AntigravityDriver: ProviderDriver<
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
       profileMcpLogFile?: string,
+      targetModel?: string,
+      pinAccount?: string,
+      relayInstance?: string,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -740,6 +763,9 @@ export const AntigravityDriver: ProviderDriver<
           baseEnv,
           auth,
           logFile,
+          targetModel,
+          pinAccount,
+          relayInstance,
         }),
       };
     });
@@ -837,21 +863,61 @@ export const AntigravityDriver: ProviderDriver<
     > {
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
       // agent's shell through `baseEnv`.
-      const { processEnvironment: threadEnvironment, profileMcpLogFile, ...runtimeInput } = input;
-      const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
-        runtimeInput.cwd,
+      const {
+        processEnvironment: threadEnvironment,
+        profileMcpLogFile,
+        targetModel,
+        pinAccount,
+        relayInstance,
+        initialModelSelection,
+        session,
+        ...runtimeInput
+      } = input;
+      const threadBaseEnv =
         threadEnvironment === undefined
           ? processEnvironment
-          : { ...processEnvironment, ...threadEnvironment },
+          : { ...processEnvironment, ...threadEnvironment };
+      const relayConfigured = hasAntigravityRelayUrl(threadBaseEnv);
+      const scopedThreadId = yield* AgentScopeThreadId;
+      const pinStore = yield* CliproxyAccountPinStore;
+      const resolvedPinAccount = relayConfigured
+        ? (pinAccount ??
+          (scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId)))
+        : undefined;
+      const resolvedRelayInstance = relayConfigured
+        ? (relayInstance ?? (yield* random.uuidV4()))
+        : undefined;
+      const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
+        runtimeInput.cwd,
+        threadBaseEnv,
         profileMcpLogFile,
+        targetModel ?? initialModelSelection?.model,
+        resolvedPinAccount,
+        resolvedRelayInstance,
       );
+      const agentScope = yield* AgentScope;
+      const kept =
+        sessionKeeper === undefined || keeperPath === undefined || session === undefined
+          ? undefined
+          : makeAcpKeeperSpawner({
+              spawner,
+              keeper: sessionKeeper,
+              keeperPath,
+              agentScope,
+              threadId: scopedThreadId,
+              providerSessionId: session.providerSessionId,
+              driver: DRIVER,
+              activity: session.activity,
+              ...(session.onDetach === undefined ? {} : { onDetach: session.onDetach }),
+            });
       const { makeAntigravityAcpRuntime, spawnAcpAgent } = yield* loadAcpSupport;
       let sharedLogFile: string | undefined;
       const mcpServers = (runtimeInput.httpMcpServers ?? []).filter(
         (server) => !profileMcpNames.includes(String(server.name)),
       );
+      const canShareProcess = options?.shareProcess === true && kept === undefined;
       const shared =
-        options?.shareProcess === true &&
+        canShareProcess &&
         antigravitySharesProcess({
           platform: hostPlatform,
           authMethod: auth.authMethod,
@@ -864,7 +930,7 @@ export const AntigravityDriver: ProviderDriver<
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
-        childProcessSpawner: spawner,
+        childProcessSpawner: kept ?? spawner,
         spawn,
         profileMcpNames,
         ...(shared === undefined
@@ -896,7 +962,13 @@ export const AntigravityDriver: ProviderDriver<
                   }),
                 ),
             }),
-      });
+      }).pipe(
+        // The keeper spawner scoped the agent already, in a scope that outlives the server.
+        Effect.provideService(
+          AgentScope,
+          kept === undefined ? agentScope : unscopedAgentScope(agentScope),
+        ),
+      );
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         // A launcher can select a different runtime based on the thread's environment.
         const observeVersion = executable.version === null && threadEnvironment === undefined;
@@ -1355,6 +1427,33 @@ export const AntigravityDriver: ProviderDriver<
           models,
           supportsNativeGoals,
           profileDirectory,
+          resolveRelayAccount: (lookup) => {
+            const mergedEnv =
+              lookup.processEnvironment === undefined
+                ? processEnvironment
+                : { ...processEnvironment, ...lookup.processEnvironment };
+            return Effect.gen(function* () {
+              const fetchFn = yield* cliproxyAffinity.resolveFetch();
+              return yield* probeAntigravityRelayStatusAccount({
+                env: mergedEnv,
+                profileDirectory,
+                profileMcpLogFile: lookup.profileMcpLogFile,
+                relayInstance: lookup.relayInstance,
+                acpSessionId: lookup.acpSessionId,
+                userHome,
+                fetchFn,
+                lookupSessionAffinity: ({ sessionId, endpointUrl }) =>
+                  cliproxyAffinity.lookup({ sessionId, provider: "antigravity", endpointUrl }),
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.filterOrElse(
+                  (probed): probed is string => probed !== undefined,
+                  () => usage.accountEmail.pipe(Effect.map(sanitizeAntigravityRelayPinAccount)),
+                ),
+              );
+            });
+          },
           onSessionStarted: (started, cwd, session) =>
             provider
               .onSessionStarted(started, cwd, session)
@@ -1368,6 +1467,38 @@ export const AntigravityDriver: ProviderDriver<
               : Effect.void;
           },
           continuationRequests,
+          ...(sessionKeeper === undefined || keeperPath === undefined
+            ? {}
+            : {
+                keptTurn: ({ providerSessionId, providerThreadId }) =>
+                  Effect.sync(() => {
+                    const turns = sessionKeeper.reattachedTurns(
+                      providerSessionId,
+                      providerThreadId,
+                    );
+                    return turns === undefined
+                      ? undefined
+                      : {
+                          promptInFlight: turns.nativeTurnIds.length > 0,
+                          release: turns.release,
+                          isAlive: sessionKeeper.isSessionAlive(providerSessionId),
+                          ...(turns.consumer?.acpTurn === undefined
+                            ? {}
+                            : { acpTurn: turns.consumer.acpTurn }),
+                          ...(turns.acpBackground === undefined
+                            ? {}
+                            : { acpBackground: turns.acpBackground }),
+                        };
+                  }),
+                isDetaching: (providerSessionId) =>
+                  sessionKeeper.isDetaching?.(providerSessionId) === true,
+                releaseIdleKeptSession: (providerSessionId) =>
+                  sessionKeeper.takeIdleReattach?.(providerSessionId) ??
+                  sessionKeeper.releaseIdleReattach?.(providerSessionId),
+                isReattaching: (providerSessionId) =>
+                  sessionKeeper.peekReattach?.(providerSessionId) !== undefined ||
+                  sessionKeeper.whenReattached(providerSessionId) !== undefined,
+              }),
           nativeLogging: (threadId) =>
             makeNativeLogger({
               nativeEventLogger: loggers.native,
@@ -1386,10 +1517,11 @@ export const AntigravityDriver: ProviderDriver<
             defaultModel,
             models,
             withProcess: authFlow.withProcess,
-            makeRuntime: (cwd) =>
+            makeRuntime: (cwd, targetModel) =>
               makeRuntime({
                 cwd,
                 mcpServers: [],
+                ...(targetModel === undefined ? {} : { targetModel }),
               }),
           }),
         ),

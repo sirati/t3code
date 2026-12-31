@@ -4,9 +4,12 @@ import {
 } from "@t3tools/client-runtime/composer-shortcut-context";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { msg, useGT, useMessages, plural, part as gtPart } from "gt-react";
+import { resolveThreadSpawner } from "@t3tools/client-runtime/state/thread-spawner";
+import { msg, T, useGT, useMessages, plural, part as gtPart } from "gt-react";
 import { resolveThreadOrigin } from "@t3tools/client-runtime/thread-origin";
 import { useThreadTitle } from "../state/threadTitles";
+import { Button } from "./ui/button";
+import { useWorkspaceProfiles } from "../hooks/useWorkspaceProfiles";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import {
   draftRuntimeModeLimitsInstance,
@@ -88,7 +91,7 @@ import {
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
 } from "@t3tools/contracts/auth";
-import type { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import type {
   ResponseContextRecord,
@@ -147,6 +150,7 @@ import {
   presentProviderStarting,
   pendingProviderStartup,
   shellPendingBackgroundTasks,
+  isActiveProviderErrorRecovery,
   limitRecoveryOwnsSnooze,
   threadLimitNoticeResetAt,
 } from "@t3tools/client-runtime/state/thread-execution";
@@ -213,6 +217,7 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { isElectron } from "../env";
 import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
 import { formatAssistantCitationForComposer } from "../composer-logic";
@@ -399,6 +404,8 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+import { AgentCityBar } from "./agentCity/AgentCityBar";
+import { postboxEnvironment } from "../state/agentCity";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -437,6 +444,12 @@ import { useProactivePanels } from "../hooks/useProactivePanels";
 import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEntries";
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
+import {
+  findLastUserMessageAnchor,
+  mailboxWorkingRequeueBannerItem,
+} from "./chat/MailboxWorkingReminderBanner";
+import { findMailboxWorkingRequeueReminder } from "@t3tools/client-runtime/state/thread-list";
+import { useThreadViews } from "../hooks/useThreadViews";
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
@@ -527,6 +540,9 @@ const EMPTY_THREAD_CONTEXTS: ReadonlyArray<ThreadContextRecord> = [];
 const EMPTY_DEADLINES: ReadonlyArray<number> = [];
 
 const EMPTY_PENDING_FILE_SURFACE_IDS: ReadonlySet<string> = new Set();
+const NO_POSTBOX_STATE_ATOM = Atom.make<
+  import("@t3tools/contracts/agentCity").PostboxThreadState | null
+>(null);
 
 type ChatViewProps =
   | {
@@ -848,6 +864,7 @@ export default function ChatView(props: ChatViewProps) {
     return ids;
   })();
   const settings = useEnvironmentSettings(environmentId);
+  const { mailboxQueueDeferrals } = useThreadViews();
   const clientSettingsHydrated = useClientSettingsHydrated();
   const timestampFormat = settings.timestampFormat;
   const navigate = useNavigate();
@@ -1171,6 +1188,18 @@ export default function ChatView(props: ChatViewProps) {
           messages,
         );
   const delegatedFrom = activeThread?.delegatedFrom ?? null;
+  const threadSpawner = resolveThreadSpawner(activeThread, serverProjection?.messages);
+  const launchedFrom =
+    serverProjection?.thread.launchedFrom ??
+    (threadSpawner === null
+      ? null
+      : {
+          threadId: threadSpawner.threadId,
+          ...(threadSpawner.environmentId === null
+            ? {}
+            : { environmentId: threadSpawner.environmentId }),
+          ...(threadSpawner.fallbackTitle === null ? {} : { title: threadSpawner.fallbackTitle }),
+        });
   const origin = activeThread
     ? resolveThreadOrigin(
         {
@@ -1178,7 +1207,7 @@ export default function ChatView(props: ChatViewProps) {
           forkedFrom: activeThread.forkedFrom,
           delegatedFrom,
           workflowRun: activeThread.workflowRun,
-          launchedFrom: serverProjection?.thread.launchedFrom ?? null,
+          launchedFrom,
         },
         environmentId,
       )
@@ -1266,10 +1295,22 @@ export default function ChatView(props: ChatViewProps) {
   );
   const browserAvailable = isPreviewSupportedInRuntime() || activeEnvironmentServerBrowser;
   const activeThreadShell = serverThread;
-  const limitRecoveryRun =
+  const usageLimitRecoveryRun =
     serverRuntime?.status === "failed" && serverRuntime.lastErrorClass === "usage_limit"
       ? (activeThreadShell?.latestRun ?? null)
       : null;
+  const providerErrorRecoveryRun =
+    usageLimitRecoveryRun === null &&
+    activeThreadShell !== null &&
+    isActiveProviderErrorRecovery({
+      status: serverRuntime?.status,
+      runId: activeThreadShell.latestRun?.runId,
+      settled: activeThreadShell.settledOverride === "settled",
+      recovery: activeThreadShell.limitRecovery,
+    })
+      ? (activeThreadShell.latestRun ?? null)
+      : null;
+  const limitRecoveryRun = usageLimitRecoveryRun ?? providerErrorRecoveryRun;
   const snoozedUntilMs = activeThreadShell?.snoozedUntil
     ? Date.parse(activeThreadShell.snoozedUntil)
     : null;
@@ -1286,7 +1327,7 @@ export default function ChatView(props: ChatViewProps) {
     snoozedUntil: activeThreadShell?.snoozedUntil,
   });
   const timelineThreadError =
-    limitRecoveryRun !== null && visibleThreadError === serverRuntime?.lastError
+    usageLimitRecoveryRun !== null && visibleThreadError === serverRuntime?.lastError
       ? null
       : visibleThreadError;
 
@@ -2157,9 +2198,61 @@ export default function ChatView(props: ChatViewProps) {
     isGitRepo ||
     (activeProject?.trackedFolders?.length ?? 0) > 0 ||
     turnDiffSummaries.some((summary) => summary.repositories !== undefined);
+  const {
+    activeWorkspace,
+    resolveAffinityThreadRef,
+    isThreadInOtherWorkspaces,
+    projectThreadForActiveWorkspace,
+    setThreadVisibility,
+  } = useWorkspaceProfiles(environmentId);
+  const activeWorkspaceAffinityRef =
+    activeThreadShell !== null ? resolveAffinityThreadRef(activeThreadShell) : null;
+  const activeWorkspaceInheritedOwnerRef =
+    activeWorkspaceAffinityRef !== null &&
+    activeThreadShell !== null &&
+    (activeWorkspaceAffinityRef.environmentId !== activeThreadShell.environmentId ||
+      activeWorkspaceAffinityRef.threadId !== activeThreadShell.id)
+      ? activeWorkspaceAffinityRef
+      : null;
+  // Subscribe to the owning top-level thread's quiet shell while viewing a subthread so workspace
+  // placement stays reactive if the parent's archived/settled state changes.
+  useQuietThreadShell(activeWorkspaceInheritedOwnerRef);
+  const projectedActiveThreadShell =
+    activeThreadShell !== null ? projectThreadForActiveWorkspace(activeThreadShell) : null;
+  const activeWorkingRequeueReminder =
+    isServerThread &&
+    serverThread.settledOverride !== "settled" &&
+    projectedActiveThreadShell?.settledOverride !== "settled"
+      ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, routeThreadKey)
+      : null;
+  const activeThreadInOtherWorkspaces =
+    isServerThread && activeThreadShell !== null && isThreadInOtherWorkspaces(activeThreadShell);
+  const [activatingWorkspaceThreadKey, setActivatingWorkspaceThreadKey] = useState<string | null>(
+    null,
+  );
+  const isActivatingInWorkspace =
+    activatingWorkspaceThreadKey !== null && activatingWorkspaceThreadKey === activeThreadKey;
+  const handleActivateInActiveWorkspace = async () => {
+    if (!activeThreadRef || !activeThreadKey || isActivatingInWorkspace) return;
+    setActivatingWorkspaceThreadKey(activeThreadKey);
+    const succeeded = await setThreadVisibility({
+      threadRef: activeWorkspaceInheritedOwnerRef ?? activeThreadRef,
+      workspaceId: activeWorkspace.id,
+      visible: true,
+    });
+    setActivatingWorkspaceThreadKey((current) => (current === activeThreadKey ? null : current));
+    if (!succeeded) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not activate thread in workspace`,
+        description: gt`Try again.`,
+      });
+    }
+  };
   // Provider-native subagents cannot take messages; approvals and questions go to the top-level parent.
   const showProviderSubagentBar = isProviderSubagent;
-  const composerMounted = !showProviderSubagentBar;
+  const showOtherWorkspaceGate = !showProviderSubagentBar && activeThreadInOtherWorkspaces;
+  const composerMounted = !showProviderSubagentBar && !showOtherWorkspaceGate;
   const providerSubagentModels = selectedProviderEntry?.models ?? EMPTY_PROVIDER_MODELS;
   // Providers can report dated model ids or aliases.
   const providerSubagentModelSlug = selectedProviderEntry
@@ -2430,6 +2523,13 @@ export default function ChatView(props: ChatViewProps) {
         shells: childSubagentShells,
         childShellsComplete: subagentChildShellsComplete,
       }));
+  const postboxState = useAtomValue(
+    isServerThread && activeThreadRef !== null
+      ? postboxEnvironment.stateAtom(activeThreadRef.environmentId, activeThreadRef.threadId)
+      : NO_POSTBOX_STATE_ATOM,
+  );
+  const postboxSurfaceAvailable = isServerThread && postboxState?.hasPostbox === true;
+  const postboxPanelOpen = rightPanelOpen && activeRightPanelSurface?.kind === "postbox";
   // Built only from hook outputs that keep their identity, so the compiler reuses the map and
   // timeline rows skip a render each time this view does.
   let subagentRequests: ReadonlyMap<ThreadId, "approval" | "user_input"> | undefined;
@@ -2909,6 +3009,7 @@ export default function ChatView(props: ChatViewProps) {
     addFilesSurfaceStable,
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
+    addPostboxSurfaceStable,
     addSubagentsSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
@@ -2920,6 +3021,7 @@ export default function ChatView(props: ChatViewProps) {
     onOpenToolDiffStable,
     openChangesFromThreadPanelStable,
     openFileSurfaceStable,
+    togglePostboxSurfaceStable,
     toggleRightPanelMaximizedStable,
     toggleRightPanelStable,
     toggleThreadPanelStable,
@@ -2944,6 +3046,7 @@ export default function ChatView(props: ChatViewProps) {
     supportsPullRequests,
     pullRequestsSurfaceAvailable: linkedItemsSurfaceAvailable,
     subagentsSurfaceAvailable,
+    postboxSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
     onDiffPanelOpen,
@@ -2976,7 +3079,8 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadRef,
     threadDetailRef: routeThreadDetailRef,
     activeThreadKey,
-    activeThreadShell,
+    activeThreadShell: projectedActiveThreadShell,
+    suppressLifecycleStatusLine: showOtherWorkspaceGate,
     threadDriver: lockedProvider,
     activeLatestRun,
     limitRecoveryHoldsSnooze,
@@ -3205,6 +3309,7 @@ export default function ChatView(props: ChatViewProps) {
             activeThreadShell.updatedAt,
           settled: activeThreadShell.settledOverride === "settled",
           requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
+          proxyRecoveryId: serverRuntime?.proxyRecoveryId ?? null,
           recovery: activeThreadShell.limitRecovery ?? null,
           snoozedUntil: activeThreadShell.snoozedUntil,
           timestampFormat,
@@ -3226,6 +3331,14 @@ export default function ChatView(props: ChatViewProps) {
     config: serverConfig,
     onOpenProviderSetup: (instanceId) =>
       void navigate({ to: "/settings/providers", search: { environmentId, instanceId } }),
+  });
+  const handleJumpToMailboxWorkingReminderStable = useStableCallback(() => {
+    if (activeWorkingRequeueReminder === null) return;
+    turnNavigationRef.current?.scrollToMessage?.(
+      activeWorkingRequeueReminder.anchorMessageId
+        ? MessageId.make(activeWorkingRequeueReminder.anchorMessageId)
+        : null,
+    );
   });
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
@@ -3301,10 +3414,21 @@ export default function ChatView(props: ChatViewProps) {
           ),
         ]
       : [];
+    const mailboxWorkingReminderItems: ComposerBannerStackItem[] =
+      activeWorkingRequeueReminder !== null
+        ? [
+            mailboxWorkingRequeueBannerItem({
+              reminder: activeWorkingRequeueReminder,
+              onJumpToMessage: handleJumpToMailboxWorkingReminderStable,
+              m: messages,
+            }),
+          ]
+        : [];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...codexCliItems,
         ...feedbackBannerItems,
+        ...mailboxWorkingReminderItems,
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
@@ -3319,6 +3443,7 @@ export default function ChatView(props: ChatViewProps) {
     return [
       ...codexCliItems,
       ...feedbackBannerItems,
+      ...mailboxWorkingReminderItems,
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
@@ -4277,9 +4402,28 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              postbox={
+                postboxSurfaceAvailable && postboxState
+                  ? {
+                      hasPostbox: true,
+                      processingCount: postboxState.processingCount,
+                      totalCount: postboxState.totalCount,
+                      active: postboxPanelOpen,
+                      onOpen: togglePostboxSurfaceStable,
+                    }
+                  : null
+              }
             />
           </header>
         )}
+        {isServerThread ? (
+          <AgentCityBar
+            environmentId={activeThread.environmentId}
+            threadId={activeThread.id}
+            threadTitle={activeThread.title}
+            onOpenThread={onOpenRelatedThreadStable}
+          />
+        ) : null}
 
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas
@@ -4392,6 +4536,7 @@ export default function ChatView(props: ChatViewProps) {
                     : {})}
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
                   isPreparingWorktree={isPreparingWorktree}
+                  postboxState={postboxState}
                   footer={timelineFooter}
                   footerStatus={
                     shownThreadSyncPhase === null ? null : (
@@ -4551,6 +4696,27 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
+                            {showOtherWorkspaceGate && activeThreadRef !== null ? (
+                              <div
+                                data-testid="other-workspace-composer-gate"
+                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm"
+                              >
+                                <span className="min-w-0 text-xs text-muted-foreground">
+                                  <T>This thread is in another workspace.</T>
+                                </span>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={!canOperateThread || isActivatingInWorkspace}
+                                  onClick={() => void handleActivateInActiveWorkspace()}
+                                  data-testid="activate-in-workspace-button"
+                                >
+                                  {isActivatingInWorkspace
+                                    ? gt`Activating…`
+                                    : gt`Activate in workspace ${{ name: activeWorkspace.name }}`}
+                                </Button>
+                              </div>
+                            ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
                                 embedded={embedded}
@@ -4578,6 +4744,13 @@ export default function ChatView(props: ChatViewProps) {
                                 activeThread={activeThread}
                                 activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}
                                 readPromptHistory={readPromptHistoryStable}
+                                readLastUserMessageForMailbox={() =>
+                                  findLastUserMessageAnchor({
+                                    optimisticUserMessages,
+                                    visibleTurnItems: serverConversationRows,
+                                    projectionMessages: serverProjection?.messages,
+                                  })
+                                }
                                 forceExpandedOnMobile={
                                   forceExpandedMobileComposer && isDraftHeroState
                                 }
@@ -5014,6 +5187,7 @@ export default function ChatView(props: ChatViewProps) {
           onAddPullRequests={addPullRequestsSurfaceStable}
           onAddDevice={addDeviceSurfaceStable}
           onAddSubagents={isServerThread ? addSubagentsSurfaceStable : undefined}
+          onAddPostbox={postboxSurfaceAvailable ? addPostboxSurfaceStable : undefined}
           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
           browserAvailable={canOperatePreview && browserAvailable}
           terminalAvailable={activeProject !== null && canOperateTerminal}
@@ -5024,6 +5198,8 @@ export default function ChatView(props: ChatViewProps) {
           deviceAvailable={activeThreadRef !== null}
           subagentsAvailable={subagentsSurfaceAvailable}
           subagentsStatus={subagentsTabStatus}
+          postboxAvailable={postboxSurfaceAvailable}
+          postboxProcessingCount={postboxState?.processingCount ?? 0}
           sideChatAvailable={sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}
         >

@@ -37,8 +37,9 @@ vi.mock("../../components/ui/Button", () => ({
     </button>
   ),
 }));
+const mockUpdateMetadata = vi.hoisted(() => vi.fn());
 vi.mock("../../state/threads", () => ({ threadEnvironment: { updateMetadata: {} } }));
-vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => mockUpdateMetadata }));
 
 import {
   getMobileThemeVariables,
@@ -134,5 +135,84 @@ describe("UsageLimitRecoveryCard", () => {
     expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual(
       actions,
     );
+  });
+
+  it("renders a live provider_error countdown and supports Retry now and Cancel", async () => {
+    using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
+    vi.useFakeTimers({ now: 1_000_000 });
+    mockUpdateMetadata.mockReset();
+    mockUpdateMetadata.mockResolvedValue({ _tag: "Success", value: undefined });
+
+    const resetAt = new Date(1_000_000 + 3_000).toISOString();
+    const thread = {
+      ...failedThread(null, "ZINVALID_ARGUMENT", "provider_error"),
+      limitRecovery: {
+        runId: "run-1",
+        resetAt,
+        source: "provider_error",
+        autoResume: true,
+        snooze: false,
+      },
+    } as unknown as EnvironmentThreadShell;
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+    act(() =>
+      root.render(
+        <UsageLimitRecoveryCard thread={thread} environmentId={"env-1" as EnvironmentId} />,
+      ),
+    );
+
+    expect(container.textContent).toContain("Provider error, retrying in 3 seconds");
+    expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+      "Retry now",
+      "Cancel",
+    ]);
+
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(container.textContent).toContain("Provider error, retrying in 1 second");
+
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(container.textContent).toContain("Provider error, retrying now...");
+
+    const buttons = [...container.querySelectorAll("button")];
+    await act(async () => {
+      buttons[1]!.click();
+    });
+    expect(mockUpdateMetadata).toHaveBeenCalledWith({
+      environmentId: "env-1",
+      input: {
+        threadId: "thread-1",
+        limitRecovery: {
+          runId: "run-1",
+          resetAt,
+          source: "provider_error",
+          autoResume: false,
+          snooze: false,
+        },
+      },
+    });
+
+    await act(async () => {
+      buttons[0]!.click();
+    });
+    expect(mockUpdateMetadata).toHaveBeenLastCalledWith({
+      environmentId: "env-1",
+      input: {
+        threadId: "thread-1",
+        limitRecovery: {
+          runId: "run-1",
+          resetAt: new Date(1_000_000 + 3_000).toISOString(),
+          source: "provider_error",
+          autoResume: true,
+          snooze: false,
+        },
+      },
+    });
   });
 });

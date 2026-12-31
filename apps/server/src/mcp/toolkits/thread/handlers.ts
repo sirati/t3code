@@ -13,7 +13,9 @@ import type {
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
@@ -31,10 +33,12 @@ import {
 import { providerOptionDescriptors, refuseAgentModePick } from "../../delegatedTaskModes.ts";
 import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import { CliproxyAccountPinStore } from "../../../provider/antigravityAuthSupport.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
+import * as WorkspaceProfileService from "../../../workspaceProfiles/WorkspaceProfileService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
 import { ThreadToolkit } from "./tools.ts";
@@ -282,8 +286,22 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           }
           const targetThreadId = ThreadId.make(`${commandId}:fork`);
           const title = firstLineTitle(input.title);
-          const result = yield* threads
-            .dispatch({
+          const pinStore = yield* CliproxyAccountPinStore;
+          const alreadyPinned = pinStore.getPinnedAccount(targetThreadId) !== undefined;
+          let pinnedByTransfer = false;
+          if (!alreadyPinned) {
+            const preferredAccount =
+              (yield* pinStore
+                .resolveBoundAccount(projection.thread.id)
+                .pipe(Effect.orElseSucceed(() => undefined))) ??
+              pinStore.getPinnedAccount(projection.thread.id);
+            if (preferredAccount !== undefined) {
+              pinStore.pinThreadAccount(targetThreadId, preferredAccount);
+              pinnedByTransfer = true;
+            }
+          }
+          const dispatchExit = yield* Effect.exit(
+            threads.dispatch({
               type: "thread.fork",
               commandId,
               sourceThreadId: projection.thread.id,
@@ -292,8 +310,39 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               ...(title === undefined ? {} : { title }),
               createdBy: "agent",
               creationSource: "mcp",
-            })
-            .pipe(Effect.mapError(dispatchFailure));
+            }),
+          );
+          if (Exit.isFailure(dispatchExit)) {
+            if (pinnedByTransfer) {
+              pinStore.clearPinnedAccount(targetThreadId);
+              pinStore.forgetThread(targetThreadId);
+            }
+            return yield* Effect.failCause(dispatchExit.cause).pipe(
+              Effect.mapError(dispatchFailure),
+            );
+          }
+          const result = dispatchExit.value;
+          const workspaceProfiles = yield* Effect.serviceOption(
+            WorkspaceProfileService.WorkspaceProfileService,
+          );
+          if (Option.isSome(workspaceProfiles)) {
+            yield* workspaceProfiles.value
+              .inheritThreadWorkspaces({
+                sourceThreadId: projection.thread.id,
+                targetThreadId,
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.interrupt
+                    : Effect.logWarning("Failed to inherit workspace affinity onto forked thread", {
+                        sourceThreadId: projection.thread.id,
+                        targetThreadId,
+                        cause,
+                      }),
+                ),
+              );
+          }
           return { sequence: result.sequence, targetThreadId };
         }),
     ),
@@ -581,18 +630,39 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }
       const icon =
         input.group?.icon ?? (current?.id === input.group?.id ? current?.icon : undefined);
+      const nextGroup =
+        input.action === "group" && input.group
+          ? { ...input.group, ...(icon ? { icon } : {}) }
+          : null;
       const result = yield* threads
         .dispatch(
-          input.action === "group" && input.group
+          nextGroup !== null
             ? {
                 ...common,
                 type: "thread.group.set",
-                group: { ...input.group, ...(icon ? { icon } : {}) },
+                group: nextGroup,
                 expectedGroup: current,
               }
             : { ...common, type: "thread.group.set", group: null },
         )
         .pipe(Effect.mapError(dispatchFailure));
+      const workspaceProfiles = yield* Effect.serviceOption(
+        WorkspaceProfileService.WorkspaceProfileService,
+      );
+      if (Option.isSome(workspaceProfiles)) {
+        yield* workspaceProfiles.value
+          .syncGlobalThreadGroup({ threadId: projection.thread.id, group: nextGroup })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Failed to sync workspace group state after t3_thread_group", {
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+            ),
+          );
+      }
       return { sequence: result.sequence };
     }),
   ),

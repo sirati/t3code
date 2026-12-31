@@ -19,10 +19,28 @@ export const ORCHESTRATION_PROTOCOL_HEADER = "x-t3-orchestration-protocol";
 
 /** Wire shapes a client understands, comma-separated; a client that omits one gets the older shape. */
 export const CLIENT_CAPABILITIES_QUERY_PARAM = "clientCapabilities";
+/** HTTP header mirror of `clientCapabilities` for authenticated orchestration HTTP endpoints. */
+export const CLIENT_CAPABILITIES_HEADER = "x-t3-client-capabilities";
 /** Secret fields may hold a secret provider reference instead of a string. */
 export const SETTINGS_SECRET_REFERENCES_CAPABILITY = "settingsSecretReferences";
 /** Usage limit sources may be of kind "http", not only "cliproxy". */
 export const HTTP_USAGE_LIMIT_SOURCES_CAPABILITY = "httpUsageLimitSources";
+/**
+ * A thread's `limitRecovery` may wait for a cliproxy route instead of a reset time
+ * (`resetAt: null`). Also accepted as a query parameter on HTTP requests.
+ */
+export const PROXY_LIMIT_RECOVERY_CAPABILITY = "proxyLimitRecovery";
+/**
+ * A thread's `limitRecovery` may hold a one-time auto-retry after a transient provider error
+ * (`source: "provider_error"`). Clients omitting it receive a vanilla usage-limit projection.
+ */
+export const PROVIDER_ERROR_RECOVERY_CAPABILITY = "providerErrorRecovery";
+/** Client supports workspace profile projection directly; older clients receive default-workspace projection. */
+export const WORKSPACE_PROFILES_CAPABILITY = "workspaceProfiles";
+/** Client supports native Postbox UI (mail icon, Postbox view, rich delivered/processing/escalation timeline items). */
+export const POSTBOX_UI_CAPABILITY = "postboxUi";
+/** Client supports the `"fork_rejoin"` scheduled task delivery mode; older clients receive `"auto"`. */
+export const SCHEDULED_TASK_FORK_REJOIN_CAPABILITY = "scheduledTaskForkRejoin";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",
@@ -253,6 +271,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   scheduledTaskThreadModes: Schema.optionalKey(Schema.Boolean),
   /** Server stores a scheduled task's `sendMode`; older servers drop it and always queue. */
   scheduledTaskSendMode: Schema.optionalKey(Schema.Boolean),
+  /** Server supports `"fork_rejoin"` scheduled task delivery mode; older servers reject it. */
+  scheduledTaskForkRejoin: Schema.optionalKey(Schema.Boolean),
   /** Server saves and runs scheduled task `gateScript`; older servers ignore it. */
   scheduledTaskGateScripts: Schema.optionalKey(Schema.Boolean),
   /** Server can transcribe 16 kHz mono PCM audio on the environment machine. */

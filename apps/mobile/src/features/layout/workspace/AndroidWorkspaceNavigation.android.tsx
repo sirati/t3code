@@ -4,8 +4,10 @@ import {
   visibleNavigationTabs,
 } from "./navigation-tab-order";
 import { requireNativeView } from "expo";
+import * as Haptics from "expo-haptics";
 import { msg, useGT, useMessages } from "gt-react-native";
 import { CommonActions, useNavigation } from "@react-navigation/native";
+import { useRef } from "react";
 import {
   Keyboard,
   processColor,
@@ -14,7 +16,16 @@ import {
   type NativeSyntheticEvent,
   type ViewProps,
 } from "react-native";
+import { GestureDetector } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import {
+  finishThreadViewSwitcherGesture,
+  openThreadViewSwitcher,
+  updateThreadViewSwitcherPointer,
+} from "../../../state/threadViews";
+import { computeTabSlotWindowRect, isTouchInsideTabSlot } from "./mobileTabLongPress";
+import { useTabSlotLongPressGesture } from "./useTabSlotLongPressGesture";
 
 import { useAndroidControlSizing } from "../../../components/ui/useAndroidControlSizing";
 import { useToolbarLayout } from "../../../components/ui/useToolbarLayout";
@@ -90,6 +101,21 @@ export function AndroidWorkspaceNavigation(props: {
   /** The rail needs the whole workspace while it widens over the list. */
   readonly onOverlayChange?: (overlay: boolean) => void;
 }) {
+  const keyboardVisible = useSoftKeyboardShowing();
+  const rail = Boolean(props.rail);
+  if (!rail && keyboardVisible) return null;
+  return <AndroidWorkspaceNavigationSurface {...props} rail={rail} />;
+}
+
+function AndroidWorkspaceNavigationSurface(props: {
+  readonly onNewThread: () => void;
+  readonly rail: boolean;
+  readonly floating?: boolean;
+  readonly fillWidth?: boolean;
+  readonly paneWidth?: number;
+  readonly onSelect?: () => void;
+  readonly onOverlayChange?: (overlay: boolean) => void;
+}) {
   const workspace = useWorkspaceTabs()!;
   const gt = useGT();
   const m = useMessages();
@@ -100,12 +126,11 @@ export function AndroidWorkspaceNavigation(props: {
   const insets = useSafeAreaInsets();
   const toolbar = useToolbarLayout();
   const connectionState = useWorkspaceConnectionState();
-  const keyboardVisible = useSoftKeyboardShowing();
   const { layout } = useAdaptiveWorkspaceLayout();
   const { themeAppearance, themeVariables: colors } = useAppearancePreferences();
   const { scale, fabSize } = useAndroidControlSizing();
   const window = useWindowDimensions();
-  const rail = Boolean(props.rail);
+  const rail = props.rail;
   const floating = !rail && Boolean(props.floating);
   const tabs = [...visibleNavigationTabs(order, hidden, rail ? 5 : 4), "settings" as const];
   const { containerColor, indicatorColor, selectedColor, unselectedColor } =
@@ -120,81 +145,133 @@ export function AndroidWorkspaceNavigation(props: {
   // FloatingWorkspaceTabs starts the bar at the left inset, so a cutout narrows the room.
   const barWidth = floatingTabsBarWidth(props.paneWidth ?? window.width, insets.left);
   const metrics = floatingTabsMetrics(tabs.length, scale, fabSize, barWidth, props.fillWidth);
-  if (!rail && keyboardVisible) return null;
+  const navSizeRef = useRef({ width: 0, height: 0 });
+  const toolbarTop = toolbar.paddingTop + toolbar.height;
+  const chatsLongPressGesture = useTabSlotLongPressGesture({
+    onActivate: (point) => {
+      const { width, height } = navSizeRef.current;
+      const slotInput = {
+        x: point.x,
+        y: point.y,
+        containerWidth: width,
+        containerHeight: height,
+        tabs,
+        targetTab: "threads",
+        orientation: rail ? ("vertical" as const) : ("horizontal" as const),
+        leadingInset: floating ? FLOATING_TABS.shadow : 0,
+        trailingInset: floating ? FLOATING_TABS.shadow : 0,
+        topInset: rail ? toolbarTop : 0,
+      };
+      if (!isTouchInsideTabSlot(slotInput)) {
+        return false;
+      }
+      Keyboard.dismiss();
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      const anchorRect = computeTabSlotWindowRect({
+        ...slotInput,
+        absoluteX: point.absoluteX,
+        absoluteY: point.absoluteY,
+      });
+      openThreadViewSwitcher({
+        anchor: anchorRect ? { rect: anchorRect, placement: rail ? "right" : "above" } : null,
+        gestureActive: true,
+        pointer: { x: point.absoluteX, y: point.absoluteY },
+      });
+      return true;
+    },
+    onMove: (point) => {
+      updateThreadViewSwitcherPointer({ x: point.absoluteX, y: point.absoluteY });
+    },
+    onRelease: (point, cancelled) => {
+      finishThreadViewSwitcherGesture(
+        point ? { x: point.absoluteX, y: point.absoluteY } : null,
+        cancelled,
+      );
+    },
+  });
 
   return (
-    <View
-      style={
-        // The rail draws its own surface and pads the system bars; while open it spans the
-        // workspace, so the rest of it must stay transparent.
-        rail
-          ? { flex: 1 }
-          : floating
-            ? undefined
-            : { backgroundColor: containerColor, paddingBottom: insets.bottom }
-      }
-    >
-      <NativeNavigation
-        rail={rail}
-        floating={floating}
-        tabs={tabs}
-        tabTitles={Object.fromEntries(tabs.map((tab) => [tab, m(TAB_TITLES[tab])]))}
-        expandedTabTitles={{ pullRequests: gt`Pull requests` }}
-        newThreadTitle={gt`New thread`}
-        selectedTab={selectedTab}
-        dark={themeAppearance === "dark"}
-        textScale={scale}
-        newEnabled={connectionState.hasConnections}
-        safeAreaTop={toolbar.paddingTop}
-        safeAreaBottom={insets.bottom}
-        headerHeight={toolbar.height}
-        containerColor={nativeColor(containerColor)}
-        selectedColor={nativeColor(selectedColor)}
-        indicatorColor={nativeColor(indicatorColor)}
-        unselectedColor={nativeColor(unselectedColor)}
-        actionColor={nativeColor(colors["--color-primary"])}
-        actionContentColor={nativeColor(colors["--color-primary-foreground"])}
-        onTabSelected={(event) => {
-          Keyboard.dismiss();
-          const tab = event.nativeEvent.tab;
-          if (tab !== "settings") workspace.dispatch({ type: "select", tab });
-          // Reset the root stack even when a nested settings navigator has focus.
-          // The provider renders inside the root stack's layout, so the container's root state is
-          // that stack's current state.
-          const rootState = rootNavigationRef.getRootState();
-          // Between list tabs over Home alone the reset changes nothing, but its new state object
-          // still re-renders every screen that reads focus.
-          const alreadyHome =
-            tab !== "settings" &&
-            rootState?.routes.length === 1 &&
-            rootState.routes[0]?.name === "Home";
-          if (root && rootState && !alreadyHome) {
-            navigation.dispatch({
-              ...CommonActions.reset(
-                androidWorkspaceTabNavigationState(rootState, tab, layout.usesSplitView),
-              ),
-              target: root.key,
-            });
-          }
-          props.onSelect?.();
+    <GestureDetector gesture={chatsLongPressGesture}>
+      <View
+        collapsable={false}
+        onLayout={(event) => {
+          navSizeRef.current = {
+            width: event.nativeEvent.layout.width,
+            height: event.nativeEvent.layout.height,
+          };
         }}
-        onNewThread={() => {
-          Keyboard.dismiss();
-          props.onNewThread();
-        }}
-        onOverlayChange={(event) => props.onOverlayChange?.(event.nativeEvent.overlay)}
         style={
+          // The rail draws its own surface and pads the system bars; while open it spans the
+          // workspace, so the rest of it must stay transparent.
           rail
             ? { flex: 1 }
             : floating
-              ? {
-                  width: metrics.pill + 2 * FLOATING_TABS.shadow,
-                  height: metrics.height + 2 * FLOATING_TABS.shadow,
-                }
-              : { height: 80 * Math.max(1, scale) }
+              ? undefined
+              : { backgroundColor: containerColor, paddingBottom: insets.bottom }
         }
-      />
-    </View>
+      >
+        <NativeNavigation
+          rail={rail}
+          floating={floating}
+          tabs={tabs}
+          tabTitles={Object.fromEntries(tabs.map((tab) => [tab, m(TAB_TITLES[tab])]))}
+          expandedTabTitles={{ pullRequests: gt`Pull requests` }}
+          newThreadTitle={gt`New thread`}
+          selectedTab={selectedTab}
+          dark={themeAppearance === "dark"}
+          textScale={scale}
+          newEnabled={connectionState.hasConnections}
+          safeAreaTop={toolbar.paddingTop}
+          safeAreaBottom={insets.bottom}
+          headerHeight={toolbar.height}
+          containerColor={nativeColor(containerColor)}
+          selectedColor={nativeColor(selectedColor)}
+          indicatorColor={nativeColor(indicatorColor)}
+          unselectedColor={nativeColor(unselectedColor)}
+          actionColor={nativeColor(colors["--color-primary"])}
+          actionContentColor={nativeColor(colors["--color-primary-foreground"])}
+          onTabSelected={(event) => {
+            Keyboard.dismiss();
+            const tab = event.nativeEvent.tab;
+            if (tab !== "settings") workspace.dispatch({ type: "select", tab });
+            // Reset the root stack even when a nested settings navigator has focus.
+            // The provider renders inside the root stack's layout, so the container's root state is
+            // that stack's current state.
+            const rootState = rootNavigationRef.getRootState();
+            // Between list tabs over Home alone the reset changes nothing, but its new state object
+            // still re-renders every screen that reads focus.
+            const alreadyHome =
+              tab !== "settings" &&
+              rootState?.routes.length === 1 &&
+              rootState.routes[0]?.name === "Home";
+            if (root && rootState && !alreadyHome) {
+              navigation.dispatch({
+                ...CommonActions.reset(
+                  androidWorkspaceTabNavigationState(rootState, tab, layout.usesSplitView),
+                ),
+                target: root.key,
+              });
+            }
+            props.onSelect?.();
+          }}
+          onNewThread={() => {
+            Keyboard.dismiss();
+            props.onNewThread();
+          }}
+          onOverlayChange={(event) => props.onOverlayChange?.(event.nativeEvent.overlay)}
+          style={
+            rail
+              ? { flex: 1 }
+              : floating
+                ? {
+                    width: metrics.pill + 2 * FLOATING_TABS.shadow,
+                    height: metrics.height + 2 * FLOATING_TABS.shadow,
+                  }
+                : { height: 80 * Math.max(1, scale) }
+          }
+        />
+      </View>
+    </GestureDetector>
   );
 }
 

@@ -6,6 +6,7 @@ import { toastReadAloudError } from "./ReadAloudButton";
 import { T, useGT, useMessages, Var } from "gt-react";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
+import { selectTimelinePostboxItems } from "@t3tools/client-runtime/state/postbox";
 import {
   historyGapSeamsByRow,
   INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE,
@@ -25,7 +26,9 @@ import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
 import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
 import { WorkLogBlock, WorkLogRow } from "./WorkLog";
+import { PostboxTimelineOverlayRows } from "./PostboxTimelineRows";
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
+import type { PostboxThreadState } from "@t3tools/contracts/agentCity";
 import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
 import {
   type EnvironmentId,
@@ -394,11 +397,14 @@ interface MessagesTimelineProps {
   activeFindMatch?: ThreadFindMatch | null;
   findNavigationId?: number;
   turnNavigationRef?: Ref<TimelineTurnNavigation>;
+  postboxState?: PostboxThreadState | null | undefined;
 }
 
 export interface TimelineTurnNavigation {
   /** Jumps like the minimap arrows; false when there is no turn that way. */
   step(direction: "previous" | "next"): boolean;
+  /** Scrolls to a specific message (or the last user message when omitted) and highlights it. */
+  scrollToMessage?(messageId: MessageId | null): boolean;
 }
 
 export function MessagesTimeline(props: MessagesTimelineProps) {
@@ -506,6 +512,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   emptyPlaceholderInset,
   topFadeEnabled = false,
   historyControls,
+  postboxState = null,
 }: MessagesTimelineProps) {
   const m = useMessages();
   const windowsHost = useAtomValue(
@@ -891,9 +898,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
     : -1;
   const restoringAlwaysRender =
     restoringThreadPosition && restoreRowIndex >= 0 ? { indices: [restoreRowIndex] } : undefined;
+  const timelinePostbox = selectTimelinePostboxItems(postboxState);
+  const hasTimelinePostbox =
+    timelinePostbox.processingItems.length > 0 || timelinePostbox.escalatedItems.length > 0;
   const empty =
     rows.length === 0 &&
     unmatchedPendingApprovals.length === 0 &&
+    !hasTimelinePostbox &&
     !isWorking &&
     parentThreadLink === null &&
     historyControls === undefined &&
@@ -1038,8 +1049,105 @@ const ConversationTimeline = memo(function ConversationTimeline({
         };
   const [minimapHitStrip, setMinimapHitStrip] = useState({ left: 0, width: 0 });
   const minimapRef = useRef<ComponentRef<typeof TimelineMinimap>>(null);
+  const pendingMessageJumpRef = useRef<{
+    readonly identity: string;
+    readonly messageId: MessageId;
+  } | null>(null);
+  const [highlightedMessage, setHighlightedMessage] = useState<{
+    readonly identity: string;
+    readonly messageId: MessageId;
+    readonly token: number;
+  } | null>(null);
+  if (highlightedMessage && highlightedMessage.identity !== listIdentityKey) {
+    setHighlightedMessage(null);
+  }
+  const jumpToMessageRow = (index: number, targetMessageId: MessageId | null) => {
+    navigateTimeline();
+    void listRef.current?.scrollToIndex({
+      index,
+      animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+      viewPosition: 0,
+      viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
+    });
+    if (targetMessageId !== null) {
+      setHighlightedMessage({
+        identity: listIdentityKey,
+        messageId: targetMessageId,
+        token: Date.now(),
+      });
+    }
+  };
+  const jumpToMessageRowStable = useStableCallback(jumpToMessageRow);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- finishes a pending message jump once earlier history loads the target message
+  useEffect(() => {
+    const pending = pendingMessageJumpRef.current;
+    if (!pending) return;
+    if (pending.identity !== listIdentityKey) {
+      pendingMessageJumpRef.current = null;
+      return;
+    }
+    const exactIndex = rows.findIndex(
+      (row) => row.kind === "message" && row.message.id === pending.messageId,
+    );
+    if (exactIndex >= 0) {
+      pendingMessageJumpRef.current = null;
+      jumpToMessageRowStable(exactIndex, pending.messageId);
+      return;
+    }
+    if (historyControls?.loading) return;
+    if (historyControls?.hasMoreHistory && historyControls.error === null) {
+      historyControls.onLoadEarlier(pending.messageId);
+      return;
+    }
+    pendingMessageJumpRef.current = null;
+    const fallbackIndex = lastUserMessageRowIndex(rows);
+    if (fallbackIndex >= 0) {
+      const fallbackRow = rows[fallbackIndex];
+      jumpToMessageRowStable(
+        fallbackIndex,
+        fallbackRow?.kind === "message" ? fallbackRow.message.id : null,
+      );
+    }
+  }, [historyControls, jumpToMessageRowStable, listIdentityKey, rows]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the temporary jumped-to message highlight ring after a short delay
+  useEffect(() => {
+    if (!highlightedMessage || highlightedMessage.identity !== listIdentityKey) return;
+    const token = highlightedMessage.token;
+    const timer = window.setTimeout(() => {
+      setHighlightedMessage((current) => (current?.token === token ? null : current));
+    }, 2_400);
+    return () => window.clearTimeout(timer);
+  }, [highlightedMessage, listIdentityKey]);
   useImperativeHandle(turnNavigationRef, () => ({
     step: (direction) => minimapRef.current?.step(direction) ?? false,
+    scrollToMessage: (messageId) => {
+      if (messageId !== null) {
+        const exactIndex = rows.findIndex(
+          (row) => row.kind === "message" && row.message.id === messageId,
+        );
+        if (exactIndex >= 0) {
+          pendingMessageJumpRef.current = null;
+          jumpToMessageRow(exactIndex, messageId);
+          return true;
+        }
+        if (historyControls?.hasMoreHistory) {
+          pendingMessageJumpRef.current = { identity: listIdentityKey, messageId };
+          if (!historyControls.loading) {
+            historyControls.onLoadEarlier(messageId);
+          }
+          return true;
+        }
+      }
+      const fallbackIndex = lastUserMessageRowIndex(rows);
+      if (fallbackIndex < 0) return false;
+      const fallbackRow = rows[fallbackIndex];
+      pendingMessageJumpRef.current = null;
+      jumpToMessageRow(
+        fallbackIndex,
+        fallbackRow?.kind === "message" ? fallbackRow.message.id : null,
+      );
+      return true;
+    },
   }));
   const handleAnchorReady = (info: { anchorIndex: number | undefined }) => {
     if (anchorMessageId !== null && info.anchorIndex !== undefined) {
@@ -1576,6 +1684,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     onWorktreeSetupWorkLocally: onWorktreeSetupWorkLocally ?? null,
     onOpenWorktreeSetupTerminal: onOpenWorktreeSetupTerminal ?? null,
     workGroupViewState,
+    highlightedMessageId:
+      highlightedMessage?.identity === listIdentityKey ? highlightedMessage.messageId : null,
   };
   const compactionAwaitingRow =
     isCompacting &&
@@ -1882,6 +1992,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
         <div ref={observeLaneWidth} className="chat-content-lane h-0" />
       </div>
       {gapControls(null)}
+      {hasTimelinePostbox ? (
+        <PostboxTimelineOverlayRows
+          environmentId={activeThreadEnvironmentId}
+          processingItems={timelinePostbox.processingItems}
+          escalatedItems={timelinePostbox.escalatedItems}
+          onOpenThread={onOpenThread}
+        />
+      ) : null}
       {footer}
       {unmatchedPendingApprovals.length > 0 ? (
         <TimelineRowCtx value={sharedState}>

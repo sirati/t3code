@@ -7,14 +7,18 @@ import type {
   OrchestrationV2LimitRecoveryUpdate,
 } from "@t3tools/contracts/orchestrationV2";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
-import { deadlineStore } from "@t3tools/client-runtime/clock";
-import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
+import { countdownSecondsStore, deadlineStore } from "@t3tools/client-runtime/clock";
+import {
+  formatProviderErrorRetryStatus,
+  isProviderErrorRecovery,
+  limitRecoveryOwnsSnooze,
+} from "@t3tools/client-runtime/state/thread-execution";
 import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@t3tools/shared/usageLimits";
-import { GaugeIcon } from "lucide-react";
-import { useState } from "react";
+import { GaugeIcon, RotateCcwIcon } from "lucide-react";
+import { useState, useSyncExternalStore } from "react";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { OpenAI } from "../Icons";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
@@ -28,6 +32,7 @@ type RecoveryProps = {
   runId: RunId;
   errorCode: string | null;
   resetAt: string | null;
+  proxyRecoveryId?: string | null;
   isRetry: boolean;
   stoppedAt: string;
   settled: boolean;
@@ -49,15 +54,25 @@ function parseEpochMs(isoDate: string | null): number | null {
 function limitRecoveryScheduleState(
   props: Pick<
     RecoveryProps,
-    "runId" | "resetAt" | "stoppedAt" | "settled" | "requestPending" | "recovery" | "snoozedUntil"
+    | "runId"
+    | "resetAt"
+    | "proxyRecoveryId"
+    | "stoppedAt"
+    | "settled"
+    | "requestPending"
+    | "recovery"
+    | "snoozedUntil"
   >,
 ) {
   // The server refuses recovery changes while a request is pending.
+  const hasProxyRecovery =
+    Boolean(props.proxyRecoveryId) ||
+    (props.recovery?.runId === props.runId && props.recovery.source === "cliproxy");
   const canSchedule =
     !props.settled &&
     !props.requestPending &&
-    props.resetAt !== null &&
-    Date.parse(props.resetAt) > Date.parse(props.stoppedAt);
+    (hasProxyRecovery ||
+      (props.resetAt !== null && Date.parse(props.resetAt) > Date.parse(props.stoppedAt)));
   const resumes =
     canSchedule &&
     props.recovery?.runId === props.runId &&
@@ -79,11 +94,95 @@ export function useUsageLimitRecoveryBannerItem(
 ): ComposerBannerStackItem | null {
   const currentMessages = useMessages();
   const resolve = providedResolve ?? currentMessages;
+  const providerErrorActive =
+    props !== null &&
+    !props.settled &&
+    !props.requestPending &&
+    isProviderErrorRecovery(props.recovery) &&
+    props.recovery?.runId === props.runId &&
+    props.recovery.autoResume &&
+    props.resetAt !== null;
+  const countdownStore = countdownSecondsStore(
+    providerErrorActive && props !== null ? parseEpochMs(props.resetAt) : null,
+  );
+  const remainingSeconds = useSyncExternalStore(
+    countdownStore.subscribe,
+    countdownStore.getSnapshot,
+    countdownStore.getSnapshot,
+  );
   const displayAt = props === null ? null : limitRecoveryScheduleState(props).displayAt;
-  const resetPassed = useDeadlinePassed(props === null ? null : parseEpochMs(props.resetAt));
-  const displayPassed = useDeadlinePassed(parseEpochMs(displayAt));
+  const resetPassed = useDeadlinePassed(
+    props === null || providerErrorActive ? null : parseEpochMs(props.resetAt),
+  );
+  const displayPassed = useDeadlinePassed(providerErrorActive ? null : parseEpochMs(displayAt));
   if (props === null) return null;
+  if (providerErrorActive && props.resetAt !== null) {
+    return {
+      id: `provider-error-recovery:${props.runId}`,
+      variant: "warning",
+      group: "environment",
+      icon: <RotateCcwIcon />,
+      title: formatProviderErrorRetryStatus(remainingSeconds, resolve),
+      actions: (
+        <ProviderErrorRecoveryActions
+          key={`${props.runId}:${props.resetAt}`}
+          runId={props.runId}
+          resetAt={props.resetAt}
+          onChange={props.onChange}
+        />
+      ),
+    };
+  }
   return usageLimitRecoveryBannerItem({ ...props, resetPassed, displayPassed }, resolve);
+}
+
+function ProviderErrorRecoveryActions({
+  runId,
+  resetAt,
+  onChange,
+}: {
+  readonly runId: RunId;
+  readonly resetAt: string;
+  readonly onChange: (recovery: OrchestrationV2LimitRecoveryUpdate) => Promise<void>;
+}) {
+  const m = useMessages();
+  const gt = useGT();
+  const [pendingAction, setPendingAction] = useState<"retry_now" | "cancel" | null>(null);
+  const pending = pendingAction !== null;
+
+  async function act(action: "retry_now" | "cancel") {
+    setPendingAction(action);
+    try {
+      await onChange({
+        runId,
+        resetAt: action === "retry_now" ? new Date().toISOString() : resetAt,
+        source: "provider_error",
+        autoResume: action === "retry_now",
+        snooze: false,
+      });
+    } catch (cause) {
+      toastManager.add({
+        type: "error",
+        title:
+          action === "retry_now"
+            ? m(msg("Could not retry now"))
+            : m(msg("Could not cancel automatic retry")),
+        description: thrownErrorMessage(cause, m) ?? m(msg("An error occurred.")),
+      });
+    }
+    setPendingAction(null);
+  }
+
+  return (
+    <span className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1">
+      <InlineButton touchTarget="padded" disabled={pending} onClick={() => void act("retry_now")}>
+        {pendingAction === "retry_now" ? gt`Saving...` : gt`Retry now`}
+      </InlineButton>
+      <InlineButton touchTarget="padded" disabled={pending} onClick={() => void act("cancel")}>
+        {pendingAction === "cancel" ? gt`Saving...` : gt`Cancel`}
+      </InlineButton>
+    </span>
+  );
 }
 
 function usageLimitRecoveryBannerItem(
@@ -115,7 +214,10 @@ function usageLimitRecoveryBannerItem(
           : resetPassed
             ? resolve(msg`Reset ${{ time: formattedTime }}`)
             : resolve(msg`Resets ${{ time: formattedTime }}`)
-        : resolve(msg("Reset time unavailable; retry manually"));
+        : props.proxyRecoveryId ||
+            (props.recovery?.runId === runId && props.recovery.source === "cliproxy")
+          ? resolve(msg("Waiting for provider availability"))
+          : resolve(msg("Reset time unavailable; retry manually"));
   if (!chatGptLimit) {
     return {
       id: `usage-limit-recovery:${runId}`,
@@ -157,7 +259,14 @@ function usageLimitRecoveryBannerItem(
   };
 }
 
-function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: RecoveryProps) {
+function RecoveryActions({
+  runId,
+  resetAt,
+  proxyRecoveryId,
+  recovery,
+  snoozedUntil,
+  onChange,
+}: RecoveryProps) {
   const m = useMessages();
   const gt = useGT();
   const [pendingAction, setPendingAction] = useState<"resume" | "snooze" | null>(null);
@@ -170,9 +279,12 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
   const resetPassed = useDeadlinePassed(resetAt === null ? null : Date.parse(resetAt));
   const snoozed =
     limitRecoveryOwnsSnooze({ runId, resetAt, recovery, snoozedUntil }) && !resetPassed;
+  const hasProxyRecovery =
+    Boolean(proxyRecoveryId) || (recovery?.runId === runId && recovery.source === "cliproxy");
+  const matchedRecovery = recovery?.runId === runId ? recovery : null;
   async function toggle(action: "resume" | "snooze") {
-    if (resetAt === null) return;
-    if (action === "snooze" && !snoozed && Date.parse(resetAt) <= Date.now()) {
+    if (resetAt === null && (!hasProxyRecovery || action === "snooze")) return;
+    if (action === "snooze" && resetAt !== null && !snoozed && Date.parse(resetAt) <= Date.now()) {
       toastManager.add({
         type: "error",
         title: m(msg("Could not snooze thread")),
@@ -187,6 +299,11 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
       await onChange({
         runId,
         resetAt,
+        ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
+        ...(matchedRecovery?.source !== undefined ? { source: matchedRecovery.source } : {}),
+        ...(matchedRecovery?.budgetBucket !== undefined
+          ? { budgetBucket: matchedRecovery.budgetBucket }
+          : {}),
         ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
       });
     } catch (cause) {
@@ -211,11 +328,13 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
             ? gt`Cancel auto-resume`
             : resetPassed
               ? gt`Resume now`
-              : gt`Resume at reset`}
+              : hasProxyRecovery
+                ? gt`Resume when available`
+                : gt`Resume at reset`}
       </InlineButton>
       <InlineButton
         touchTarget="padded"
-        disabled={pending || (!snoozed && resetPassed)}
+        disabled={pending || resetAt === null || (!snoozed && resetPassed)}
         onClick={() => void toggle("snooze")}
       >
         {pendingAction === "snooze"

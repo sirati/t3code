@@ -4,7 +4,10 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  makeProviderFailure,
+  proxyRecoveryIdFromText,
+} from "@t3tools/provider-core/server/failure";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -320,6 +323,7 @@ function turnFailure(
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
   if (errorText === undefined && stopReason !== "refusal") return undefined;
   const text = errorText ?? "";
+  const proxyRecoveryId = proxyRecoveryIdFromText(text);
   const apiError = API_ERROR.exec(text) ?? statusError(text);
   const reusable = (failure: OrchestrationV2ProviderFailure) =>
     ({ failure, threadDisposition: "reusable" }) as const;
@@ -331,6 +335,7 @@ function turnFailure(
         code: apiError?.[3] ?? "QUOTA_EXHAUSTED",
         retryable: true,
         resetAt: resetAtFrom(text, now) ?? null,
+        proxyRecoveryId,
       }),
     );
   }
@@ -389,6 +394,7 @@ function turnFailure(
       makeProviderFailure({
         class: "provider_error",
         message: "Antigravity stopped this turn because of an error.",
+        proxyRecoveryId,
       }),
     );
   }
@@ -414,6 +420,7 @@ function turnFailure(
     code: status ?? null,
     retryable: rateLimited || transientNotFound || Number(httpStatus) >= 500,
     resetAt: resetAtFrom(text, now) ?? null,
+    proxyRecoveryId,
   });
   return transientNotFound
     ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
@@ -440,14 +447,190 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
-) => Effect.Effect<ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed">;
+) => Effect.Effect<
+  ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed" | "in_progress"
+>;
 
 interface PromptBaseline {
   readonly root: string;
   readonly sessionId: string;
   readonly identity: { readonly dev: number; readonly ino: number } | undefined;
   readonly startIndex: number;
+  readonly genStartIndex: number;
 }
+
+interface AntigravityStepUsageSample {
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+}
+
+const lastGenIndex = (database: NodeSqlite.DatabaseSync) => {
+  const hasTable =
+    database
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gen_metadata'")
+      .get() !== undefined;
+  if (!hasTable) return -1;
+  const index = database.prepare("SELECT max(idx) AS idx FROM gen_metadata").get()?.idx;
+  return typeof index === "number" ? index : -1;
+};
+
+function decodeProtoFields(
+  bytes: Uint8Array,
+  wanted: ReadonlySet<number>,
+): Map<number, Array<number | Uint8Array>> {
+  let offset = 0;
+  const result = new Map<number, Array<number | Uint8Array>>();
+  const readVarint = (): number => {
+    let value = 0;
+    for (let shift = 0; shift < 64; shift += 7) {
+      const byte = bytes[offset++];
+      if (byte === undefined) throw new Error("Truncated varint");
+      if (shift < 49) value += (byte & 0x7f) * 2 ** shift;
+      if (byte < 0x80) return value;
+    }
+    throw new Error("Overlong varint");
+  };
+  while (offset < bytes.length) {
+    const tag = readVarint();
+    const field = Math.floor(tag / 8);
+    const wire = tag % 8;
+    if (field === 0) break;
+    let value: number | Uint8Array;
+    if (wire === 0) {
+      value = readVarint();
+    } else if (wire === 1) {
+      offset += 8;
+      continue;
+    } else if (wire === 5) {
+      offset += 4;
+      continue;
+    } else if (wire === 2) {
+      const len = readVarint();
+      if (len < 0 || offset + len > bytes.length) throw new Error("Truncated field");
+      if (!wanted.has(field)) {
+        offset += len;
+        continue;
+      }
+      value = bytes.subarray(offset, offset + len);
+      offset += len;
+    } else {
+      throw new Error("Unsupported wire type");
+    }
+    if (!wanted.has(field)) continue;
+    const list = result.get(field);
+    if (list === undefined) result.set(field, [value]);
+    else list.push(value);
+  }
+  return result;
+}
+
+const STEP_META_FIELDS = new Set([9, 28]);
+const GEN_ROOT_FIELDS = new Set([1]);
+const GEN_INNER_FIELDS = new Set([4, 17]);
+const RETRY_USAGE_FIELDS = new Set([2]);
+const PROTO_USAGE_FIELDS = new Set([2, 4, 5]);
+
+function parseUsageMessage(bytes: Uint8Array): AntigravityStepUsageSample | undefined {
+  const fields = decodeProtoFields(bytes, PROTO_USAGE_FIELDS);
+  const num = (key: number) => {
+    const first = fields.get(key)?.[0];
+    return typeof first === "number" && Number.isFinite(first) && first >= 0
+      ? Math.round(first)
+      : 0;
+  };
+  const uncached = num(2);
+  const cacheCreation = num(4);
+  const cached = num(5);
+  const inputTokens = uncached + cached + cacheCreation;
+  if (inputTokens <= 0) return undefined;
+  return { inputTokens, cachedInputTokens: Math.min(inputTokens, cached) };
+}
+
+function extractFirstUsageFromBlob(
+  bytes: Uint8Array,
+  isStep: boolean,
+): AntigravityStepUsageSample | undefined {
+  try {
+    const container = isStep
+      ? decodeProtoFields(bytes, STEP_META_FIELDS)
+      : (() => {
+          const inner = decodeProtoFields(bytes, GEN_ROOT_FIELDS).get(1)?.[0];
+          return inner instanceof Uint8Array
+            ? decodeProtoFields(inner, GEN_INNER_FIELDS)
+            : new Map<number, Array<number | Uint8Array>>();
+        })();
+    const primary = container.get(isStep ? 9 : 4)?.[0];
+    if (primary instanceof Uint8Array) {
+      const parsed = parseUsageMessage(primary);
+      if (parsed !== undefined) return parsed;
+    }
+    for (const retry of container.get(isStep ? 28 : 17) ?? []) {
+      if (!(retry instanceof Uint8Array)) continue;
+      const retryUsage = decodeProtoFields(retry, RETRY_USAGE_FIELDS).get(2)?.[0];
+      if (retryUsage instanceof Uint8Array) {
+        const parsed = parseUsageMessage(retryUsage);
+        if (parsed !== undefined) return parsed;
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const FIRST_STEP_SCAN_LIMIT = 64;
+
+const readFirstStepUsageFromDatabase =
+  (stepStartIndex: number | undefined, genStartIndex: number | undefined) =>
+  (database: NodeSqlite.DatabaseSync): AntigravityStepUsageSample | undefined => {
+    const stepColumns = new Set(
+      database
+        .prepare("SELECT name FROM pragma_table_info('steps')")
+        .all()
+        .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+    );
+    const effectiveStepStart =
+      stepStartIndex ??
+      (() => {
+        const row = database
+          .prepare("SELECT max(idx) AS idx FROM steps WHERE step_type = ?")
+          .get(USER_INPUT_STEP_TYPE);
+        return typeof row?.idx === "number" ? row.idx : -1;
+      })();
+    if (stepColumns.has("metadata")) {
+      const rows = database
+        .prepare(
+          `SELECT metadata FROM steps
+           WHERE idx > ? AND metadata IS NOT NULL AND length(metadata) <= ?
+           ORDER BY idx ASC LIMIT ?`,
+        )
+        .all(effectiveStepStart, MAX_PLANNER_PAYLOAD_BYTES, FIRST_STEP_SCAN_LIMIT);
+      for (const row of rows) {
+        if (!(row.metadata instanceof Uint8Array)) continue;
+        const parsed = extractFirstUsageFromBlob(row.metadata, true);
+        if (parsed !== undefined) return parsed;
+      }
+    }
+    const hasGenMetadata =
+      database
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gen_metadata'")
+        .get() !== undefined;
+    if (hasGenMetadata && genStartIndex !== undefined) {
+      const rows = database
+        .prepare(
+          `SELECT data FROM gen_metadata
+           WHERE idx > ? AND data IS NOT NULL AND length(data) <= ?
+           ORDER BY idx ASC LIMIT ?`,
+        )
+        .all(genStartIndex, MAX_PLANNER_PAYLOAD_BYTES, FIRST_STEP_SCAN_LIMIT);
+      for (const row of rows) {
+        if (!(row.data instanceof Uint8Array)) continue;
+        const parsed = extractFirstUsageFromBlob(row.data, false);
+        if (parsed !== undefined) return parsed;
+      }
+    }
+    return undefined;
+  };
 
 // Where each check's prompt started, so a prompt-steer can read the whole turn.
 const promptBaselines = new WeakMap<PromptOutcomeCheck, PromptBaseline>();
@@ -542,16 +725,21 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
     return typedOnly;
   }
-  const startIndex =
-    before.startIndex ??
-    (yield* readSteps(NodePath.join(before.root, ...segments), lastStepIndex).pipe(
-      Effect.map((index) => index ?? -1),
-      Effect.orElseSucceed(() => undefined),
-    ));
-  if (startIndex === undefined) {
+  const initialBaselines =
+    before.startIndex !== undefined
+      ? { startIndex: before.startIndex, genStartIndex: -1 }
+      : yield* readSteps(NodePath.join(before.root, ...segments), (database) => ({
+          startIndex: lastStepIndex(database),
+          genStartIndex: lastGenIndex(database),
+        })).pipe(
+          Effect.map((indices) => indices ?? { startIndex: -1, genStartIndex: -1 }),
+          Effect.orElseSucceed(() => undefined),
+        );
+  if (initialBaselines === undefined) {
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
     return typedOnly;
   }
+  const { startIndex, genStartIndex } = initialBaselines;
   // A turn baseline from an earlier copy of this session's log has no bearing on this one.
   const turnBaseline = turnStart === undefined ? undefined : promptBaselines.get(turnStart);
   const turnStartIndex =
@@ -587,8 +775,14 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     const now = retired ? undefined : yield* DateTime.now;
     const failure = turnFailure(result.stopReason, step, now);
     if (failure !== undefined) return failure;
-    // The reply finished but session/prompt never answered.
-    if (retired) return step?.plannerFinal === true ? ("completed" as const) : undefined;
+    if (retired) {
+      if (step !== undefined && step.status !== null) {
+        // The reply finished without session/prompt answering, or the trajectory still shows an
+        // open or non-final step (tool call, compaction checkpoint, or pending steer reply).
+        return step.plannerFinal ? ("completed" as const) : ("in_progress" as const);
+      }
+      return undefined;
+    }
     return step?.blankReply === true && result.stopReason === "end_turn" ? BLANK_REPLY : undefined;
   });
   promptBaselines.set(check, {
@@ -596,6 +790,46 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     sessionId,
     identity: before.identity,
     startIndex,
+    genStartIndex,
   });
   return check;
 });
+
+/**
+ * Reads the first model step's input and cached-read token counts recorded for this turn in
+ * Antigravity's native trajectory database so multi-step turns preserve Step-1 cache telemetry.
+ */
+export const readAntigravityFirstStepUsage = Effect.fn("AntigravityTurnOutcome.readFirstStepUsage")(
+  function* (
+    profileDirectory: string,
+    sessionId: string,
+    turnStart?: PromptOutcomeCheck,
+  ): Effect.fn.Return<AntigravityStepUsageSample | undefined> {
+    if (!NATIVE_SESSION_ID.test(sessionId)) return undefined;
+    const segments = [...conversationSegments, `${sessionId}.db`];
+    const file = yield* Effect.tryPromise({
+      try: async () => {
+        const root = await antigravityProfileRoot(profileDirectory);
+        if (root === undefined) return undefined;
+        const database = await antigravityManagedPath(root, segments, "file");
+        return database === undefined ? undefined : { root, ...database };
+      },
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    if (file === undefined) return undefined;
+    const baseline = turnStart === undefined ? undefined : promptBaselines.get(turnStart);
+    const matchesBaseline =
+      baseline !== undefined &&
+      baseline.root === file.root &&
+      baseline.sessionId === sessionId &&
+      (baseline.identity === undefined ||
+        (baseline.identity.dev === file.info.dev && baseline.identity.ino === file.info.ino));
+    return yield* readSteps(
+      file.path,
+      readFirstStepUsageFromDatabase(
+        matchesBaseline ? baseline.startIndex : undefined,
+        matchesBaseline ? baseline.genStartIndex : undefined,
+      ),
+    ).pipe(Effect.orElseSucceed(() => undefined));
+  },
+);

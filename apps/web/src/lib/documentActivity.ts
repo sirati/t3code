@@ -33,7 +33,7 @@ function activityState(view: Window): ActivityState {
       const next = readActivity(view, state.snapshot);
       if (next === state.snapshot) return;
       state.snapshot = next;
-      for (const listener of state.listeners) listener();
+      for (const listener of Array.from(state.listeners)) listener();
     },
   };
   states.set(view, state);

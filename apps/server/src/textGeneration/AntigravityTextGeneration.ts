@@ -1,4 +1,5 @@
 import { TextGenerationError } from "@t3tools/contracts/git";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import * as Deferred from "effect/Deferred";
@@ -62,6 +63,7 @@ export interface AntigravityTextGenerationOptions {
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly makeRuntime: (
     cwd: string,
+    targetModel?: string,
   ) => Effect.Effect<AntigravityTextRuntime, AcpError | ProviderSetupError, Scope.Scope>;
   readonly withProcess: <A, E, R>(
     stop: Effect.Effect<void>,
@@ -135,7 +137,13 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
         );
 
         const rawResult = yield* Effect.gen(function* () {
-          const runtime = yield* options.makeRuntime(cwd);
+          const resolvedDefaultModel = yield* options.defaultModel ?? Effect.undefined;
+          const requestedTargetModel =
+            input.modelSelection.model === ANTIGRAVITY_DEFAULT_MODEL ||
+            input.modelSelection.model === "default"
+              ? resolvedDefaultModel
+              : input.modelSelection.model;
+          const runtime = yield* options.makeRuntime(cwd, requestedTargetModel);
           yield* runtime.getEvents().pipe(
             Stream.runForEach((event) =>
               event._tag === "EventStreamBarrier"
@@ -221,7 +229,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
             const appliedModel = yield* applyAntigravityAcpModelSelection({
               runtime,
               model: input.modelSelection.model,
-              defaultModel: yield* options.defaultModel ?? Effect.undefined,
+              defaultModel: resolvedDefaultModel,
               mapError: (cause) =>
                 new TextGenerationError({
                   operation,

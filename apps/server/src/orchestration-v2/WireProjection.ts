@@ -3,8 +3,9 @@ import {
   isIntermediateCheckpointBaseline,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2CheckpointFileTotals,
-  type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ContextTransfer,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
@@ -13,6 +14,7 @@ import {
   type OrchestrationV2TurnItem,
   type OrchestrationV2TurnItemStatus,
 } from "@t3tools/contracts/orchestrationV2";
+import { isImplicitJobForkThreadId } from "@t3tools/contracts/orchestratorMcp";
 import {
   dedupeSubagentBodies,
   dedupeTurnItemBodies,
@@ -709,6 +711,19 @@ export function projectContextHandoffForWire(
   };
 }
 
+export function isHiddenImplicitJobForkTransfer(
+  transfer: Pick<OrchestrationV2ContextTransfer, "type" | "targetThreadId">,
+): boolean {
+  return transfer.type === "fork" && isImplicitJobForkThreadId(transfer.targetThreadId);
+}
+
+export function isHiddenWireDomainEvent(event: OrchestrationV2DomainEvent): boolean {
+  return (
+    (event.type === "context-transfer.created" || event.type === "context-transfer.updated") &&
+    isHiddenImplicitJobForkTransfer(event.payload)
+  );
+}
+
 export function projectThreadProjectionForWire(
   projection: OrchestrationV2ThreadProjection,
   options?: WireProjectionOptions,
@@ -722,10 +737,14 @@ export function projectThreadProjectionForWire(
     projectedById.set(key, projected);
     return projected;
   };
+  const contextTransfers = projection.contextTransfers.some(isHiddenImplicitJobForkTransfer)
+    ? projection.contextTransfers.filter((transfer) => !isHiddenImplicitJobForkTransfer(transfer))
+    : projection.contextTransfers;
   return {
     ...projection,
     checkpoints: projection.checkpoints.map(projectRewindCheckpoint),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
+    contextTransfers,
     ...(options?.compactItemBodies === true
       ? { subagents: projection.subagents.map(compactSubagentRecordForWire) }
       : {}),
@@ -807,7 +826,10 @@ export function makeLiveBodyDeduper(): (
     remember(subagents, id, { prompt, result });
   return (item) => {
     if (item.kind === "snapshot") {
-      // The client now holds exactly these records; their bodies are never blanked.
+      // The client now holds exactly these records; evict stale entries from before a mid-stream reset.
+      messageText.clear();
+      checkpointFiles.clear();
+      subagents.clear();
       const { messages, checkpoints, subagents: records } = item.projection;
       for (const message of messages) remember(messageText, message.id, message.text);
       for (const checkpoint of checkpoints)

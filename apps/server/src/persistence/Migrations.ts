@@ -549,6 +549,28 @@ const migrationEntries = [
   ],
   [190, "LaunchNotices", () => import("./Migrations/190_LaunchNotices.ts")],
   [191, "SubagentThreadIndex", () => import("./Migrations/191_SubagentThreadIndex.ts")],
+  [192, "ThreadWorkspaceState", () => import("./Migrations/192_ThreadWorkspaceState.ts")],
+  [
+    193,
+    "AuthSessionWorkspaceProfile",
+    () => import("./Migrations/193_AuthSessionWorkspaceProfile.ts"),
+  ],
+  [194, "ThreadWorkspaceSentFrom", () => import("./Migrations/194_ThreadWorkspaceSentFrom.ts")],
+  [
+    195,
+    "PruneSubthreadWorkspaceStates",
+    () => import("./Migrations/195_PruneSubthreadWorkspaceStates.ts"),
+  ],
+  [
+    196,
+    "ReconcileWorkspaceStateWithGlobalThreads",
+    () => import("./Migrations/196_ReconcileWorkspaceStateWithGlobalThreads.ts"),
+  ],
+  [
+    197,
+    "NormalizeLegacyImplicitJobForks",
+    () => import("./Migrations/197_NormalizeLegacyImplicitJobForks.ts"),
+  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

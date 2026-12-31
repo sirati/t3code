@@ -27,6 +27,18 @@ import {
   HostPressureDismissal,
   type HostPressureDismissals,
 } from "@t3tools/client-runtime/host-pressure-dismissals";
+import {
+  DEFAULT_THREAD_VIEW_ID,
+  MailboxQueueDeferral,
+  ThreadView,
+  normalizeMailboxQueueDeferrals,
+  normalizeThreadViews,
+} from "@t3tools/contracts/threadViews";
+import { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import {
+  T3WorkspaceProfile,
+  normalizeWorkspaceProfiles,
+} from "@t3tools/contracts/workspaceProfiles";
 import type { AndroidNavigationStyle } from "../lib/androidNavigationStyle";
 import type { MobileFontId, MobileMonoFontId } from "../lib/fontFamilies";
 import type { ComposerEnterBehavior } from "../lib/composerEnterBehavior";
@@ -131,6 +143,10 @@ const ThreadProject = Schema.Struct({
   projectId: Schema.NonEmptyString,
 });
 const isThreadProject = Schema.is(ThreadProject);
+const isThreadView = Schema.is(ThreadView);
+const isMailboxQueueDeferral = Schema.is(MailboxQueueDeferral);
+const isWorkspaceProfile = Schema.is(T3WorkspaceProfile);
+const isWorkspaceProfileId = Schema.is(T3WorkspaceProfileId);
 
 export interface Preferences {
   readonly readAloud?: ReadAloudSettings;
@@ -218,6 +234,20 @@ export interface Preferences {
   readonly threadListSettledShelfExpanded?: boolean;
   readonly threadListSnoozedShelfExpanded?: boolean;
   readonly threadListWorkingShelfExpanded?: boolean;
+  readonly threadListNotSettledShelfExpanded?: boolean;
+  readonly threadListHiddenShelfExpanded?: boolean;
+  readonly threadListOtherWorkspacesShelfExpanded?: boolean;
+  readonly activeThreadViewId?: string;
+  /** Device-local active workspace selection (never synced across devices). */
+  readonly activeWorkspaceId?: T3WorkspaceProfileId;
+  /** Last server-assigned workspaceProfileId observed per environment so offline assignments apply once without overriding later manual switches. */
+  readonly observedSessionWorkspaces?: Readonly<Record<string, T3WorkspaceProfileId | null>>;
+  readonly localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
+  readonly localWorkspacesUpdatedAt?: string;
+  readonly localThreadViews?: ReadonlyArray<ThreadView>;
+  readonly localThreadViewsUpdatedAt?: string | null;
+  readonly localMailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
+  readonly localMailboxQueueDeferralsUpdatedAt?: string | null;
   readonly threadListCollapsedProjectFolders?: readonly string[];
   /** Thread groups collapsed or expanded away from how their section starts. */
   readonly threadListToggledGroups?: readonly string[];
@@ -339,6 +369,18 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListSettledShelfExpanded?: boolean;
     threadListSnoozedShelfExpanded?: boolean;
     threadListWorkingShelfExpanded?: boolean;
+    threadListNotSettledShelfExpanded?: boolean;
+    threadListHiddenShelfExpanded?: boolean;
+    threadListOtherWorkspacesShelfExpanded?: boolean;
+    activeThreadViewId?: string;
+    activeWorkspaceId?: T3WorkspaceProfileId;
+    observedSessionWorkspaces?: Readonly<Record<string, T3WorkspaceProfileId | null>>;
+    localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
+    localWorkspacesUpdatedAt?: string;
+    localThreadViews?: ReadonlyArray<ThreadView>;
+    localThreadViewsUpdatedAt?: string | null;
+    localMailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
+    localMailboxQueueDeferralsUpdatedAt?: string | null;
     threadListCollapsedProjectFolders?: readonly string[];
     threadListToggledGroups?: readonly string[];
     threadListFilters?: ThreadListFilters;
@@ -591,6 +633,76 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.threadListWorkingShelfExpanded === "boolean") {
     preferences.threadListWorkingShelfExpanded = parsed.threadListWorkingShelfExpanded;
+  }
+  if (typeof parsed.threadListNotSettledShelfExpanded === "boolean") {
+    preferences.threadListNotSettledShelfExpanded = parsed.threadListNotSettledShelfExpanded;
+  }
+  if (typeof parsed.threadListHiddenShelfExpanded === "boolean") {
+    preferences.threadListHiddenShelfExpanded = parsed.threadListHiddenShelfExpanded;
+  }
+  if (typeof parsed.threadListOtherWorkspacesShelfExpanded === "boolean") {
+    preferences.threadListOtherWorkspacesShelfExpanded =
+      parsed.threadListOtherWorkspacesShelfExpanded;
+  }
+  if (
+    typeof parsed.activeThreadViewId === "string" &&
+    parsed.activeThreadViewId.trim().length > 0
+  ) {
+    preferences.activeThreadViewId = parsed.activeThreadViewId.trim();
+  } else if (parsed.activeThreadViewId === DEFAULT_THREAD_VIEW_ID) {
+    preferences.activeThreadViewId = DEFAULT_THREAD_VIEW_ID;
+  }
+  if (isWorkspaceProfileId(parsed.activeWorkspaceId)) {
+    preferences.activeWorkspaceId = parsed.activeWorkspaceId;
+  }
+  if (
+    typeof parsed.observedSessionWorkspaces === "object" &&
+    parsed.observedSessionWorkspaces !== null &&
+    !Array.isArray(parsed.observedSessionWorkspaces)
+  ) {
+    preferences.observedSessionWorkspaces = Object.fromEntries(
+      Object.entries(parsed.observedSessionWorkspaces).filter(
+        (entry): entry is [string, T3WorkspaceProfileId | null] =>
+          entry[0].length > 0 && (entry[1] === null || isWorkspaceProfileId(entry[1])),
+      ),
+    );
+  }
+  if (Array.isArray(parsed.localWorkspaces)) {
+    const validWorkspaces = parsed.localWorkspaces.filter(isWorkspaceProfile);
+    if (validWorkspaces.length > 0) {
+      preferences.localWorkspaces = normalizeWorkspaceProfiles(validWorkspaces).workspaces;
+    }
+  }
+  if (typeof parsed.localWorkspacesUpdatedAt === "string") {
+    preferences.localWorkspacesUpdatedAt = parsed.localWorkspacesUpdatedAt;
+  }
+  if (Array.isArray(parsed.localThreadViews)) {
+    preferences.localThreadViews = normalizeThreadViews(
+      parsed.localThreadViews.filter(isThreadView),
+    );
+  }
+  if (
+    typeof parsed.localThreadViewsUpdatedAt === "string" &&
+    parsed.localThreadViewsUpdatedAt.trim().length > 0
+  ) {
+    preferences.localThreadViewsUpdatedAt = parsed.localThreadViewsUpdatedAt.trim().slice(0, 64);
+  } else if (parsed.localThreadViewsUpdatedAt === null) {
+    preferences.localThreadViewsUpdatedAt = null;
+  }
+  if (Array.isArray(parsed.localMailboxQueueDeferrals)) {
+    preferences.localMailboxQueueDeferrals = normalizeMailboxQueueDeferrals(
+      parsed.localMailboxQueueDeferrals.filter(isMailboxQueueDeferral),
+    );
+  }
+  if (
+    typeof parsed.localMailboxQueueDeferralsUpdatedAt === "string" &&
+    parsed.localMailboxQueueDeferralsUpdatedAt.trim().length > 0
+  ) {
+    preferences.localMailboxQueueDeferralsUpdatedAt = parsed.localMailboxQueueDeferralsUpdatedAt
+      .trim()
+      .slice(0, 64);
+  } else if (parsed.localMailboxQueueDeferralsUpdatedAt === null) {
+    preferences.localMailboxQueueDeferralsUpdatedAt = null;
   }
   const uniqueKeys = (keys: readonly unknown[]) => [
     ...new Set(keys.filter((key): key is string => typeof key === "string" && key.length > 0)),

@@ -2,6 +2,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   ThreadId,
+  type ProviderSessionId,
   type ProviderThreadId,
   type RunAttemptId,
   type RunId,
@@ -33,6 +34,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { adoptStepTurn } from "../workflows/WorkflowStore.ts";
+import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import {
   restartContinuationBlocked,
   restartContinuationRun,
@@ -108,6 +110,14 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
   ProviderRuntimeRecoveryService,
   {
     readonly reconcile: (
+      trigger: "startup" | "shutdown",
+    ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
+    readonly reconcileThread?: (
+      threadId: ThreadId,
+      trigger: "startup" | "shutdown",
+    ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
+    readonly reconcileThreads?: (
+      threadIds: ReadonlyArray<ThreadId>,
       trigger: "startup" | "shutdown",
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
@@ -233,6 +243,9 @@ const cancelledItem = (
 
 export const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
+  const sessionKeeper = Option.getOrUndefined(
+    yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
+  );
   const launches = yield* Effect.serviceOption(DelegateLaunches.DelegateLaunches);
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
@@ -387,6 +400,7 @@ export const make = Effect.gen(function* () {
       trigger: "startup" | "shutdown",
       continueAfterRestart: boolean,
       stoppedThisPass: ReadonlyMap<string, RecoverySession> = new Map(),
+      keptSessionIds: ReadonlySet<ProviderSessionId> = new Set(),
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
@@ -1263,8 +1277,9 @@ export const make = Effect.gen(function* () {
       }
       for (const session of projection.providerSessions.filter(
         (candidate) =>
-          (candidate.status !== "stopped" && candidate.status !== "error") ||
-          (candidate.status === "error" && (candidate.extensionStatuses?.length ?? 0) > 0),
+          !keptSessionIds.has(candidate.id) &&
+          ((candidate.status !== "stopped" && candidate.status !== "error") ||
+            (candidate.status === "error" && (candidate.extensionStatuses?.length ?? 0) > 0)),
       )) {
         events.push({
           id: yield* allocateEventId(),
@@ -1333,7 +1348,10 @@ export const make = Effect.gen(function* () {
           ]
         : [];
       const stoppedSessions = projection.providerSessions.filter(
-        (candidate) => candidate.status !== "stopped" && candidate.status !== "error",
+        (candidate) =>
+          !keptSessionIds.has(candidate.id) &&
+          candidate.status !== "stopped" &&
+          candidate.status !== "error",
       ).length;
       let retiredEffects: number;
       let cancelledEffectIds: ReadonlyArray<string> = [];
@@ -1395,6 +1413,25 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const isKeptProviderNativeSubagentProjection = (
+    projection: {
+      readonly thread: Pick<
+        OrchestrationV2ThreadProjection["thread"],
+        "lineage" | "creationSource"
+      >;
+      readonly providerSessions: ReadonlyArray<{ readonly id: ProviderSessionId }>;
+    },
+    keptThreads: ReadonlySet<ThreadId>,
+    keptSessionIds: ReadonlySet<ProviderSessionId>,
+  ): boolean =>
+    (keptThreads.size > 0 || keptSessionIds.size > 0) &&
+    projection.thread.lineage !== undefined &&
+    isProviderNativeSubagentThread(projection.thread) &&
+    ((projection.thread.lineage.parentThreadId !== null &&
+      keptThreads.has(projection.thread.lineage.parentThreadId)) ||
+      keptThreads.has(projection.thread.lineage.rootThreadId) ||
+      projection.providerSessions.some((session) => keptSessionIds.has(session.id)));
+
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
   ) {
@@ -1422,13 +1459,22 @@ export const make = Effect.gen(function* () {
       }
     }
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    const threadIds = yield* projections
+    const keptThreads = sessionKeeper?.keptThreadIds() ?? new Set<ThreadId>();
+    const keptSessionIds =
+      sessionKeeper?.keptProviderSessionIds?.() ?? new Set<ProviderSessionId>();
+    const preservedThreads = new Set<ThreadId>(keptThreads);
+    const allThreadIds = yield* projections
       .getRecoveryThreadIds("runtime")
       .pipe(
         Effect.mapError(
           (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
         ),
       );
+    // Threads whose provider processes survive in t3-session-keeper are handed over in place.
+    const threadIds =
+      keptThreads.size === 0
+        ? allThreadIds
+        : allThreadIds.filter((threadId) => !keptThreads.has(threadId));
     let terminalizedRuns = 0;
     let stoppedSessions = 0;
     let closedRequests = 0;
@@ -1453,6 +1499,10 @@ export const make = Effect.gen(function* () {
                   }),
               ),
             );
+            if (isKeptProviderNativeSubagentProjection(projection, keptThreads, keptSessionIds)) {
+              preservedThreads.add(projection.thread.id);
+              return undefined;
+            }
             const enabled =
               continueAfterRestart !== null &&
               resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
@@ -1462,6 +1512,7 @@ export const make = Effect.gen(function* () {
               trigger,
               enabled,
               stoppedThisPass,
+              keptSessionIds,
             );
             return { projection, result };
           }).pipe(
@@ -1477,7 +1528,11 @@ export const make = Effect.gen(function* () {
           if (reconciled === undefined) continue;
           const { projection, result } = reconciled;
           for (const session of projection.providerSessions) {
-            if (session.status !== "stopped" && session.status !== "error") {
+            if (
+              !keptSessionIds.has(session.id) &&
+              session.status !== "stopped" &&
+              session.status !== "error"
+            ) {
               stoppedThisPass.set(session.id, session);
             }
           }
@@ -1507,7 +1562,11 @@ export const make = Effect.gen(function* () {
         ),
       );
     }
-    const outboxReconciliation = yield* outbox.reconcileAfterProcessLoss.pipe(
+    const outboxReconciliation = yield* (
+      preservedThreads.size > 0 && outbox.reconcileAfterProcessLossPreserving !== undefined
+        ? outbox.reconcileAfterProcessLossPreserving(preservedThreads)
+        : outbox.reconcileAfterProcessLoss
+    ).pipe(
       Effect.mapError(
         (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),
       ),
@@ -1531,6 +1590,105 @@ export const make = Effect.gen(function* () {
     } satisfies ProviderRuntimeReconciliationSummary;
   });
 
+  // Reconcile a batch of fallback threads in one pass so shared provider sessions stay live
+  // in stoppedThisPass for every thread's restart-continuation check.
+  const reconcileThreads = Effect.fn("ProviderRuntimeRecoveryService.reconcileThreads")(function* (
+    threadIds: ReadonlyArray<ThreadId>,
+    trigger: "startup" | "shutdown",
+  ) {
+    const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
+    const keptSessionIds =
+      sessionKeeper?.keptProviderSessionIds?.() ?? new Set<ProviderSessionId>();
+    const queue: Array<ThreadId> = [...threadIds];
+    const visited = new Set<ThreadId>();
+    const stoppedThisPass = new Map<string, RecoverySession>();
+    let terminalizedRuns = 0;
+    let stoppedSessions = 0;
+    let closedRequests = 0;
+    let retiredEffects = 0;
+    const cancelledEffectIds: string[] = [];
+    const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+    while (queue.length > 0) {
+      const currentThreadId = queue.shift()!;
+      if (visited.has(currentThreadId)) continue;
+      visited.add(currentThreadId);
+      const projection = yield* projections.getRuntimeRecoveryProjection(currentThreadId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderRuntimeRecoveryError({
+              operation: "read-projections",
+              threadId: currentThreadId,
+              cause,
+            }),
+        ),
+      );
+      for (const subagent of projection.subagents) {
+        if (
+          subagent.origin === "provider_native" &&
+          subagent.childThreadId !== null &&
+          !visited.has(subagent.childThreadId)
+        ) {
+          queue.push(subagent.childThreadId);
+        }
+      }
+      const enabled =
+        continueAfterRestart !== null &&
+        resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
+          .continueThreadsAfterServerUpdate;
+      const result = yield* reconcileProjection(
+        projection,
+        trigger,
+        enabled,
+        stoppedThisPass,
+        keptSessionIds,
+      );
+      for (const session of projection.providerSessions) {
+        if (
+          !keptSessionIds.has(session.id) &&
+          session.status !== "stopped" &&
+          session.status !== "error"
+        ) {
+          stoppedThisPass.set(session.id, session);
+        }
+      }
+      cancelledEffectIds.push(...result.cancelledEffectIds);
+      resends.push(...result.resends);
+      terminalizedRuns += result.terminalizedRuns;
+      stoppedSessions += result.stoppedSessions;
+      closedRequests += result.closedRequests;
+      retiredEffects += result.retiredEffects;
+    }
+    if (cancelledEffectIds.length > 0) {
+      yield* outbox.signalCancellations(cancelledEffectIds);
+    }
+    if (resends.length > 0) {
+      yield* eventSink.writeWithEffects({ events: [], effects: resends }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderRuntimeRecoveryError({
+              operation: "reconcile",
+              ...(threadIds.length === 1 ? { threadId: threadIds[0] } : {}),
+              cause,
+            }),
+        ),
+      );
+    }
+    return {
+      terminalizedRuns,
+      stoppedSessions,
+      closedRequests,
+      retiredEffects,
+      requeuedEffects: 0,
+    } satisfies ProviderRuntimeReconciliationSummary;
+  });
+
+  const reconcileThread = Effect.fn("ProviderRuntimeRecoveryService.reconcileThread")(function* (
+    threadId: ThreadId,
+    trigger: "startup" | "shutdown",
+  ) {
+    return yield* reconcileThreads([threadId], trigger);
+  });
+
   const prepareForShutdown = Effect.gen(function* () {
     const enabled = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     if (!enabled) return;
@@ -1547,11 +1705,16 @@ export const make = Effect.gen(function* () {
         ? { exclude: disabledProjects }
         : { include: enabledProjects },
     );
+    // A kept session keeps working by itself; a "continue" message would interrupt it.
+    const kept = sessionKeeper?.keptThreadIds() ?? new Set();
+    const keptSessionIds =
+      sessionKeeper?.keptProviderSessionIds?.() ?? new Set<ProviderSessionId>();
     yield* Effect.forEach(
-      threadIds,
+      threadIds.filter((threadId) => !kept.has(threadId)),
       (threadId) =>
         Effect.gen(function* () {
           const projection = yield* projections.getRuntimeRecoveryProjection(threadId);
+          if (isKeptProviderNativeSubagentProjection(projection, kept, keptSessionIds)) return;
           if (
             !resolveProjectSettings(enabled, projection.thread.projectId).settings
               .continueThreadsAfterServerUpdate
@@ -1608,7 +1771,13 @@ export const make = Effect.gen(function* () {
     return (yield* reconcile("startup")) satisfies ProviderRuntimeRecoverySummary;
   });
 
-  return ProviderRuntimeRecoveryService.of({ reconcile, prepareForShutdown, recover });
+  return ProviderRuntimeRecoveryService.of({
+    reconcile,
+    reconcileThread,
+    reconcileThreads,
+    prepareForShutdown,
+    recover,
+  });
 });
 
 export const layer = Layer.effect(ProviderRuntimeRecoveryService, make);

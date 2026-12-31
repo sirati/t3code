@@ -103,6 +103,28 @@ import {
 } from "./acpRegistry.ts";
 import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
 import {
+  AgentCityCreateInput,
+  AgentCityError,
+  AgentCityGetInput,
+  AgentCityGetResult,
+  AgentCityListInput,
+  AgentCityListResult,
+  AgentCityRouteDecision,
+  AgentCityRouteMessageInput,
+  AgentCitySummary,
+  MailboxListInput,
+  MailboxListResult,
+  MailboxSendInput,
+  MailboxSendResult,
+  PostboxGetStateInput,
+  PostboxSubscribeStateInput,
+  PostboxThreadState,
+  ThreadCompactInput,
+  ThreadCompactResult,
+  ThreadForkHandoffInput,
+  ThreadForkHandoffResult,
+} from "./agentCity.ts";
+import {
   AuthAccessStreamError,
   AuthAccessStreamEvent,
   EnvironmentAuthorizationError,
@@ -346,6 +368,18 @@ import {
   ProjectWriteFileInput,
   ProjectWriteFileResult,
 } from "./project.ts";
+import {
+  WorkspaceProfileCreateInput,
+  WorkspaceProfileCreateResult,
+  WorkspaceProfileDeleteInput,
+  WorkspaceProfileError,
+  WorkspaceProfileMutationResult,
+  WorkspaceProfileRenameInput,
+  WorkspaceProfileSetDefaultInput,
+  WorkspaceProfileSetThreadVisibilityInput,
+  WorkspaceProfileSetThreadVisibilityResult,
+  WorkspaceThreadStateStreamEvent,
+} from "./workspaceProfiles.ts";
 import {
   TerminalAttachInput,
   TerminalObserveInput,
@@ -682,6 +716,12 @@ export const WS_METHODS = {
   peerLinksPairLink: "peerLinks.pairLink",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
+  workspaceProfilesCreate: "workspaceProfiles.create",
+  workspaceProfilesRename: "workspaceProfiles.rename",
+  workspaceProfilesDelete: "workspaceProfiles.delete",
+  workspaceProfilesSetDefault: "workspaceProfiles.setDefault",
+  workspaceProfilesSetThreadVisibility: "workspaceProfiles.setThreadVisibility",
+  workspaceProfilesSubscribeThreadStates: "workspaceProfiles.subscribeThreadStates",
   serverDiscoverSourceControl: "server.discoverSourceControl",
   serverCheckSecretSource: "server.checkSecretSource",
   serverSearchAcpRegistry: "server.searchAcpRegistry",
@@ -722,6 +762,17 @@ export const WS_METHODS = {
   workflowsGetDefinition: "workflows.getDefinition",
   workflowsSaveDefinition: "workflows.saveDefinition",
   workflowsDeleteDefinition: "workflows.deleteDefinition",
+
+  agentCityList: "agentCity.list",
+  agentCityGet: "agentCity.get",
+  agentCityCreate: "agentCity.create",
+  agentCityRouteMessage: "agentCity.routeMessage",
+  agentCityCompactThread: "agentCity.compactThread",
+  agentCityForkHandoff: "agentCity.forkHandoff",
+  agentCityMailboxList: "agentCity.mailboxList",
+  agentCityMailboxSend: "agentCity.mailboxSend",
+  agentCityPostboxGetState: "agentCity.postboxGetState",
+  agentCityPostboxSubscribe: "agentCity.postboxSubscribe",
 
   scheduledTasksSubscribe: "scheduledTasks.subscribe",
   homeWidgetsSubscribe: "homeWidgets.subscribe",
@@ -1211,6 +1262,49 @@ const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
   success: ServerSettingsUpdateResult,
   error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
 });
+
+const WsWorkspaceProfilesCreateRpc = Rpc.make(WS_METHODS.workspaceProfilesCreate, {
+  payload: WorkspaceProfileCreateInput,
+  success: WorkspaceProfileCreateResult,
+  error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceProfilesRenameRpc = Rpc.make(WS_METHODS.workspaceProfilesRename, {
+  payload: WorkspaceProfileRenameInput,
+  success: WorkspaceProfileMutationResult,
+  error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceProfilesDeleteRpc = Rpc.make(WS_METHODS.workspaceProfilesDelete, {
+  payload: WorkspaceProfileDeleteInput,
+  success: WorkspaceProfileMutationResult,
+  error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceProfilesSetDefaultRpc = Rpc.make(WS_METHODS.workspaceProfilesSetDefault, {
+  payload: WorkspaceProfileSetDefaultInput,
+  success: WorkspaceProfileMutationResult,
+  error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceProfilesSetThreadVisibilityRpc = Rpc.make(
+  WS_METHODS.workspaceProfilesSetThreadVisibility,
+  {
+    payload: WorkspaceProfileSetThreadVisibilityInput,
+    success: WorkspaceProfileSetThreadVisibilityResult,
+    error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsWorkspaceProfilesSubscribeThreadStatesRpc = Rpc.make(
+  WS_METHODS.workspaceProfilesSubscribeThreadStates,
+  {
+    payload: Schema.Struct({}),
+    success: WorkspaceThreadStateStreamEvent,
+    error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+    stream: true,
+  },
+);
 
 const WsServerDiscoverSourceControlRpc = Rpc.make(WS_METHODS.serverDiscoverSourceControl, {
   payload: Schema.Struct({}),
@@ -2687,6 +2781,67 @@ const WsWorkflowsDeleteDefinitionRpc = Rpc.make(WS_METHODS.workflowsDeleteDefini
   error: EnvironmentAuthorizationError,
 });
 
+const WsAgentCityListRpc = Rpc.make(WS_METHODS.agentCityList, {
+  payload: AgentCityListInput,
+  success: AgentCityListResult,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityGetRpc = Rpc.make(WS_METHODS.agentCityGet, {
+  payload: AgentCityGetInput,
+  success: AgentCityGetResult,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityCreateRpc = Rpc.make(WS_METHODS.agentCityCreate, {
+  payload: AgentCityCreateInput,
+  success: AgentCitySummary,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityRouteMessageRpc = Rpc.make(WS_METHODS.agentCityRouteMessage, {
+  payload: AgentCityRouteMessageInput,
+  success: AgentCityRouteDecision,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityCompactThreadRpc = Rpc.make(WS_METHODS.agentCityCompactThread, {
+  payload: ThreadCompactInput,
+  success: ThreadCompactResult,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityForkHandoffRpc = Rpc.make(WS_METHODS.agentCityForkHandoff, {
+  payload: ThreadForkHandoffInput,
+  success: ThreadForkHandoffResult,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityMailboxListRpc = Rpc.make(WS_METHODS.agentCityMailboxList, {
+  payload: MailboxListInput,
+  success: MailboxListResult,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityMailboxSendRpc = Rpc.make(WS_METHODS.agentCityMailboxSend, {
+  payload: MailboxSendInput,
+  success: MailboxSendResult,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityPostboxGetStateRpc = Rpc.make(WS_METHODS.agentCityPostboxGetState, {
+  payload: PostboxGetStateInput,
+  success: PostboxThreadState,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityPostboxSubscribeRpc = Rpc.make(WS_METHODS.agentCityPostboxSubscribe, {
+  payload: PostboxSubscribeStateInput,
+  success: PostboxThreadState,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
 const WsScheduledTasksSubscribeRpc = Rpc.make(WS_METHODS.scheduledTasksSubscribe, {
   payload: ScheduledTaskListInput,
   success: ScheduledTaskListResult,
@@ -2930,6 +3085,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
   WsServerReportClientActivityRpc,
+  WsWorkspaceProfilesCreateRpc,
+  WsWorkspaceProfilesRenameRpc,
+  WsWorkspaceProfilesDeleteRpc,
+  WsWorkspaceProfilesSetDefaultRpc,
+  WsWorkspaceProfilesSetThreadVisibilityRpc,
+  WsWorkspaceProfilesSubscribeThreadStatesRpc,
   WsCloudGetRelayClientStatusRpc,
   WsCloudInstallRelayClientRpc,
   WsPullRequestsListRpc,
@@ -3097,4 +3258,14 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribeThreadRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
+  WsAgentCityListRpc,
+  WsAgentCityGetRpc,
+  WsAgentCityCreateRpc,
+  WsAgentCityRouteMessageRpc,
+  WsAgentCityCompactThreadRpc,
+  WsAgentCityForkHandoffRpc,
+  WsAgentCityMailboxListRpc,
+  WsAgentCityMailboxSendRpc,
+  WsAgentCityPostboxGetStateRpc,
+  WsAgentCityPostboxSubscribeRpc,
 ).middleware(RpcScopeAuthorization);

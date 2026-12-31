@@ -1,4 +1,8 @@
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
+import {
+  isPostboxManagedSubagent,
+  isPostboxManagedThreadShell,
+} from "@t3tools/client-runtime/state/postbox";
 import type { RuntimeSubagent } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   isSubagentShellActive,
@@ -105,11 +109,19 @@ export function resolvePanelSubagentStopTarget(input: {
 
 /** Whether any direct, nested, remote, or directly prompted child subagent is actively running. */
 export function hasActiveFamilySubagents(input: {
-  readonly projectedSubagents: ReadonlyArray<Pick<OrchestrationV2Subagent, "status">>;
+  readonly projectedSubagents: ReadonlyArray<
+    Pick<OrchestrationV2Subagent, "status"> & {
+      readonly childThreadId?: ThreadId | null | undefined;
+      readonly title?: string | null | undefined;
+    }
+  >;
   readonly pendingSubagentTasks: ReadonlyArray<unknown>;
   readonly runningSubagentCount: number;
   readonly childSubagentShells: ReadonlyArray<
-    Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">
+    Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status"> & {
+      readonly id?: ThreadId | undefined;
+      readonly title?: string | undefined;
+    }
   >;
   readonly reopenedRemoteTaskIds: ReadonlySet<NodeId>;
 }): boolean {
@@ -117,8 +129,20 @@ export function hasActiveFamilySubagents(input: {
     input.pendingSubagentTasks.length > 0 ||
     input.runningSubagentCount > 0 ||
     input.reopenedRemoteTaskIds.size > 0 ||
-    input.projectedSubagents.some((agent) => isOrchestrationV2WorkActive(agent.status)) ||
-    input.childSubagentShells.some(isSubagentShellActive)
+    input.projectedSubagents.some(
+      (agent) =>
+        !isPostboxManagedSubagent({
+          childThreadId: agent.childThreadId ?? null,
+          title: agent.title ?? null,
+        }) && isOrchestrationV2WorkActive(agent.status),
+    ) ||
+    input.childSubagentShells.some(
+      (shell) =>
+        !(
+          shell.id !== undefined &&
+          isPostboxManagedThreadShell({ id: shell.id, title: shell.title })
+        ) && isSubagentShellActive(shell),
+    )
   );
 }
 
@@ -130,10 +154,17 @@ export function hasActiveFamilySubagents(input: {
  */
 export function deriveProactiveSubagentsKey(input: {
   readonly subagents: ReadonlyArray<
-    Pick<OrchestrationV2Subagent, "id" | "childThreadId" | "remoteChild" | "status" | "workflow">
+    Pick<
+      OrchestrationV2Subagent,
+      "id" | "childThreadId" | "remoteChild" | "status" | "workflow"
+    > & {
+      readonly title?: string | null | undefined;
+    }
   >;
   readonly childSubagentShells: ReadonlyArray<
-    Pick<OrchestrationV2ThreadShell, "id" | "activityRunStatus" | "status">
+    Pick<OrchestrationV2ThreadShell, "id" | "activityRunStatus" | "status"> & {
+      readonly title?: string | undefined;
+    }
   >;
   readonly reopenedRemoteTaskIds?: ReadonlySet<NodeId> | undefined;
 }): {
@@ -144,10 +175,21 @@ export function deriveProactiveSubagentsKey(input: {
   const activeIds = new Set<string>();
   const childRecords = new Map<string, { ids: string[]; active: boolean }>();
   const projectedChildThreadIds = new Set<ThreadId>();
+  const nonPostboxShells = input.childSubagentShells.filter(
+    (shell) => !isPostboxManagedThreadShell({ id: shell.id, title: shell.title }),
+  );
   const activeShellIds = new Set(
-    input.childSubagentShells.filter(isSubagentShellActive).map((shell) => shell.id),
+    nonPostboxShells.filter(isSubagentShellActive).map((shell) => shell.id),
   );
   for (const subagent of input.subagents) {
+    if (
+      isPostboxManagedSubagent({
+        childThreadId: subagent.childThreadId,
+        title: subagent.title ?? null,
+      })
+    ) {
+      continue;
+    }
     if (subagent.childThreadId !== null) projectedChildThreadIds.add(subagent.childThreadId);
     const workflowAgents = subagent.workflow?.agents ?? [];
     for (const agent of workflowAgents) {
@@ -181,7 +223,7 @@ export function deriveProactiveSubagentsKey(input: {
     keys.add(entry);
     if (records.active) activeIds.add(entry);
   }
-  for (const shell of input.childSubagentShells) {
+  for (const shell of nonPostboxShells) {
     if (!projectedChildThreadIds.has(shell.id) && activeShellIds.has(shell.id)) {
       const shellKey = `thread:${shell.id}`;
       keys.add(shellKey);

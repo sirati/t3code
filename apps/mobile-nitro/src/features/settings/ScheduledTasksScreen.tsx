@@ -21,8 +21,9 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-templates";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
 import {
+  availableScheduledTaskSendModes,
+  normalizeScheduledTaskSendMode,
   SCHEDULED_TASK_SEND_MODE_COPY,
-  SCHEDULED_TASK_SEND_MODES,
 } from "@t3tools/client-runtime/scheduled-task-send-mode";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
@@ -556,8 +557,17 @@ function ScheduledTaskEditor(props: {
   const automaticBaseRefLoading =
     automaticBaseRefCwd !== null && !automaticBaseRefs.loaded && automaticBaseRefs.error === null;
 
+  const offersForkRejoin = config?.environment.capabilities.scheduledTaskForkRejoin === true;
+  const availableSendModes = availableScheduledTaskSendModes({
+    supportsForkRejoin: offersForkRejoin,
+    isWebhook: draft.schedule.mode === "webhook",
+  });
+  const displayedSendMode = normalizeScheduledTaskSendMode(draft.sendMode, {
+    supportsForkRejoin: offersForkRejoin,
+    isWebhook: draft.schedule.mode === "webhook",
+  });
   const deliveryLabel = m(msg({ context: "how a scheduled task sends its prompt" })`Delivery`);
-  const deliveryMode = m(SCHEDULED_TASK_SEND_MODE_COPY[draft.sendMode].label);
+  const deliveryMode = m(SCHEDULED_TASK_SEND_MODE_COPY[displayedSendMode].label);
   const destinationLabel = useScheduledTaskDestinationLabel(environmentId, draft.threadId);
   const boundThread = useScheduledTaskThread(environmentId, draft.threadId);
   // Bound runs use the thread's current model, so the locked row shows that one.
@@ -601,12 +611,18 @@ function ScheduledTaskEditor(props: {
   const switchEnvironment = (nextEnvironmentId: EnvironmentId) => {
     if (task !== null || nextEnvironmentId === environmentId) return;
     const nextConfig = appAtomRegistry.get(serverEnvironment.configValueAtom(nextEnvironmentId));
+    const nextSupportsForkRejoin =
+      nextConfig?.environment.capabilities.scheduledTaskForkRejoin === true;
     const nextProject = defaultProjectForEnvironment(allProjects, nextEnvironmentId);
     const nextModel = scheduledTaskDefaultModel(nextConfig, nextProject);
     const nextDraft = {
       ...draft,
       projectId: nextProject?.id ?? null,
       threadId: null,
+      sendMode: normalizeScheduledTaskSendMode(draft.sendMode, {
+        supportsForkRejoin: nextSupportsForkRejoin,
+        isWebhook: draft.schedule.mode === "webhook",
+      }),
       modelSelection: nextModel,
       modelSelectionIsExplicit: false,
       baseRef: "",
@@ -1010,14 +1026,14 @@ function ScheduledTaskEditor(props: {
               menu={
                 <MenuOverlay
                   accessibilityTitle={`${deliveryLabel}, ${deliveryMode}`}
-                  items={SCHEDULED_TASK_SEND_MODES.map((mode) => ({
+                  items={availableSendModes.map((mode) => ({
                     id: mode,
                     title: m(SCHEDULED_TASK_SEND_MODE_COPY[mode].label),
                     group: "send-mode",
-                    on: draft.sendMode === mode,
+                    on: displayedSendMode === mode,
                   }))}
                   onSelect={(id) => {
-                    const mode = SCHEDULED_TASK_SEND_MODES.find((candidate) => candidate === id);
+                    const mode = availableSendModes.find((candidate) => candidate === id);
                     if (mode) updateDraft((current) => ({ ...current, sendMode: mode }));
                   }}
                 />
@@ -1137,6 +1153,10 @@ function ScheduledTaskEditor(props: {
               }
               updateDraft((current) => ({
                 ...current,
+                sendMode: normalizeScheduledTaskSendMode(current.sendMode, {
+                  supportsForkRejoin: offersForkRejoin,
+                  isWebhook: mode === "webhook",
+                }),
                 schedule: {
                   ...current.schedule,
                   mode,

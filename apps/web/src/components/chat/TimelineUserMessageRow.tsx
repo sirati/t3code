@@ -71,6 +71,7 @@ import {
   SnapShotAttachmentDetails,
 } from "./SnapShotAttachmentDetails";
 import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
+import { PostboxDeliveredMessageRow } from "./PostboxTimelineRows";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { promptLinkFor } from "../promptLinks/copyPromptLink";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -449,6 +450,7 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
         onOpenThread={ctx.onOpenThread}
       />
     ) : null;
+  const presentation = resolveUserMessagePresentation(row.message);
   return (
     <>
       {item?.type === "user_message" && item.freshContext ? <FreshSessionRow /> : null}
@@ -457,8 +459,10 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
           {specialRow}
           {note ? <div className="flex justify-end pe-1 pt-1">{note}</div> : null}
         </>
-      ) : resolveUserMessagePresentation(row.message).attribution === "automation" ? (
+      ) : presentation.attribution === "automation" ? (
         <AutomationMessageRow row={row} note={note} />
+      ) : presentation.attribution === "postbox" ? (
+        <PostboxDeliveredMessageRow row={row} note={note} />
       ) : (
         <UserTimelineRow row={row} note={note} />
       )}
@@ -1239,8 +1243,11 @@ function UserTimelineRow({
             : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
           !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
           folded && expanded && "w-full",
+          ctx.highlightedMessageId === row.message.id &&
+            "ring-2 ring-primary/70 ring-offset-2 ring-offset-background transition-shadow duration-300",
         )}
         data-user-message-bubble=""
+        data-message-highlighted={ctx.highlightedMessageId === row.message.id ? "true" : undefined}
       >
         {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
         {mediaAboveText || filesAboveText ? null : (

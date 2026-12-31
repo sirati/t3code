@@ -45,6 +45,8 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import {
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
   resolveAntigravityInstanceDirectories,
 } from "../antigravityAuthSupport.ts";
 import {
@@ -63,6 +65,7 @@ import { AntigravityDriver } from "./AntigravityDriver.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 import { makeProviderInstanceRegistry } from "../ProviderInstanceRegistry.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
+import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 
 const hostPlatform = HostProcess.Platform.defaultValue();
 const windowsHost = hostPlatform === "win32";
@@ -740,6 +743,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           T3_ACP_MCP_NODE: process.execPath,
           T3_ACP_MCP_ENTRYPOINT: entrypoint,
         });
+        // Without a configured relay URL, AGY_RELAY_TARGET_MODEL stays absent so non-relay
+        // threads remain eligible for shared-process pooling.
+        expect(agentLaunches[1]?.environment.AGY_RELAY_TARGET_MODEL).toBeUndefined();
         // Model refresh and sign-in launches are not part of a thread.
         expect(agentLaunches[0]?.environment).toMatchObject({
           T3CODE_THREAD_ID: "thread-antigravity-ambient",
@@ -748,6 +754,67 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           T3_ACP_MCP_NODE: "/ambient/node",
           T3_ACP_MCP_ENTRYPOINT: "/ambient/entrypoint.mjs",
         });
+        expect(agentLaunches[0]?.environment.AGY_RELAY_TARGET_MODEL).toBeUndefined();
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "resolves default model selections into AGY_RELAY_TARGET_MODEL and rewrites direct relay URLs",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          environment: [
+            { name: "CLOUD_CODE_URL", value: "http://127.0.0.1:8317/agy/test-inst" },
+            {
+              name: "USER_INFO_OVERRIDE_URL",
+              value: "http://127.0.0.1:8317/agy/test-inst/oauth2/v2/userinfo",
+            },
+          ],
+        });
+        yield* h.refresh();
+        const threadId = ThreadId.make("thread-antigravity-relay-default-model");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const workspace = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-relay-" });
+            const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: workspace,
+            });
+            const modelSelection = {
+              instanceId: h.instance.instanceId,
+              model: ANTIGRAVITY_DEFAULT_MODEL,
+            };
+            const session = yield* h.instance.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make(
+                "provider-session-antigravity-relay-default-model",
+              ),
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+          }),
+        );
+
+        const agentLaunches = h.launches.filter(
+          (launch) => launch.command === h.first.executablePath,
+        );
+        expect(agentLaunches).toHaveLength(2);
+        // Refresh has no target model, so relay URLs stay model-less.
+        expect(agentLaunches[0]?.environment.AGY_RELAY_TARGET_MODEL).toBeUndefined();
+        expect(agentLaunches[0]?.environment.CLOUD_CODE_URL).toBe(
+          "http://127.0.0.1:8317/agy/test-inst",
+        );
+        // Opening a session resolves the default alias to the concrete model slug.
+        expect(agentLaunches[1]?.environment.AGY_RELAY_TARGET_MODEL).toBe("gemini-test-low");
+        expect(agentLaunches[1]?.environment.CLOUD_CODE_URL).toBe(
+          "http://127.0.0.1:8317/agy/test-inst/model/gemini-test-low",
+        );
+        expect(agentLaunches[1]?.environment.USER_INFO_OVERRIDE_URL).toBe(
+          "http://127.0.0.1:8317/agy/test-inst/model/gemini-test-low/oauth2/v2/userinfo",
+        );
         yield* h.assertClosed;
       }),
   );
@@ -1654,5 +1721,286 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       expect(usageArgs()).toEqual([["usage", "--json"]]);
       yield* h.assertClosed;
     }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "assigns a fresh per-runtime AGY_RELAY_INSTANCE, strips ambient relay env, and resolves bound accounts via per-session affinity",
+    () =>
+      Effect.gen(function* () {
+        const pinStore = makeCliproxyAccountPinStore();
+        const affinityCalls: Array<{
+          readonly sessionId: string;
+          readonly provider: string | undefined;
+        }> = [];
+        const affinityLayer = Layer.mergeAll(
+          Layer.succeed(CliproxyAccountPinStore, pinStore),
+          Layer.succeed(CliproxySessionAffinityLookup, {
+            lookupSessionAffinity: (input) =>
+              Effect.sync(() => {
+                affinityCalls.push({ sessionId: input.sessionId, provider: input.provider });
+                return `auth-for-${input.sessionId}`;
+              }),
+          }),
+        );
+        return yield* Effect.gen(function* () {
+          const h = yield* makeHarness({
+            environment: [
+              { name: "XDG_CONFIG_HOME", value: "/nonexistent-t3-test-xdg" },
+              { name: "CLOUD_CODE_URL", value: "http://127.0.0.1:1/agy/test-inst" },
+              { name: "AGY_RELAY_INSTANCE", value: "stale-ambient-instance" },
+              { name: "AGY_RELAY_ACCOUNT", value: "stale-ambient-account" },
+              { name: "AGY_RELAY_PREFERRED_ACCOUNT", value: "stale-ambient-preferred" },
+              { name: "AGY_RELAY_PIN_ACCOUNT", value: "stale-ambient-pin" },
+            ],
+          });
+          const modelSelection = {
+            instanceId: h.instance.instanceId,
+            model: ANTIGRAVITY_DEFAULT_MODEL,
+          };
+          const thread1 = ThreadId.make("thread-antigravity-relay-1");
+          const thread2 = ThreadId.make("thread-antigravity-relay-2");
+
+          const [workspace1, workspace2] = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const ws1 = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-relay-1-" });
+              const policy1 = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: ws1,
+              });
+              const session1 = yield* h.instance.orchestrationAdapter.openSession({
+                threadId: thread1,
+                providerSessionId: ProviderSessionId.make("provider-session-ag-relay-1"),
+                modelSelection,
+                runtimePolicy: policy1,
+              });
+              yield* session1.ensureThread({
+                threadId: thread1,
+                modelSelection,
+                runtimePolicy: policy1,
+              });
+              const bound1 = yield* pinStore.resolveBoundAccount(thread1);
+              expect(bound1).toMatch(/^auth-for-/);
+
+              // Pin thread2 to the account resolved from thread1.
+              pinStore.pinThreadAccount(thread2, bound1!);
+              const ws2 = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-relay-2-" });
+              const policy2 = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: ws2,
+              });
+              const session2 = yield* h.instance.orchestrationAdapter.openSession({
+                threadId: thread2,
+                providerSessionId: ProviderSessionId.make("provider-session-ag-relay-2"),
+                modelSelection,
+                runtimePolicy: policy2,
+              });
+              yield* session2.ensureThread({
+                threadId: thread2,
+                modelSelection,
+                runtimePolicy: policy2,
+              });
+              return [ws1, ws2] as const;
+            }),
+          );
+
+          const launch1 = h.launches.find((launch) => launch.agent && launch.cwd === workspace1);
+          const launch2 = h.launches.find((launch) => launch.agent && launch.cwd === workspace2);
+          expect(launch1).toBeDefined();
+          expect(launch2).toBeDefined();
+
+          const instance1 = launch1?.environment.AGY_RELAY_INSTANCE;
+          const instance2 = launch2?.environment.AGY_RELAY_INSTANCE;
+          expect(instance1).toMatch(/^[A-Za-z0-9._-]{1,128}$/);
+          expect(instance2).toMatch(/^[A-Za-z0-9._-]{1,128}$/);
+          expect(instance1).not.toBe("stale-ambient-instance");
+          expect(instance2).not.toBe("stale-ambient-instance");
+          expect(instance1).not.toBe(instance2);
+
+          // Ambient relay account env vars must be stripped for unpinned thread1.
+          expect(launch1?.environment.AGY_RELAY_ACCOUNT).toBeUndefined();
+          expect(launch1?.environment.AGY_RELAY_PREFERRED_ACCOUNT).toBeUndefined();
+          expect(launch1?.environment.AGY_RELAY_PIN_ACCOUNT).toBeUndefined();
+
+          // Pinned thread2 gets the account resolved from thread1 via management lookup.
+          expect(affinityCalls.some((c) => c.provider === "antigravity")).toBe(true);
+          const expectedPinnedAccount = `auth-for-${affinityCalls[0]?.sessionId}`;
+          expect(launch2?.environment.AGY_RELAY_PREFERRED_ACCOUNT).toBe(expectedPinnedAccount);
+          expect(launch2?.environment.AGY_RELAY_PIN_ACCOUNT).toBe(expectedPinnedAccount);
+          expect(launch2?.environment.AGY_RELAY_ACCOUNT).toBeUndefined();
+
+          // Closing the scopes unregisters the live bound-account resolvers (no new lookup calls).
+          const countAfterDispose = affinityCalls.length;
+          expect(yield* pinStore.resolveBoundAccount(thread1)).toBe(expectedPinnedAccount);
+          expect(yield* pinStore.resolveBoundAccount(thread2)).toBeUndefined();
+          expect(affinityCalls.length).toBe(countAfterDispose);
+
+          yield* h.assertClosed;
+        }).pipe(Effect.provide(affinityLayer));
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "omits AGY_RELAY_INSTANCE on non-relay spawns so SharedAcpProcess pools them, while isolating relay-configured sessions",
+    () =>
+      Effect.gen(function* () {
+        const pinStore = makeCliproxyAccountPinStore();
+        const pinLayer = Layer.succeed(CliproxyAccountPinStore, pinStore);
+        return yield* Effect.gen(function* () {
+          // Non-relay: two concurrent sessions on 1.6.1+ must omit AGY_RELAY_INSTANCE / pin vars
+          // and share a single agy process.
+          const nonRelayResult = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const nonRelay = yield* makeHarness({
+                environment: [
+                  { name: "AGY_RELAY_INSTANCE", value: "stale-ambient-instance" },
+                  { name: "AGY_RELAY_PIN_ACCOUNT", value: "stale-ambient-pin" },
+                  { name: "AGY_RELAY_PREFERRED_ACCOUNT", value: "stale-ambient-preferred" },
+                ],
+              });
+              nonRelay.controls.selected = { ...nonRelay.first, version: "1.6.1" };
+              const nonRelayModel = {
+                instanceId: nonRelay.instance.instanceId,
+                model: ANTIGRAVITY_DEFAULT_MODEL,
+              };
+              const nonRelayThread1 = ThreadId.make("thread-ag-non-relay-shared-1");
+              const nonRelayThread2 = ThreadId.make("thread-ag-non-relay-shared-2");
+              pinStore.pinThreadAccount(nonRelayThread2, "auth-ignored-without-relay");
+              yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const ws1 = yield* nonRelay.fs.makeTempDirectoryScoped({ prefix: "t3-ag-nr-1-" });
+                  const ws2 = yield* nonRelay.fs.makeTempDirectoryScoped({ prefix: "t3-ag-nr-2-" });
+                  const policy1 = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                    cwd: ws1,
+                  });
+                  const policy2 = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                    cwd: ws2,
+                  });
+                  const s1 = yield* nonRelay.instance.orchestrationAdapter.openSession({
+                    threadId: nonRelayThread1,
+                    providerSessionId: ProviderSessionId.make("provider-session-ag-nr-1"),
+                    modelSelection: nonRelayModel,
+                    runtimePolicy: policy1,
+                  });
+                  yield* s1.ensureThread({
+                    threadId: nonRelayThread1,
+                    modelSelection: nonRelayModel,
+                    runtimePolicy: policy1,
+                  });
+                  const s2 = yield* nonRelay.instance.orchestrationAdapter.openSession({
+                    threadId: nonRelayThread2,
+                    providerSessionId: ProviderSessionId.make("provider-session-ag-nr-2"),
+                    modelSelection: nonRelayModel,
+                    runtimePolicy: policy2,
+                  });
+                  yield* s2.ensureThread({
+                    threadId: nonRelayThread2,
+                    modelSelection: nonRelayModel,
+                    runtimePolicy: policy2,
+                  });
+                }),
+              );
+              return { launches: nonRelay.launches, profileDirectory: nonRelay.profileDirectory };
+            }),
+          );
+          const nonRelayAgentLaunches = nonRelayResult.launches.filter((launch) => launch.agent);
+          expect(nonRelayAgentLaunches).toHaveLength(1);
+          expect(nonRelayAgentLaunches[0]?.cwd).toBe(nonRelayResult.profileDirectory);
+          expect(nonRelayAgentLaunches[0]?.environment.AGY_RELAY_INSTANCE).toBeUndefined();
+          expect(nonRelayAgentLaunches[0]?.environment.AGY_RELAY_PIN_ACCOUNT).toBeUndefined();
+          expect(nonRelayAgentLaunches[0]?.environment.AGY_RELAY_PREFERRED_ACCOUNT).toBeUndefined();
+          for (const launch of nonRelayResult.launches) {
+            yield* launch.handle.exitCode.pipe(Effect.ignore);
+            expect(yield* launch.handle.isRunning).toBe(false);
+          }
+
+          // Relay-configured: two concurrent sessions on 1.6.1+ get distinct AGY_RELAY_INSTANCE
+          // values in shared.process env and therefore never share a process.
+          const relayResult = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const relay = yield* makeHarness({
+                environment: [
+                  { name: "XDG_CONFIG_HOME", value: "/nonexistent-t3-test-xdg" },
+                  { name: "CLOUD_CODE_URL", value: "http://127.0.0.1:1/agy/test-inst" },
+                ],
+              });
+              relay.controls.selected = { ...relay.first, version: "1.6.1" };
+              const relayModel = {
+                instanceId: relay.instance.instanceId,
+                model: ANTIGRAVITY_DEFAULT_MODEL,
+              };
+              const relayThread1 = ThreadId.make("thread-ag-relay-isolated-1");
+              const relayThread2 = ThreadId.make("thread-ag-relay-isolated-2");
+              pinStore.pinThreadAccount(relayThread2, "auth-isolated-2");
+              yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const ws1 = yield* relay.fs.makeTempDirectoryScoped({ prefix: "t3-ag-ri-1-" });
+                  const ws2 = yield* relay.fs.makeTempDirectoryScoped({ prefix: "t3-ag-ri-2-" });
+                  const policy1 = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                    cwd: ws1,
+                  });
+                  const policy2 = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                    cwd: ws2,
+                  });
+                  const s1 = yield* relay.instance.orchestrationAdapter.openSession({
+                    threadId: relayThread1,
+                    providerSessionId: ProviderSessionId.make("provider-session-ag-ri-1"),
+                    modelSelection: relayModel,
+                    runtimePolicy: policy1,
+                  });
+                  yield* s1.ensureThread({
+                    threadId: relayThread1,
+                    modelSelection: relayModel,
+                    runtimePolicy: policy1,
+                  });
+                  const s2 = yield* relay.instance.orchestrationAdapter.openSession({
+                    threadId: relayThread2,
+                    providerSessionId: ProviderSessionId.make("provider-session-ag-ri-2"),
+                    modelSelection: relayModel,
+                    runtimePolicy: policy2,
+                  });
+                  yield* s2.ensureThread({
+                    threadId: relayThread2,
+                    modelSelection: relayModel,
+                    runtimePolicy: policy2,
+                  });
+                }),
+              );
+              return { launches: relay.launches, profileDirectory: relay.profileDirectory };
+            }),
+          );
+          const relayAgentLaunches = relayResult.launches.filter((launch) => launch.agent);
+          expect(relayAgentLaunches).toHaveLength(2);
+          expect(relayAgentLaunches[0]?.cwd).toBe(relayResult.profileDirectory);
+          expect(relayAgentLaunches[1]?.cwd).toBe(relayResult.profileDirectory);
+          expect(relayAgentLaunches[0]?.environment.AGY_RELAY_INSTANCE).toMatch(
+            /^[A-Za-z0-9._-]{1,128}$/,
+          );
+          expect(relayAgentLaunches[1]?.environment.AGY_RELAY_INSTANCE).toMatch(
+            /^[A-Za-z0-9._-]{1,128}$/,
+          );
+          expect(relayAgentLaunches[0]?.environment.AGY_RELAY_INSTANCE).not.toBe(
+            relayAgentLaunches[1]?.environment.AGY_RELAY_INSTANCE,
+          );
+          expect(relayAgentLaunches[0]?.environment.AGY_RELAY_PIN_ACCOUNT).toBeUndefined();
+          expect(relayAgentLaunches[1]?.environment.AGY_RELAY_PIN_ACCOUNT).toBe("auth-isolated-2");
+          expect(relayAgentLaunches[1]?.environment.AGY_RELAY_PREFERRED_ACCOUNT).toBe(
+            "auth-isolated-2",
+          );
+          for (const launch of relayResult.launches) {
+            yield* launch.handle.exitCode.pipe(Effect.ignore);
+            expect(yield* launch.handle.isRunning).toBe(false);
+          }
+        }).pipe(Effect.provide(pinLayer));
+      }),
   );
 });

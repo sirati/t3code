@@ -44,6 +44,7 @@ import { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2"
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PreviewAutomationError } from "@t3tools/contracts/previewAutomation";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { SCHEDULED_REMINDER_TOOL_NAME_SET } from "@t3tools/contracts/scheduledReminderFork";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
@@ -57,6 +58,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ScheduledReminderForkService from "../scheduledTasks/ScheduledReminderForkService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -69,9 +71,20 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
+import { POSTBOX_TRIAGE_THREAD_ID_PREFIX } from "../agentCity/PostboxVanillaProjection.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { makeKeptSessionMcpRebinder } from "./KeptSessionMcpRebind.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as AgentCityHandlers from "./toolkits/agentCity/handlers.ts";
+import {
+  AgentCityMailboxToolkit,
+  AgentCityToolkit,
+  POSTBOX_TRIAGE_TOOL_NAME_SET,
+  PostboxTriageToolkit,
+} from "./toolkits/agentCity/tools.ts";
+import * as McpRequestDrain from "./McpRequestDrain.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -109,6 +122,8 @@ import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
+import { ScheduledReminderToolkit } from "./toolkits/scheduledReminder/tools.ts";
+import * as ScheduledReminderHandlers from "./toolkits/scheduledReminder/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -256,6 +271,7 @@ const normalizeMcpHttpResponse = (
 
 // The first protocol is the fallback for clients that offer an unknown version.
 const mcpProtocols = [McpProtocol.v2025_06_18, McpProtocol.v2026_07_28] as const;
+const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 /**
  * Effect answers 400 to a notification a sessionless protocol does not define, because it requires
@@ -400,6 +416,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const agentCity = yield* Effect.serviceOption(AgentCityService.AgentCityService);
   // The descriptor reads files, and every forwarded call passes here.
   const environmentLabel = yield* Effect.cachedWithTTL(
     Option.isNone(environment)
@@ -420,6 +437,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       client: { ...client, senderThread: { ...client.senderThread, receiverLabel } },
     };
   });
+  const scheduledReminderFork = yield* Effect.serviceOption(
+    ScheduledReminderForkService.ScheduledReminderForkService,
+  );
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -560,6 +580,18 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+    const reminderForkSession =
+      limited.thread === undefined || Option.isNone(scheduledReminderFork)
+        ? undefined
+        : yield* scheduledReminderFork.value.getForkSession(limited.thread.threadId);
+    const postboxTriage =
+      limited.thread === undefined
+        ? undefined
+        : Option.isSome(agentCity)
+          ? yield* agentCity.value.getActiveTriageSession(limited.thread.threadId)
+          : limited.thread.threadId.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX)
+            ? { forkThreadId: limited.thread.threadId }
+            : undefined;
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -573,9 +605,23 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       threadGroups,
       origin,
       ...(forge === undefined ? {} : { forge }),
+      ...(reminderForkSession === undefined
+        ? {}
+        : {
+            scheduledReminderFork: {
+              parentThreadId: reminderForkSession.parentThreadId,
+              taskId: reminderForkSession.taskId,
+            },
+          }),
+      ...(postboxTriage === undefined ? {} : { postboxTriage }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
+  const keptSessionRebinder = makeKeptSessionMcpRebinder(packageJson.version);
+  const requestDrain = Option.getOrUndefined(
+    yield* Effect.serviceOption(McpRequestDrain.McpRequestDrain),
+  );
+
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -587,46 +633,68 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     const requestScope = yield* Effect.scope;
     const pending = new Set<McpSchema.RequestId>();
-    return yield* httpEffect.pipe(
-      Effect.provideService(McpInvocationContext.McpInvocationContext, {
-        ...admitted,
-        afterResponseSent: (work) =>
-          Effect.withFiber((fiber) => {
-            const id = Context.getOrUndefined(
-              fiber.context,
-              McpSchema.McpRequestContext,
-            )?.requestId;
-            if (id === undefined) return Effect.void;
-            pending.add(id);
-            return Scope.addFinalizerExit(requestScope, (exit) => {
-              if (exit._tag === "Failure" || pending.has(id)) return Effect.void;
-              const response = NodeHttpServerRequest.toServerResponse(request);
-              if (response.statusCode !== 200 || !response.writableEnded) {
-                return Effect.void;
-              }
-              // Node can still be flushing a small response when the HTTP request scope closes.
-              if (response.writableFinished) return work;
-              if (response.destroyed) return Effect.void;
-              return Effect.callback<void>((resume) => {
-                response.once("finish", () => resume(work));
-                response.once("close", () => resume(Effect.void));
-              });
+    const invocationContext: McpInvocationContext.McpInvocationScope = {
+      ...admitted,
+      afterResponseSent: (work) =>
+        Effect.withFiber((fiber) => {
+          const id = Context.getOrUndefined(fiber.context, McpSchema.McpRequestContext)?.requestId;
+          if (id === undefined) return Effect.void;
+          pending.add(id);
+          return Scope.addFinalizerExit(requestScope, (exit) => {
+            if (exit._tag === "Failure" || pending.has(id)) return Effect.void;
+            const response = NodeHttpServerRequest.toServerResponse(request);
+            if (response.statusCode !== 200 || !response.writableEnded) {
+              return Effect.void;
+            }
+            // Node can still be flushing a small response when the HTTP request scope closes.
+            if (response.writableFinished) return work;
+            if (response.destroyed) return Effect.void;
+            return Effect.callback<void>((resume) => {
+              response.once("finish", () => resume(work));
+              response.once("close", () => resume(Effect.void));
             });
-          }),
-      }),
-      Effect.map((response) => trackToolReplies(response, pending)),
-      Effect.map(normalizeMcpHttpResponse),
-      Effect.map((response) => endWithSession(response, request, admitted.client)),
-      Effect.map((response) =>
-        linkExpiresAt === undefined
-          ? response
-          : HttpServerResponse.setHeader(
-              response,
-              McpInvocationContext.LINK_EXPIRES_AT_HEADER,
-              DateTime.formatIso(linkExpiresAt),
-            ),
-      ),
-    );
+          });
+        }),
+    };
+    const finalizeResponse = (response: HttpServerResponse.HttpServerResponse) => {
+      const normalized = endWithSession(
+        normalizeMcpHttpResponse(trackToolReplies(response, pending)),
+        request,
+        admitted.client,
+      );
+      return linkExpiresAt === undefined
+        ? normalized
+        : HttpServerResponse.setHeader(
+            normalized,
+            McpInvocationContext.LINK_EXPIRES_AT_HEADER,
+            DateTime.formatIso(linkExpiresAt),
+          );
+    };
+    const runEffectWithRequest = (targetRequest: HttpServerRequest.HttpServerRequest) =>
+      httpEffect.pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, invocationContext),
+        targetRequest === request
+          ? (effect) => effect
+          : Effect.provideService(HttpServerRequest.HttpServerRequest, targetRequest),
+      );
+    const executeRequest = Effect.gen(function* () {
+      const rebound = yield* keptSessionRebinder.handle({
+        request,
+        admitted: invocationContext,
+        httpEffect,
+        runEffectWithRequest,
+        finalizeResponse,
+      });
+      if (rebound !== undefined) return rebound;
+      return finalizeResponse(yield* runEffectWithRequest(request));
+    });
+    const shouldTrackDrain =
+      requestDrain !== undefined &&
+      request.method !== "GET" &&
+      request.headers["mcp-method"] !== "events/stream";
+    return shouldTrackDrain
+      ? yield* requestDrain.trackResponse(executeRequest)
+      : yield* executeRequest;
   }) satisfies McpAuthMiddleware;
 }).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
 
@@ -643,7 +711,6 @@ const MAX_SNAPSHOT_LOG_ENTRIES = 40;
 const MAX_SNAPSHOT_LOG_TEXT_CHARS = 500;
 const MAX_SNAPSHOT_IDENTIFIER_CHARS = 2_048;
 
-const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const utf8Length = (text: string) => Buffer.byteLength(text, "utf8");
 const cutText = (text: string, max: number) =>
   text.length <= max ? text : `${graphemePrefix(text, max)}…`;
@@ -1836,6 +1903,21 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 ).pipe(Layer.provide(PullRequestWatchService.layer));
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
+const layerAgentCityToolkit = servedToolkitRegistration(AgentCityToolkit, AgentCityHandlers.layer);
+const layerAgentCityMailboxToolkit = servedToolkitRegistration(
+  AgentCityMailboxToolkit,
+  AgentCityHandlers.layerMailboxTools,
+);
+const layerPostboxTriageToolkit = servedToolkitRegistration(
+  PostboxTriageToolkit,
+  AgentCityHandlers.layerPostboxTriage,
+);
+
+/** Forked scheduled-reminder tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
+export const layerScheduledReminderToolkit = servedToolkitRegistration(
+  ScheduledReminderToolkit,
+  ScheduledReminderHandlers.layer,
+);
 
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
@@ -1887,6 +1969,8 @@ export const layerTools = Layer.mergeAll(
   layerOrchestratorToolkit,
   layerThreadToolkit,
   layerWorkflowToolkit,
+  layerAgentCityToolkit,
+  layerAgentCityMailboxToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,
@@ -2112,7 +2196,16 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      const scopeValue = Option.getOrUndefined(scope);
+      const providerSessionId = scopeValue?.thread?.providerSessionId;
+      // Forked scheduled reminder and postbox triage threads must always see their scoped tools eagerly, even under deferred modes.
+      if (
+        (scopeValue?.scheduledReminderFork !== undefined &&
+          SCHEDULED_REMINDER_TOOL_NAME_SET.has(target)) ||
+        (scopeValue?.postboxTriage !== undefined && POSTBOX_TRIAGE_TOOL_NAME_SET.has(target))
+      ) {
+        return true;
+      }
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&
@@ -2199,7 +2292,11 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 );
 
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents).pipe(
-    Layer.provide(ToolFailures.layer),
-  ),
+  Layer.mergeAll(
+    layerTools,
+    layerScheduledReminderToolkit,
+    layerPostboxTriageToolkit,
+    layerToolSearch,
+    layerMilestoneEvents,
+  ).pipe(Layer.provide(ToolFailures.layer)),
 );

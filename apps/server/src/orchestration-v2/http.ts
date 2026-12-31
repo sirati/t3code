@@ -1,10 +1,19 @@
 import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CLIENT_CAPABILITIES_HEADER,
+  CLIENT_CAPABILITIES_QUERY_PARAM,
+  POSTBOX_UI_CAPABILITY,
+  WORKSPACE_PROFILES_CAPABILITY,
+} from "@t3tools/contracts/environment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import { OrchestrationV2ThreadBoundedSnapshot } from "@t3tools/contracts/orchestrationV2";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -44,6 +53,11 @@ import {
 import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
 import { compactHistoryPageForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
+import * as PostboxVanillaProjection from "../agentCity/PostboxVanillaProjection.ts";
+import { loadPostboxBaseThreadsMap } from "../workspaceProfiles/vanillaWsProjection.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 const isInvalidThreadHistoryCursorError = Schema.is(InvalidThreadHistoryCursorError);
 
@@ -74,6 +88,13 @@ export const layer = HttpApiBuilder.group(
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
     const digest = yield* Digest.Digest;
+    const workspaceProfilesOption = yield* Effect.serviceOption(
+      WorkspaceProfileService.WorkspaceProfileService,
+    );
+    const agentCityOption = yield* Effect.serviceOption(AgentCityService.AgentCityService);
+    const serverAuthOption = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
+
+    const loadPostboxBaseThreads = () => loadPostboxBaseThreadsMap(agentCityOption, true);
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -97,8 +118,11 @@ export const layer = HttpApiBuilder.group(
         readonly omitOlderSettled: boolean;
         readonly compactShell: boolean;
         readonly compactIds: boolean;
+        readonly workspaceProfiles: boolean;
+        readonly postboxUi: boolean;
+        readonly workspaceProfileId?: T3WorkspaceProfileId | null;
       }) {
-        const { snapshot } = yield* loadSubscriberShellSnapshot({
+        const { snapshot, subagentThreadIds } = yield* loadSubscriberShellSnapshot({
           sql,
           listShellIndex: threadManagement.listActiveShellIndex(),
           readThreads: (threadIds) =>
@@ -110,10 +134,27 @@ export const layer = HttpApiBuilder.group(
           latestSequence: applicationEvents.latestApplicationSequence,
           options,
         });
+        const workspaceProjectedThreads =
+          !options.workspaceProfiles && Option.isSome(workspaceProfilesOption)
+            ? (yield* workspaceProfilesOption.value.projectShellsForVanilla(
+                snapshot.threads,
+                options.workspaceProfileId,
+              )).filter((thread) => thread.archivedAt === null)
+            : snapshot.threads;
+        const projectedThreads = !options.postboxUi
+          ? PostboxVanillaProjection.projectShellsForVanillaPostbox({
+              shells: workspaceProjectedThreads,
+              baseThreads: yield* loadPostboxBaseThreads(),
+              subagentOwnerThreadIds: new Set(
+                Array.from(subagentThreadIds, (id) => ThreadId.make(id)),
+              ),
+            })
+          : workspaceProjectedThreads;
         const projects = yield* enrichProjectShells(snapshot.projects);
         return {
           ...snapshot,
           eventLogId: applicationEvents.eventLogId,
+          threads: projectedThreads,
           projects,
           projectIdentities: projectIdentitiesDigest(projects),
           ...(options.compactShell ? { compactShell: true as const } : {}),
@@ -123,14 +164,19 @@ export const layer = HttpApiBuilder.group(
     );
 
     // A client that holds rows names their cursor; a small answer tells it to keep them.
-    const answerShellSnapshot = Effect.fn("http.orchestration.answerShellSnapshot")((query: {
-      readonly omitIdleSubagents?: string;
-      readonly omitOlderSettled?: string;
-      readonly resumeFrom?: string;
-      readonly eventLogId?: string;
-      readonly compactShell?: string;
-      readonly compactIds?: string;
-    }) => {
+    const answerShellSnapshot = Effect.fn("http.orchestration.answerShellSnapshot")((
+      query: {
+        readonly omitIdleSubagents?: string;
+        readonly omitOlderSettled?: string;
+        readonly resumeFrom?: string;
+        readonly eventLogId?: string;
+        readonly compactShell?: string;
+        readonly compactIds?: string;
+      },
+      workspaceProfiles: boolean,
+      postboxUi: boolean,
+      workspaceProfileId: T3WorkspaceProfileId | null,
+    ) => {
       const resumeFrom = query.resumeFrom === undefined ? Number.NaN : Number(query.resumeFrom);
       return loadShellUnlessResumable({
         events: applicationEvents,
@@ -142,6 +188,9 @@ export const layer = HttpApiBuilder.group(
           omitOlderSettled: query.omitOlderSettled === "1",
           compactShell: query.compactShell === "1",
           compactIds: query.compactIds === "1",
+          workspaceProfiles,
+          postboxUi,
+          workspaceProfileId,
         }),
       });
     });
@@ -217,8 +266,33 @@ export const layer = HttpApiBuilder.group(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          return yield* answerShellSnapshot(args.query).pipe(
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const headerCapabilities =
+            args.headers[CLIENT_CAPABILITIES_HEADER]?.split(",").map((entry) => entry.trim()) ?? [];
+          const queryCapabilities =
+            URL.parse(args.request.url, "http://localhost")
+              ?.searchParams.getAll(CLIENT_CAPABILITIES_QUERY_PARAM)
+              .flatMap((entry) => entry.split(",").map((part) => part.trim())) ?? [];
+          const workspaceProfiles =
+            headerCapabilities.includes(WORKSPACE_PROFILES_CAPABILITY) ||
+            queryCapabilities.includes(WORKSPACE_PROFILES_CAPABILITY);
+          const postboxUi =
+            headerCapabilities.includes(POSTBOX_UI_CAPABILITY) ||
+            queryCapabilities.includes(POSTBOX_UI_CAPABILITY);
+          const workspaceProfileId =
+            !workspaceProfiles &&
+            Option.isSome(serverAuthOption) &&
+            serverAuthOption.value.getSessionWorkspaceProfileId
+              ? yield* serverAuthOption.value
+                  .getSessionWorkspaceProfileId(session.sessionId)
+                  .pipe(Effect.orElseSucceed(() => null))
+              : null;
+          return yield* answerShellSnapshot(
+            args.query,
+            workspaceProfiles,
+            postboxUi,
+            workspaceProfileId,
+          ).pipe(
             traceLocalHandlerWork,
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_snapshot_failed", cause),
@@ -231,6 +305,11 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const postboxUi = PostboxVanillaProjection.declaresPostboxUi(
+            args.request.url,
+            args.request.headers,
+          );
+          const baseThreads = !postboxUi ? yield* loadPostboxBaseThreads() : undefined;
           const body = yield* loadThreadSnapshot(
             args.params.threadId,
             "orchestration_thread_snapshot_failed",
@@ -238,7 +317,12 @@ export const layer = HttpApiBuilder.group(
             Effect.flatMap((snapshot) =>
               encodeThreadSnapshotBody({
                 snapshotSequence: snapshot.snapshotSequence,
-                projection: snapshot.projection,
+                projection: postboxUi
+                  ? snapshot.projection
+                  : PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
+                      snapshot.projection,
+                      baseThreads,
+                    ),
               }).pipe(
                 // The same defect, and the same empty 500, as a failed response encoding.
                 Effect.catch((cause) =>
@@ -287,6 +371,11 @@ export const layer = HttpApiBuilder.group(
           const compactIds = args.query.compactIds === "1";
           const compactItemBodies = args.query.compactItemBodies === "1";
           const pruneOffWindowMessages = args.query.pruneOffWindowMessages === "1";
+          const postboxUi = PostboxVanillaProjection.declaresPostboxUi(
+            args.request.url,
+            args.request.headers,
+          );
+          const baseThreads = !postboxUi ? yield* loadPostboxBaseThreads() : undefined;
           const snapshot = yield* loadThreadSnapshotWindow(
             args.params.threadId,
             undefined,
@@ -296,7 +385,12 @@ export const layer = HttpApiBuilder.group(
             args.query.historyGap === "1",
           ).pipe(traceLocalHandlerWork);
           const bounded = buildBoundedThreadProjection({
-            projection: snapshot.projection,
+            projection: postboxUi
+              ? snapshot.projection
+              : PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
+                  snapshot.projection,
+                  baseThreads,
+                ),
             snapshotSequence: snapshot.snapshotSequence,
             pruneOffWindowMessages,
             detachedPrompt: snapshot.detachedPrompt,

@@ -1,11 +1,16 @@
 import { expect, it } from "@effect/vitest";
 import {
+  CheckpointId,
   CommandId,
   EnvironmentId,
+  EventId,
   GitRefName,
+  IsoDateTime,
   MessageId,
   NodeId,
   ProjectId,
+  ProviderSessionId,
+  ProviderThreadId,
   RunId,
   ScheduledTaskId,
   ThreadId,
@@ -21,17 +26,22 @@ import { OrchestratorMcpThreadReadResult } from "@t3tools/contracts/orchestrator
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { EVERYTHING_WORKSPACE_PROFILE_ID } from "@t3tools/contracts/workspaceProfileId";
+import type { WorkspaceThreadStateStreamEvent } from "@t3tools/contracts/workspaceProfiles";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { formatAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as McpServer from "effect/ai/McpServer";
@@ -46,21 +56,32 @@ import {
 } from "../../../testkit/PersistenceFixtures.ts";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import {
+  OrchestratorV2,
   OrchestratorCommandRejectedError,
   OrchestratorDispatchError,
   OrchestratorProjectionError,
   OrchestratorProviderSelectionBusyError,
   OrchestratorThreadMovedError,
 } from "../../orchestration-v2/Orchestrator.ts";
+import * as OrchestrationEventStore from "../../persistence/OrchestrationEventStore.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as WorkspaceProfileService from "../../workspaceProfiles/WorkspaceProfileService.ts";
+import * as WorkspaceProfileStore from "../../workspaceProfiles/WorkspaceProfileStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import {
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+  type CliproxyAccountPinStoreShape,
+} from "../../provider/antigravityAuthSupport.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
 import * as McpHttpServer from "../McpHttpServer.ts";
@@ -125,7 +146,10 @@ const client = McpSchema.McpServerClient.of({
 interface CoreSupportOptions {
   readonly adapterRegistry?: Layer.Layer<ProviderAdapterRegistry.ProviderAdapterRegistryV2>;
   readonly prefix?: string;
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly seedThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+  readonly seedEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
+  readonly cliproxyPinStore?: CliproxyAccountPinStoreShape;
   readonly wrapThreads?: (
     real: ThreadManagement.ThreadManagementService["Service"],
   ) => Partial<ThreadManagement.ThreadManagementService["Service"]>;
@@ -134,33 +158,44 @@ interface CoreSupportOptions {
   ) => Partial<ScheduledTaskService.ScheduledTaskService["Service"]>;
 }
 
-const seedThreadsLayer = (shells: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+const seedThreadsLayer = (
+  shells: ReadonlyArray<OrchestrationV2ThreadShell>,
+  extraEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
-      if (shells.length === 0) return;
+      if (shells.length === 0 && extraEvents.length === 0) return;
       const eventSink = yield* EventSink.EventSinkV2;
-      const events: ReadonlyArray<OrchestrationV2DomainEvent> = shells.flatMap((shell, index) => {
-        const threadEvent = threadCreatedEvent(
-          `seed:core:thread:${index}`,
-          McpToolAccessTestkit.idleThreadProjection(shell).thread,
-        );
-        if (shell.activeRunId === null) return [threadEvent];
-        const run = makeRun(shell.id, shell.activeRunId, shell.createdAt, {
-          providerInstanceId: shell.providerInstanceId,
-          modelSelection: shell.modelSelection,
-          userMessageId: MessageId.make(`msg:core:${index}`),
-          status: "running",
-          startedAt: null,
-        });
-        return [threadEvent, runEvent(`seed:core:run:${index}`, "run.created", run)];
-      });
+      const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
+        ...shells.flatMap((shell, index) => {
+          const threadEvent = threadCreatedEvent(
+            `seed:core:thread:${index}`,
+            McpToolAccessTestkit.idleThreadProjection(shell).thread,
+          );
+          if (shell.activeRunId === null) return [threadEvent];
+          const run = makeRun(shell.id, shell.activeRunId, shell.createdAt, {
+            providerInstanceId: shell.providerInstanceId,
+            modelSelection: shell.modelSelection,
+            userMessageId: MessageId.make(`msg:core:${index}`),
+            status: "running",
+            startedAt: null,
+          });
+          return [threadEvent, runEvent(`seed:core:run:${index}`, "run.created", run)];
+        }),
+        ...extraEvents,
+      ];
       yield* eventSink.write({ events });
     }),
   );
 
 const layerCoreSupport = (options: CoreSupportOptions = {}) => {
+  const layerPinStore =
+    options.cliproxyPinStore === undefined
+      ? Layer.empty
+      : Layer.succeed(CliproxyAccountPinStore, options.cliproxyPinStore);
   const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
     ...(options.adapterRegistry ? { adapterRegistry: options.adapterRegistry } : {}),
+    ...(options.settings ? { settings: options.settings } : {}),
     prefix: options.prefix ?? "t3-mcp-core-",
     name: "mcp-core",
     environmentDescriptor: {
@@ -170,8 +205,8 @@ const layerCoreSupport = (options: CoreSupportOptions = {}) => {
       serverVersion: "0.0.0",
       capabilities: { repositoryIdentity: false },
     },
-  });
-  const layerSupport = seedThreadsLayer(options.seedThreads ?? []).pipe(
+  }).pipe(Layer.provide(layerPinStore));
+  const layerSupport = seedThreadsLayer(options.seedThreads ?? [], options.seedEvents ?? []).pipe(
     Layer.provideMerge(layerBase),
   );
   const layerThreads =
@@ -909,6 +944,27 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
     // Stored for when the task binds a thread; a new thread per run has no turn to steer.
     expect(upserts.at(-1)).toMatchObject({ sendMode: "auto" });
     expect(steering.structuredContent).toMatchObject({ sendMode: "queue" });
+    const forkRejoin = yield* call("schedule_task", {
+      scheduledTaskId: "task-auto",
+      sendMode: "fork_rejoin",
+    });
+    expect(upserts.at(-1)).toMatchObject({ sendMode: "fork_rejoin" });
+    expect(forkRejoin.structuredContent).toMatchObject({ sendMode: "queue" });
+    const boundForkRejoin = yield* call("schedule_task", {
+      scheduledTaskId: "task-bound",
+      sendMode: "fork_rejoin",
+    });
+    expect(upserts.at(-1)).toMatchObject({ sendMode: "fork_rejoin" });
+    expect(boundForkRejoin.structuredContent).toMatchObject({ sendMode: "fork_rejoin" });
+    const backToQueue = yield* call("schedule_task", {
+      scheduledTaskId: "task-bound",
+      sendMode: "queue",
+    });
+    expect(backToQueue.structuredContent).toMatchObject({ sendMode: "queue" });
+    const listed = yield* call("list_scheduled_tasks", { scheduledTaskId: "task-bound" });
+    expect(listed.structuredContent).toMatchObject({
+      tasks: [expect.objectContaining({ scheduledTaskId: "task-bound", sendMode: "fork_rejoin" })],
+    });
     const incomplete = yield* call("schedule_task", { prompt: "Run nightly" });
     expect(declaredFailure(incomplete)).toMatchObject({ code: "invalid_request" });
   }).pipe(
@@ -920,12 +976,26 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
               tasks: [
                 scheduledTask("task-full-access", "full-access"),
                 scheduledTask("task-auto", "auto"),
+                {
+                  ...scheduledTask("task-bound", "auto"),
+                  threadId: ThreadId.make("thread-bound"),
+                  threadMode: "continue",
+                  sendMode: "fork_rejoin",
+                },
               ],
             }),
           upsert: (input) =>
             Effect.sync(() => {
               upserts.push(input);
-              const base = scheduledTask(input.id ?? "task-auto", "auto");
+              const base =
+                input.id === "task-bound"
+                  ? {
+                      ...scheduledTask("task-bound", "auto"),
+                      threadId: ThreadId.make("thread-bound"),
+                      threadMode: "continue" as const,
+                      sendMode: "fork_rejoin" as const,
+                    }
+                  : scheduledTask(input.id ?? "task-auto", "auto");
               return {
                 task: {
                   ...base,
@@ -1341,3 +1411,455 @@ it.effect("replays an attachment send after the client loses the reply", () => {
     ),
   );
 });
+
+it.effect(
+  "t3_thread_transfer({ action: 'fork' }) propagates parent CLIProxy soft account affinity from live resolvers and persisted nativeMetadata, and rolls back on failure",
+  () => {
+    const liveSourceId = ThreadId.make("mcp-fork-live-source");
+    const persistedSourceId = ThreadId.make("mcp-fork-persisted-source");
+    const emptySourceId = ThreadId.make("mcp-fork-empty-source");
+    const pinStore = makeCliproxyAccountPinStore();
+    pinStore.registerAccountResolver(liveSourceId, Effect.succeed("live-parent@example.com"));
+    pinStore.pinThreadAccount(emptySourceId, "should-not-leak-on-error@example.com");
+
+    const liveShell = McpToolAccessTestkit.liveThreadShell(liveSourceId, {
+      activeRunId: null,
+      runtimeMode: "auto",
+    });
+    const persistedShell = McpToolAccessTestkit.liveThreadShell(persistedSourceId, {
+      activeRunId: null,
+      runtimeMode: "auto",
+    });
+    const emptyShell = McpToolAccessTestkit.liveThreadShell(emptySourceId, {
+      activeRunId: null,
+      runtimeMode: "auto",
+    });
+    const persistedProviderThreadId = ProviderThreadId.make("pthread:mcp-fork-persisted");
+    const liveRunId = RunId.make("run:mcp-fork-live");
+    const persistedRunId = RunId.make("run:mcp-fork-persisted");
+
+    const seedEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [
+      {
+        id: EventId.make("seed:fork-live-run"),
+        type: "run.created",
+        threadId: liveSourceId,
+        runId: liveRunId,
+        occurredAt: liveShell.createdAt,
+        payload: {
+          id: liveRunId,
+          threadId: liveSourceId,
+          ordinal: 1,
+          providerInstanceId: liveShell.providerInstanceId,
+          modelSelection: liveShell.modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("msg:fork-live"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: liveShell.createdAt,
+          startedAt: liveShell.createdAt,
+          completedAt: liveShell.createdAt,
+          checkpointId: CheckpointId.make("ckpt:mcp-fork-live"),
+          contextHandoffId: null,
+        },
+      },
+      {
+        id: EventId.make("seed:fork-persisted-pthread"),
+        type: "provider-thread.updated",
+        threadId: persistedSourceId,
+        occurredAt: persistedShell.createdAt,
+        payload: {
+          id: persistedProviderThreadId,
+          driver: ProviderDriverKind.make("antigravity"),
+          providerInstanceId: persistedShell.providerInstanceId,
+          providerSessionId: ProviderSessionId.make("session:mcp-fork-persisted"),
+          appThreadId: persistedSourceId,
+          ownerNodeId: null,
+          status: "idle",
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("antigravity"),
+            nativeId: "cascade-mcp-fork-persisted",
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          nativeMetadata: {
+            cliproxyRelayInstanceId: "33333333-3333-4333-8333-333333333333",
+            cliproxyServingAccountId: "persisted-parent@example.com",
+          },
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          contextUsage: null,
+          forkedFrom: null,
+          createdAt: persistedShell.createdAt,
+          updatedAt: persistedShell.createdAt,
+        },
+      },
+      {
+        id: EventId.make("seed:fork-persisted-run"),
+        type: "run.created",
+        threadId: persistedSourceId,
+        runId: persistedRunId,
+        occurredAt: persistedShell.createdAt,
+        payload: {
+          id: persistedRunId,
+          threadId: persistedSourceId,
+          ordinal: 1,
+          providerInstanceId: persistedShell.providerInstanceId,
+          modelSelection: persistedShell.modelSelection,
+          providerThreadId: persistedProviderThreadId,
+          userMessageId: MessageId.make("msg:fork-persisted"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: persistedShell.createdAt,
+          startedAt: persistedShell.createdAt,
+          completedAt: persistedShell.createdAt,
+          checkpointId: CheckpointId.make("ckpt:mcp-fork-persisted"),
+          contextHandoffId: null,
+        },
+      },
+    ];
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const forkViaMcp = (sourceId: ThreadId) =>
+        server
+          .callTool({
+            name: "t3_thread_transfer",
+            arguments: {
+              action: "fork",
+              threadId: sourceId,
+              sourcePoint: { type: "latest_stable" },
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      const liveFork = yield* forkViaMcp(liveSourceId);
+      expect(liveFork.isError).toBe(false);
+      const liveTargetId = (liveFork.structuredContent as { readonly targetThreadId: string })
+        .targetThreadId;
+      expect(pinStore.getPinnedAccount(liveTargetId)).toBe("live-parent@example.com");
+
+      const persistedFork = yield* forkViaMcp(persistedSourceId);
+      expect(persistedFork.isError).toBe(false);
+      const persistedTargetId = (
+        persistedFork.structuredContent as { readonly targetThreadId: string }
+      ).targetThreadId;
+      expect(pinStore.getPinnedAccount(persistedTargetId)).toBe("persisted-parent@example.com");
+
+      // Rejected fork (no completed run on source) rolls back any speculative pin.
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const failedTargetId = ThreadId.make("mcp-fork-failed-target");
+      const failedExit = yield* threads
+        .dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("cmd:fork-empty-fail"),
+          sourceThreadId: emptySourceId,
+          targetThreadId: failedTargetId,
+          sourcePoint: { type: "latest_stable" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(Effect.exit);
+      expect(failedExit._tag).toBe("Failure");
+      expect(pinStore.getPinnedAccount(failedTargetId)).toBeUndefined();
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(
+            layerCoreSupport({
+              seedThreads: [liveShell, persistedShell, emptyShell],
+              seedEvents,
+              cliproxyPinStore: pinStore,
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "syncs workspace states for t3_thread_organize settle (idle and settleAfterRun), thread.auto-settle, non-WS message wake, and t3_thread_group",
+  () => {
+    const idleThreadId = ThreadId.make("mcp-ws-idle-thread");
+    const runningThreadId = ThreadId.make("mcp-ws-running-thread");
+    const autoSettleThreadId = ThreadId.make("mcp-ws-auto-settle-thread");
+    const activeRunId = RunId.make("run:mcp-ws-active");
+    const t0 = DateTime.makeUnsafe("2026-04-20T10:00:00.000Z");
+
+    const idleShell = {
+      ...McpToolAccessTestkit.liveThreadShell(idleThreadId),
+      status: "idle" as const,
+      activeRunId: null,
+      latestRunId: null,
+      pinnedAt: t0,
+    };
+    const runningShell = {
+      ...McpToolAccessTestkit.liveThreadShell(runningThreadId),
+      status: "running" as const,
+      activeRunId,
+      latestRunId: activeRunId,
+      pinnedAt: t0,
+    };
+    const autoSettleShell = {
+      ...McpToolAccessTestkit.liveThreadShell(autoSettleThreadId),
+      status: "idle" as const,
+      activeRunId: null,
+      latestRunId: null,
+    };
+
+    const layerEnvIdentity = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+      getEnvironmentId: Effect.succeed(environmentId),
+    });
+    const layerBase = layerCoreSupport({
+      settings: { threadGroupsEnabled: true },
+      seedThreads: [idleShell, runningShell, autoSettleShell],
+      adapterRegistry: ProviderAdapterRegistry.layerSingle(
+        McpToolkitSupport.makeScriptedProviderAdapter({
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: ProviderDriverKind.make("codex"),
+          model: "gpt-5",
+          cwd: process.cwd(),
+          capabilities: CodexProviderCapabilities,
+          turns: [],
+        }),
+      ),
+    });
+    const layerWorkspaceProfiles = WorkspaceProfileService.layer.pipe(
+      Layer.provideMerge(WorkspaceProfileStore.layer),
+      Layer.provideMerge(OrchestrationEventStore.layer),
+      Layer.provideMerge(layerEnvIdentity),
+      Layer.provideMerge(layerBase),
+    );
+    const layerFull = McpHttpServer.layerThreadToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provideMerge(layerWorkspaceProfiles),
+    );
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const workspaceProfiles = yield* WorkspaceProfileService.WorkspaceProfileService;
+      const workspaceStore = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+      const settingsService = yield* ServerSettings.ServerSettingsService;
+
+      const work = yield* workspaceProfiles.createWorkspace({
+        name: "Work",
+        includeExistingThreads: false,
+      });
+
+      const seededPin = IsoDateTime.make("2026-04-20T10:00:00.000Z");
+      for (const tid of [idleThreadId, runningThreadId, autoSettleThreadId]) {
+        yield* workspaceStore.upsertMany([
+          {
+            threadId: tid,
+            workspaceId: "default",
+            seenAt: seededPin,
+            lastSentAt: seededPin,
+            sentFromWorkspaceId: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: tid === autoSettleThreadId ? null : seededPin,
+            group: null,
+          },
+          {
+            threadId: tid,
+            workspaceId: work.workspace.id,
+            seenAt: seededPin,
+            lastSentAt: null,
+            sentFromWorkspaceId: "default",
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: tid === autoSettleThreadId ? null : seededPin,
+            group: null,
+          },
+        ]);
+      }
+
+      const idleKey = `${environmentId}:${idleThreadId}`;
+      const runningKey = `${environmentId}:${runningThreadId}`;
+      const currentSettings = yield* settingsService.getSettings;
+      yield* settingsService.updateSettings({
+        threadGroupsEnabled: true,
+        workspaces: currentSettings.workspaces.map((ws) => ({
+          ...ws,
+          defaultViewPinnedThreadKeys: [idleKey, runningKey],
+        })),
+      });
+
+      const rawEvents = yield* workspaceProfiles.subscribeRawEvents;
+      const eventQueue = yield* Queue.unbounded<WorkspaceThreadStateStreamEvent>();
+      yield* rawEvents.pipe(
+        Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
+        Effect.forkScoped,
+      );
+      const awaitUpsertFor = (
+        targetThreadId: ThreadId,
+        predicate: (entries: ReadonlyArray<{ readonly settledAt: string | null }>) => boolean,
+      ) =>
+        Effect.gen(function* () {
+          while (true) {
+            const event = yield* Queue.take(eventQueue);
+            if (
+              event.kind === "upsert" &&
+              event.entries.some((entry) => entry.threadId === targetThreadId) &&
+              predicate(event.entries.filter((entry) => entry.threadId === targetThreadId))
+            ) {
+              return event.entries.filter((entry) => entry.threadId === targetThreadId);
+            }
+          }
+        });
+
+      const callAsClient = (
+        name: "t3_thread_organize" | "t3_thread_group",
+        args: Record<string, unknown>,
+      ) =>
+        server.callTool({ name, arguments: args }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...clientScope("full-access"),
+            threadGroups: true,
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+      const callAsThread = (
+        callerThreadId: ThreadId,
+        name: "t3_thread_organize" | "t3_thread_group",
+        args: Record<string, unknown>,
+      ) =>
+        server.callTool({ name, arguments: args }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...scope,
+            threadGroups: true,
+            thread: {
+              threadId: callerThreadId,
+              providerSessionId: `session:${callerThreadId}`,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+      // 1. Idle thread settle via MCP t3_thread_organize({ action: "settle" }).
+      const idleSettleResult = yield* callAsClient("t3_thread_organize", {
+        threadId: idleThreadId,
+        action: "settle",
+      });
+      expect(idleSettleResult.isError).toBe(false);
+      const idleSettledEntries = yield* awaitUpsertFor(
+        idleThreadId,
+        (entries) => entries.length === 2 && entries.every((entry) => entry.settledAt !== null),
+      );
+      for (const entry of idleSettledEntries) {
+        expect(entry.settledAt).not.toBeNull();
+        expect(entry.pinnedAt).toBeNull();
+        expect(entry.sentFromWorkspaceId).toBeNull();
+      }
+      const afterIdleSettings = yield* settingsService.getSettings;
+      for (const ws of afterIdleSettings.workspaces) {
+        expect(ws.defaultViewPinnedThreadKeys?.includes(idleKey) ?? false).toBe(false);
+      }
+
+      // 2. Active-run thread self-settle via t3_thread_organize({ action: "settle" }) -> settleAfterRun!
+      const runningSettleResult = yield* callAsThread(runningThreadId, "t3_thread_organize", {
+        action: "settle",
+      });
+      expect(runningSettleResult.isError).toBe(false);
+      expect(runningSettleResult.structuredContent).toEqual({ settlesWhenTurnEnds: true });
+
+      // Complete the running turn so settleAfterRun dispatches orchestrator.settleThreadIfUnchanged.
+      const seededActiveRun = (yield* orchestrator.getThreadProjection(runningThreadId)).runs[0]!;
+      const completedAt = DateTime.makeUnsafe("2026-04-20T10:05:00.000Z");
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("evt:mcp-ws-running:run-completed"),
+            type: "run.updated",
+            threadId: runningThreadId,
+            runId: activeRunId,
+            occurredAt: completedAt,
+            payload: { ...seededActiveRun, status: "completed", startedAt: t0, completedAt },
+          },
+        ],
+      });
+      const runningSettledEntries = yield* awaitUpsertFor(
+        runningThreadId,
+        (entries) => entries.length === 2 && entries.every((entry) => entry.settledAt !== null),
+      );
+      for (const entry of runningSettledEntries) {
+        expect(entry.settledAt).not.toBeNull();
+        expect(entry.pinnedAt).toBeNull();
+        expect(entry.sentFromWorkspaceId).toBeNull();
+      }
+      const afterRunningSettings = yield* settingsService.getSettings;
+      for (const ws of afterRunningSettings.workspaces) {
+        expect(ws.defaultViewPinnedThreadKeys?.includes(runningKey) ?? false).toBe(false);
+      }
+
+      // 3. Direct Orchestrator thread.auto-settle syncs workspace rows.
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("cmd:direct-auto-settle"),
+        threadId: autoSettleThreadId,
+        snapshotAt: completedAt,
+      });
+      const autoSettledEntries = yield* awaitUpsertFor(
+        autoSettleThreadId,
+        (entries) => entries.length === 2 && entries.every((entry) => entry.settledAt !== null),
+      );
+      expect(autoSettledEntries).toHaveLength(2);
+
+      // 4. Non-WS message.dispatch waking a settled thread clears settledAt across concrete workspaces.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:non-ws-wake"),
+        threadId: autoSettleThreadId,
+        messageId: MessageId.make("msg:non-ws-wake"),
+        text: "Wake up",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const wokeEntries = yield* awaitUpsertFor(
+        autoSettleThreadId,
+        (entries) => entries.length === 2 && entries.every((entry) => entry.settledAt === null),
+      );
+      expect(wokeEntries).toHaveLength(2);
+
+      // 5. t3_thread_group syncs concrete workspace rows on group & ungroup.
+      const groupResult = yield* callAsClient("t3_thread_group", {
+        threadId: idleThreadId,
+        action: "group",
+        group: { id: "grp-1", name: "Release" },
+      });
+      expect(groupResult.isError).toBe(false);
+      const groupedRows = yield* workspaceStore.listByThreadId(idleThreadId);
+      expect(groupedRows).toHaveLength(2);
+      for (const row of groupedRows) {
+        expect(row.group).toEqual({ id: "grp-1", name: "Release" });
+      }
+      expect(
+        (yield* settingsService.getSettings).workspaces.find(
+          (ws) => ws.id === EVERYTHING_WORKSPACE_PROFILE_ID,
+        )?.defaultViewGroups,
+      ).toBeUndefined();
+
+      const ungroupResult = yield* callAsClient("t3_thread_group", {
+        threadId: idleThreadId,
+        action: "ungroup",
+      });
+      expect(ungroupResult.isError).toBe(false);
+      for (const row of yield* workspaceStore.listByThreadId(idleThreadId)) {
+        expect(row.group).toBeNull();
+      }
+    }).pipe(Effect.provide(layerFull));
+  },
+);

@@ -7,7 +7,10 @@ import type {
   AuthCreatePairingCredentialInput,
   AuthRevokeClientSessionInput,
   AuthRevokePairingLinkInput,
+  AuthSetClientSessionWorkspaceInput,
+  AuthSetConnectDeviceWorkspaceInput,
 } from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -106,6 +109,41 @@ export function rereadAuthAccess<E>(
 export function createAuthEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
 ) {
+  const accessChanges = createEnvironmentSubscriptionAtomFamily(runtime, {
+    label: "environment-data:server:auth-access-changes",
+    subscribe: (_input: null) =>
+      subscribe(WS_METHODS.subscribeAuthAccess, {}).pipe(
+        Stream.mapAccum(() => EMPTY_AUTH_ACCESS_SNAPSHOT, projectAuthAccessSnapshot),
+      ),
+  });
+
+  const accessSnapshots = Atom.family((environmentIdsKey: string) => {
+    const environmentIds: ReadonlyArray<EnvironmentId> =
+      environmentIdsKey === ""
+        ? []
+        : environmentIdsKey.split("\n").map((id) => EnvironmentId.make(id));
+    return Atom.make((get) => {
+      const snapshots = new Map<EnvironmentId, AuthAccessSnapshot | null>();
+      let loading = false;
+      for (const environmentId of environmentIds) {
+        const result = get(accessChanges({ environmentId, input: null }));
+        const event = AsyncResult.getOrElse(result, () => null);
+        if (event?.type === "snapshot") {
+          snapshots.set(environmentId, event.payload);
+        } else {
+          snapshots.set(environmentId, null);
+          if (AsyncResult.isInitial(result) || result.waiting) {
+            loading = true;
+          }
+        }
+      }
+      return {
+        snapshots: snapshots as ReadonlyMap<EnvironmentId, AuthAccessSnapshot | null>,
+        loading,
+      };
+    }).pipe(Atom.withLabel(`environment-data:server:auth-access-snapshots:${environmentIdsKey}`));
+  });
+
   return {
     /** This client's device key, which an environment knows it by; null while unknown. */
     deviceKeyAtom: runtime
@@ -188,12 +226,35 @@ export function createAuthEnvironmentAtoms<R, E>(
           request: ({ client, headers }) => client.revokeConnectDevice({ headers, payload: input }),
         }),
     }),
-    accessChanges: createEnvironmentSubscriptionAtomFamily(runtime, {
-      label: "environment-data:server:auth-access-changes",
-      subscribe: (_input: null) =>
-        subscribe(WS_METHODS.subscribeAuthAccess, {}).pipe(
-          Stream.mapAccum(() => EMPTY_AUTH_ACCESS_SNAPSHOT, projectAuthAccessSnapshot),
-        ),
+    setClientSessionWorkspace: createEnvironmentCommand(runtime, {
+      label: "environment-data:server:auth-set-client-session-workspace",
+      execute: (input: AuthSetClientSessionWorkspaceInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "POST",
+          url: (urls) => urls.setClientSessionWorkspace({ params: { sessionId: input.sessionId } }),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) =>
+            client.setClientSessionWorkspace({
+              headers,
+              params: { sessionId: input.sessionId },
+              payload: { workspaceProfileId: input.workspaceProfileId },
+            }),
+        }),
     }),
+    setConnectDeviceWorkspace: createEnvironmentCommand(runtime, {
+      label: "environment-data:server:auth-set-connect-device-workspace",
+      execute: (input: AuthSetConnectDeviceWorkspaceInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "POST",
+          url: (urls) => urls.setConnectDeviceWorkspace(),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) =>
+            client.setConnectDeviceWorkspace({ headers, payload: input }),
+        }),
+    }),
+    accessChanges,
+    accessSnapshots,
   };
 }

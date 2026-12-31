@@ -31,6 +31,11 @@ import {
   ServerSettings,
   withIdleCompaction,
 } from "@t3tools/contracts/settings";
+import {
+  normalizeMailboxQueueDeferrals,
+  normalizeThreadViews,
+} from "@t3tools/contracts/threadViews";
+import { normalizeWorkspaceProfiles } from "@t3tools/contracts/workspaceProfiles";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -429,6 +434,42 @@ function setMembership(names: readonly string[], name: string, include: boolean)
   return include ? [...names, name] : names.filter((entry) => entry !== name);
 }
 
+function parseSyncedSettingTimestampMs(value: string | null | undefined): number | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isStrictlyOlderSyncedTimestamp(
+  incoming: string | null | undefined,
+  current: string | null | undefined,
+): boolean {
+  const incomingMs = parseSyncedSettingTimestampMs(incoming);
+  const currentMs = parseSyncedSettingTimestampMs(current);
+  return incomingMs !== null && currentMs !== null && incomingMs < currentMs;
+}
+
+function mergeRevisionedSetting<T>(
+  currentValue: T,
+  currentUpdatedAt: string | null,
+  patchValue: T | undefined,
+  patchUpdatedAt: string | null | undefined,
+): { readonly value: T; readonly updatedAt: string | null } {
+  if (patchValue === undefined && patchUpdatedAt === undefined) {
+    return { value: currentValue, updatedAt: currentUpdatedAt };
+  }
+  if (
+    patchUpdatedAt !== undefined &&
+    isStrictlyOlderSyncedTimestamp(patchUpdatedAt, currentUpdatedAt)
+  ) {
+    return { value: currentValue, updatedAt: currentUpdatedAt };
+  }
+  return {
+    value: patchValue !== undefined ? patchValue : currentValue,
+    updatedAt: patchUpdatedAt !== undefined ? patchUpdatedAt : currentUpdatedAt,
+  };
+}
+
 export function applyServerSettingsPatch(
   current: ServerSettings,
   rawPatch: ServerSettingsPatch,
@@ -465,6 +506,10 @@ export function applyServerSettingsPatch(
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,
+    threadViews: threadViewsPatch,
+    threadViewsUpdatedAt: threadViewsUpdatedAtPatch,
+    mailboxQueueDeferrals: mailboxQueueDeferralsPatch,
+    mailboxQueueDeferralsUpdatedAt: mailboxQueueDeferralsUpdatedAtPatch,
     ...patchForMerge
   } = patch;
   let codexMcpToolApprovals = current.codexMcpToolApprovals;
@@ -567,9 +612,44 @@ export function applyServerSettingsPatch(
       },
     };
   }
+  const isStaleThreadViewsPatch =
+    threadViewsUpdatedAtPatch !== undefined &&
+    isStrictlyOlderSyncedTimestamp(threadViewsUpdatedAtPatch, current.threadViewsUpdatedAt);
+  const isStaleDeferralsPatch =
+    mailboxQueueDeferralsUpdatedAtPatch !== undefined &&
+    isStrictlyOlderSyncedTimestamp(
+      mailboxQueueDeferralsUpdatedAtPatch,
+      current.mailboxQueueDeferralsUpdatedAt,
+    );
+  const mergedThreadViews = mergeRevisionedSetting(
+    current.threadViews,
+    current.threadViewsUpdatedAt,
+    threadViewsPatch,
+    threadViewsUpdatedAtPatch,
+  );
+  const mergedMailboxQueueDeferrals = mergeRevisionedSetting(
+    current.mailboxQueueDeferrals,
+    current.mailboxQueueDeferralsUpdatedAt,
+    mailboxQueueDeferralsPatch,
+    mailboxQueueDeferralsUpdatedAtPatch,
+  );
   const next = deepMerge(current, patchForMerge);
+  const isStaleWorkspacesPatch =
+    patch.workspacesUpdatedAt !== undefined &&
+    current.workspacesUpdatedAt !== "" &&
+    patch.workspacesUpdatedAt < current.workspacesUpdatedAt;
+  const effectiveWorkspacesPatch = isStaleWorkspacesPatch ? undefined : patch.workspaces;
+  let effectiveWorkspacesUpdatedAt =
+    patch.workspacesUpdatedAt !== undefined &&
+    patch.workspacesUpdatedAt > current.workspacesUpdatedAt
+      ? patch.workspacesUpdatedAt
+      : current.workspacesUpdatedAt;
   const nextWithReplacementsBase = {
     ...next,
+    threadViews: mergedThreadViews.value,
+    threadViewsUpdatedAt: mergedThreadViews.updatedAt,
+    mailboxQueueDeferrals: mergedMailboxQueueDeferrals.value,
+    mailboxQueueDeferralsUpdatedAt: mergedMailboxQueueDeferrals.updatedAt,
     disabledAgentMcpServers: setAgentMcpServerOff
       ? setMembership(
           next.disabledAgentMcpServers,
@@ -741,15 +821,86 @@ export function applyServerSettingsPatch(
       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
+    ...(patch.mailboxHarnessConfigs !== undefined
+      ? { mailboxHarnessConfigs: patch.mailboxHarnessConfigs }
+      : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),
     ...(patch.reviewGuideModelSelection !== undefined
       ? { reviewGuideModelSelection: patch.reviewGuideModelSelection }
       : {}),
+    ...(effectiveWorkspacesPatch !== undefined
+      ? { workspaces: effectiveWorkspacesPatch }
+      : { workspaces: current.workspaces }),
+    ...(patch.defaultWorkspaceId !== undefined
+      ? { defaultWorkspaceId: patch.defaultWorkspaceId }
+      : {}),
+    workspacesUpdatedAt: effectiveWorkspacesUpdatedAt,
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(providerHealthRefreshInterval !== undefined ? { providerHealthRefreshInterval } : {}),
   };
+  const normalizedWorkspaces = normalizeWorkspaceProfiles(
+    nextWithReplacementsBase.workspaces,
+    nextWithReplacementsBase.defaultWorkspaceId,
+  );
+  const applyViewsToDefaultWorkspace =
+    effectiveWorkspacesPatch === undefined &&
+    !isStaleWorkspacesPatch &&
+    threadViewsPatch !== undefined &&
+    !isStaleThreadViewsPatch;
+  const applyDeferralsToDefaultWorkspace =
+    effectiveWorkspacesPatch === undefined &&
+    !isStaleWorkspacesPatch &&
+    mailboxQueueDeferralsPatch !== undefined &&
+    !isStaleDeferralsPatch;
+  if (
+    applyViewsToDefaultWorkspace &&
+    mergedThreadViews.updatedAt !== null &&
+    mergedThreadViews.updatedAt > effectiveWorkspacesUpdatedAt
+  ) {
+    effectiveWorkspacesUpdatedAt = mergedThreadViews.updatedAt;
+  }
+  if (
+    applyDeferralsToDefaultWorkspace &&
+    mergedMailboxQueueDeferrals.updatedAt !== null &&
+    mergedMailboxQueueDeferrals.updatedAt > effectiveWorkspacesUpdatedAt
+  ) {
+    effectiveWorkspacesUpdatedAt = mergedMailboxQueueDeferrals.updatedAt;
+  }
+  const syncedWorkspaces =
+    applyViewsToDefaultWorkspace || applyDeferralsToDefaultWorkspace
+      ? normalizedWorkspaces.workspaces.map((workspace) =>
+          workspace.id === normalizedWorkspaces.defaultWorkspaceId
+            ? {
+                ...workspace,
+                ...(applyViewsToDefaultWorkspace
+                  ? { threadViews: normalizeThreadViews(mergedThreadViews.value) }
+                  : {}),
+                ...(applyDeferralsToDefaultWorkspace
+                  ? {
+                      mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(
+                        mergedMailboxQueueDeferrals.value,
+                      ),
+                    }
+                  : {}),
+              }
+            : workspace,
+        )
+      : normalizedWorkspaces.workspaces;
+  const resolvedDefaultWorkspace =
+    syncedWorkspaces.find((ws) => ws.id === normalizedWorkspaces.defaultWorkspaceId) ??
+    syncedWorkspaces[0]!;
+  const syncedThreadViews = isStaleWorkspacesPatch
+    ? resolvedDefaultWorkspace.threadViews
+    : effectiveWorkspacesPatch !== undefined && threadViewsPatch === undefined
+      ? resolvedDefaultWorkspace.threadViews
+      : normalizeThreadViews(nextWithReplacementsBase.threadViews);
+  const syncedDeferrals = isStaleWorkspacesPatch
+    ? resolvedDefaultWorkspace.mailboxQueueDeferrals
+    : effectiveWorkspacesPatch !== undefined && mailboxQueueDeferralsPatch === undefined
+      ? resolvedDefaultWorkspace.mailboxQueueDeferrals
+      : normalizeMailboxQueueDeferrals(nextWithReplacementsBase.mailboxQueueDeferrals);
   const normalizedBackgroundActivity = normalizeBackgroundActivitySettings(
     nextWithReplacementsBase.backgroundActivity,
   );
@@ -760,6 +911,11 @@ export function applyServerSettingsPatch(
     ...withIdleCompaction(nextWithReplacementsBase, patchedIdleCompaction(current, patch)),
     codexMcpToolApprovals,
     ...deriveLegacyProjectOverrides(nextWithReplacementsBase),
+    workspaces: syncedWorkspaces,
+    defaultWorkspaceId: normalizedWorkspaces.defaultWorkspaceId,
+    workspacesUpdatedAt: effectiveWorkspacesUpdatedAt,
+    threadViews: syncedThreadViews,
+    mailboxQueueDeferrals: syncedDeferrals,
     backgroundActivity: normalizedBackgroundActivity,
     automaticGitFetchInterval: resolvedBackgroundActivity.automaticGitFetchInterval,
     providerHealthRefreshInterval: resolvedBackgroundActivity.providerHealthRefreshInterval,

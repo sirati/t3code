@@ -95,6 +95,7 @@ import {
   nextScheduledRunAt,
   rezonedFixedTimeSlot,
 } from "./Schedule.ts";
+import * as ScheduledReminderForkService from "./ScheduledReminderForkService.ts";
 import {
   redactHeaders,
   redactQuery,
@@ -120,6 +121,16 @@ export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
 /** The task a create carrying this idempotency key writes, and rewrites when the key is replayed. */
 export const scheduledTaskIdForCommand = (commandId: CommandId) =>
   ScheduledTaskId.make(`scheduled-task:${commandId}`);
+
+/** Projects `"fork_rejoin"` to `"auto"` for clients that do not advertise `scheduledTaskForkRejoin`. */
+export function projectScheduledTaskForClient(
+  task: ScheduledTask,
+  supportsForkRejoin: boolean,
+): ScheduledTask {
+  return supportsForkRejoin || task.sendMode !== "fork_rejoin"
+    ? task
+    : { ...task, sendMode: "auto" };
+}
 const directRunFireKey = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime, trigger: string) =>
   `${taskId}:${DateTime.toEpochMillis(startedAt)}:${trigger}`;
 const directRunCommandIds = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime) =>
@@ -601,6 +612,9 @@ export const layer = Layer.effect(
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
     const processRunner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
+    const reminderFork = yield* Effect.serviceOption(
+      ScheduledReminderForkService.ScheduledReminderForkService,
+    );
     // Scratch, and a plain folder holding no repository, cannot hold a worktree; a plain
     // folder that holds repositories gets a task folder, as a hand-started thread does.
     // Checked at fire time too: rows saved before this fallback, or whose folder has
@@ -1708,75 +1722,93 @@ export const layer = Layer.effect(
           yield* notifyChanged;
           return { task: active, threadId: null, dispatchFailed: false };
         }
+        const canUseReminderFork =
+          Option.isSome(reminderFork) &&
+          active.threadId !== null &&
+          scheduledTaskThreadMode(active) === "continue" &&
+          scheduledTaskEffectiveSendMode(active) === "fork_rejoin" &&
+          active.schedule.type !== "webhook" &&
+          (yield* reminderFork.value.isEnabled());
         // A thread that stays busy would otherwise collect one copy of the
         // prompt per interval. A failed read falls through to the normal send.
         const checksQueuedRun =
           trigger === "scheduled" && active.schedule.type !== "once" && active.threadId !== null;
         if (checksQueuedRun && active.threadId !== null) {
-          const threadId = ThreadId.make(active.threadId);
-          // A promoted message has left the queue. Check delivery first so a declined steer
-          // that moves back to the queue is covered by the lookup below.
-          if (
-            pendingMessageId !== null &&
-            scheduledTaskEffectiveSendMode(active) === "auto" &&
-            (yield* threadManagement.hasUnreadSteer(threadId, pendingMessageId).pipe(
-              Effect.mapError((cause) =>
-                taskError("Could not check scheduled steer delivery.", {
-                  taskId: active.id,
-                  cause,
-                }),
-              ),
-            ))
-          ) {
-            yield* rescheduleMissedRun(active, startedAt, "previous steer still unread");
-            return { task: active, threadId: null, dispatchFailed: false };
-          }
-          const occurrence = yield* unfinishedOccurrence(
-            active.id,
-            threadId,
-            scheduledTaskThreadMode(active) === "fresh_session",
-          ).pipe(Effect.orElseSucceed(() => null));
-          if (occurrence !== null) {
-            const promotes =
-              occurrence.state === "queued" &&
-              scheduledTaskThreadMode(active) === "continue" &&
-              active.sendMode === "auto" &&
-              !isSlashCommand(occurrence.message);
-            // A pause or edit during the lookup wins over promoting the waiting copy.
-            if (promotes && (yield* findTask(active.id))?.updatedAt !== active.updatedAt) {
+          if (canUseReminderFork && Option.isSome(reminderFork)) {
+            if (yield* reminderFork.value.hasActiveForkForTask(active.id)) {
+              yield* rescheduleMissedRun(
+                active,
+                startedAt,
+                "previous forked reminder still active",
+              );
               return { task: active, threadId: null, dispatchFailed: false };
             }
-            // A steering task sends the waiting copy now instead of adding a second one.
-            const steered =
-              promotes &&
-              (yield* threadManagement
-                .steerQueuedRun({
-                  threadId,
-                  commandId: CommandId.make(
-                    `scheduled-task-steer-queued:${occurrence.runId}:${startedAtIso}`,
-                  ),
-                  queuedRunId: occurrence.runId,
-                })
-                .pipe(
-                  Effect.catch((error) =>
-                    Effect.logWarning("Could not steer queued scheduled task", {
-                      taskId: active.id,
-                      queuedRunId: occurrence.runId,
-                      reason: error._tag,
-                    }).pipe(Effect.as(false)),
-                  ),
-                ));
-            yield* rescheduleMissedRun(
-              active,
-              startedAt,
-              steered
-                ? "previous occurrence steered into the running turn"
-                : occurrence.state === "awaiting"
-                  ? "previous occurrence still awaiting background work"
-                  : "previous occurrence still queued",
-              occurrence.state === "held" ? HELD_OCCURRENCE_ERROR : undefined,
-            );
-            return { task: active, threadId: null, dispatchFailed: false };
+          } else {
+            const threadId = ThreadId.make(active.threadId);
+            // A promoted message has left the queue. Check delivery first so a declined steer
+            // that moves back to the queue is covered by the lookup below.
+            if (
+              pendingMessageId !== null &&
+              scheduledTaskEffectiveSendMode(active) === "auto" &&
+              (yield* threadManagement.hasUnreadSteer(threadId, pendingMessageId).pipe(
+                Effect.mapError((cause) =>
+                  taskError("Could not check scheduled steer delivery.", {
+                    taskId: active.id,
+                    cause,
+                  }),
+                ),
+              ))
+            ) {
+              yield* rescheduleMissedRun(active, startedAt, "previous steer still unread");
+              return { task: active, threadId: null, dispatchFailed: false };
+            }
+            const occurrence = yield* unfinishedOccurrence(
+              active.id,
+              threadId,
+              scheduledTaskThreadMode(active) === "fresh_session",
+            ).pipe(Effect.orElseSucceed(() => null));
+            if (occurrence !== null) {
+              const promotes =
+                occurrence.state === "queued" &&
+                scheduledTaskThreadMode(active) === "continue" &&
+                active.sendMode === "auto" &&
+                !isSlashCommand(occurrence.message);
+              // A pause or edit during the lookup wins over promoting the waiting copy.
+              if (promotes && (yield* findTask(active.id))?.updatedAt !== active.updatedAt) {
+                return { task: active, threadId: null, dispatchFailed: false };
+              }
+              // A steering task sends the waiting copy now instead of adding a second one.
+              const steered =
+                promotes &&
+                (yield* threadManagement
+                  .steerQueuedRun({
+                    threadId,
+                    commandId: CommandId.make(
+                      `scheduled-task-steer-queued:${occurrence.runId}:${startedAtIso}`,
+                    ),
+                    queuedRunId: occurrence.runId,
+                  })
+                  .pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning("Could not steer queued scheduled task", {
+                        taskId: active.id,
+                        queuedRunId: occurrence.runId,
+                        reason: error._tag,
+                      }).pipe(Effect.as(false)),
+                    ),
+                  ));
+              yield* rescheduleMissedRun(
+                active,
+                startedAt,
+                steered
+                  ? "previous occurrence steered into the running turn"
+                  : occurrence.state === "awaiting"
+                    ? "previous occurrence still awaiting background work"
+                    : "previous occurrence still queued",
+                occurrence.state === "held" ? HELD_OCCURRENCE_ERROR : undefined,
+              );
+              return { task: active, threadId: null, dispatchFailed: false };
+            }
           }
         }
         // Run now and webhook deliveries are explicit requests, so only timed runs check first.
@@ -1848,6 +1880,7 @@ export const layer = Layer.effect(
         const boundThreadId = active.threadId === null ? null : ThreadId.make(active.threadId);
         // The orchestrator queues a steer-or-start prompt that would not join the running turn as is.
         const boundMode = scheduledTaskEffectiveSendMode(active);
+        const directSendMode = boundMode === "fork_rejoin" ? "queue" : boundMode;
 
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
@@ -1865,7 +1898,7 @@ export const layer = Layer.effect(
               scheduledTaskId: active.id,
               text: prompt,
               attachments: [],
-              mode: boundMode,
+              mode: directSendMode,
               ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
               createdBy: active.createdBy,
               creationSource: active.creationSource,
@@ -1919,14 +1952,28 @@ export const layer = Layer.effect(
                 ),
               )
             : yield* Effect.exit(
-                // The stored selection only seeds fresh threads. A bound run
-                // follows the thread's current provider, so it passes none.
-                sendBound(boundThreadId, active.projectId, 2).pipe(
-                  Effect.map((sent) => ({
+                Effect.gen(function* () {
+                  if (canUseReminderFork && Option.isSome(reminderFork)) {
+                    const forked = yield* reminderFork.value.dispatchForkedReminder({
+                      task: active,
+                      parentThreadId: boundThreadId,
+                      prompt,
+                      fireKey,
+                      commandId,
+                      messageId,
+                    });
+                    if (forked._tag === "forked") {
+                      return { threadId: forked.forkThreadId, queued: false };
+                    }
+                  }
+                  // The stored selection only seeds fresh threads. A bound run
+                  // follows the thread's current provider, so it passes none.
+                  const sent = yield* sendBound(boundThreadId, active.projectId, 2);
+                  return {
                     threadId: boundThreadId,
                     queued: sent.delivery === "queued",
-                  })),
-                ),
+                  };
+                }),
               );
 
         // A lost reply can hide a committed command. Check on the writer so a reader
@@ -2783,6 +2830,11 @@ export const layer = Layer.effect(
 
     const deleteTask: ScheduledTaskService["Service"]["delete"] = (input) =>
       deleteRow(input.id).pipe(
+        Effect.andThen(
+          Option.isSome(reminderFork)
+            ? reminderFork.value.cancelForksForTask(input.id)
+            : Effect.void,
+        ),
         Effect.andThen(forgetWebhookTask(input.id)),
         Effect.andThen(notifyChanged),
         Effect.as({ id: input.id }),
@@ -2791,6 +2843,9 @@ export const layer = Layer.effect(
     const deleteForThread = Effect.fn("ScheduledTaskService.deleteForThread")(function* (
       threadId: ThreadId,
     ) {
+      if (Option.isSome(reminderFork)) {
+        yield* reminderFork.value.cancelForksForParentThread(threadId);
+      }
       // Check the current binding in the transaction: an automation may have
       // been unbound or moved since thread deletion queued this cleanup.
       const { removed, cancelled } = yield* sql

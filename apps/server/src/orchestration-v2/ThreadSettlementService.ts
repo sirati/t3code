@@ -53,6 +53,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+} from "@t3tools/shared/orchestrationV2ThreadError";
+import { hasNewerNonCancelledRun, isQualifyingProviderErrorFailure } from "./providerErrorRetry.ts";
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt"> & {
   readonly key?: string;
@@ -498,6 +503,43 @@ export const make = Effect.gen(function* () {
         if (settlesWithoutTimer(thread)) {
           if (isSnoozed(thread, nowMs)) return null;
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
+          if (
+            isDelegatedAppThread(thread) &&
+            thread.status === "failed" &&
+            thread.latestRunId !== null
+          ) {
+            const records = yield* projections
+              .getThreadRecords(thread.id, ["runs", "turnItems"], {
+                turnItemTypes: ["error"],
+                turnItemRunId: thread.latestRunId,
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+            if (records !== null) {
+              const latest = latestExecutedRun(records.runs);
+              const latestFailure = latestRootProviderFailure(latest, records.turnItems);
+              const armedProviderError =
+                records.thread.limitRecovery?.source === "provider_error" &&
+                records.thread.limitRecovery.autoResume &&
+                records.thread.limitRecovery.runId === thread.latestRunId;
+              const pendingProviderErrorArm =
+                latest?.status === "failed" &&
+                latest.id === thread.latestRunId &&
+                latest.providerErrorRetryOfRunId === undefined &&
+                records.thread.providerInstanceId === latest.providerInstanceId &&
+                !hasNewerNonCancelledRun(records.runs, latest) &&
+                isQualifyingProviderErrorFailure(latestFailure) &&
+                !(
+                  records.thread.limitRecovery?.runId === latest.id &&
+                  !records.thread.limitRecovery.autoResume
+                ) &&
+                !(yield* projections
+                  .hasRunInterruptRequest(thread.id, latest.id)
+                  .pipe(Effect.orElseSucceed(() => true)));
+              if (armedProviderError || pendingProviderErrorArm) {
+                return null;
+              }
+            }
+          }
           // The store returns a subagent once its parent is done, or once its own run ended and
           // the parent holds its result. A task delegated from a linked environment has no parent
           // here, so it settles once its own work is done. Neither runs its own lookup.
@@ -977,8 +1019,8 @@ export const make = Effect.gen(function* () {
       if (settledAt === null || settledAtMs === null) return yield* dequeue;
       // The run that started this settlement's script dequeues it once its command is written.
       if (settleActions.get(threadId)?.at === settledAtMs) return;
-      // The parent's worktree belongs to the parent; shared-worktree children
-      // (subagents, forks, side chats) skip duplicate cleanup there.
+      // The parent's worktree (or another live thread sharing it after reparenting) owns
+      // cleanup for shared checkouts; children skip duplicate cleanup there.
       if (thread.lineage.parentThreadId !== null) {
         const parent = yield* projections.getThread(thread.lineage.parentThreadId).pipe(
           Effect.catchTags({
@@ -986,6 +1028,14 @@ export const make = Effect.gen(function* () {
           }),
         );
         if (parent?.worktreePath === worktreePath) return yield* dequeue;
+        if (
+          thread.lineage.relationshipToParent === "subagent" &&
+          (yield* projections
+            .hasOtherLiveThreadUsingWorktree(threadId, worktreePath)
+            .pipe(Effect.orElseSucceed(() => false)))
+        ) {
+          return yield* dequeue;
+        }
       }
       const worktree = yield* projections.getShellSnapshot({ worktreePath });
       // Stays queued: the last thread to leave the worktree retries it.

@@ -35,6 +35,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as NetAddress from "effect/net/NetAddress";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
@@ -69,7 +70,10 @@ import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { makeKeptSessionMcpRebinder } from "./KeptSessionMcpRebind.ts";
+import * as McpRequestDrain from "./McpRequestDrain.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
+import * as McpSessionRegistryTestkit from "./McpSessionRegistry.testkit.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -2330,4 +2334,299 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("rebinds stale pre-restart MCP-Session-Id headers only for kept thread credentials", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const keptToken = "keptProviderTokenWithoutDots";
+      const freshToken = "freshProviderTokenWithoutDots";
+      const keptScope: McpInvocationContext.McpThreadInvocationScope = {
+        environmentId,
+        requestNamespace: "provider-session-kept",
+        thread: {
+          threadId: ThreadId.make("thread-kept"),
+          providerSessionId: "provider-session-kept",
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          keptAcrossRestart: true,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const freshScope: McpInvocationContext.McpThreadInvocationScope = {
+        environmentId,
+        requestNamespace: "provider-session-fresh",
+        thread: {
+          threadId: ThreadId.make("thread-fresh"),
+          providerSessionId: "provider-session-fresh",
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const EchoToolkit = Toolkit.make(
+        Tool.make("echo", {
+          description: "Echoes text.",
+          parameters: Schema.Struct({ text: Schema.String }),
+          success: Schema.Struct({ echoed: Schema.String }),
+        }),
+      );
+      const layerServer = McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(
+          EchoToolkit,
+          McpToolAccess.toLayer(EchoToolkit, {
+            echo: McpToolAccess.reads(({ text }) => Effect.succeed({ echoed: text })),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.effect(
+            McpSessionRegistry.McpSessionRegistry,
+            Effect.map(McpSessionRegistry.McpSessionRegistry, (base) =>
+              McpSessionRegistry.McpSessionRegistry.of({
+                ...base,
+                resolve: (presented) =>
+                  Effect.succeed(
+                    presented === keptToken
+                      ? keptScope
+                      : presented === freshToken
+                        ? freshScope
+                        : undefined,
+                  ),
+              }),
+            ),
+          ).pipe(Layer.provide(McpSessionRegistryTestkit.layer)),
+        ),
+      );
+      yield* HttpRouter.serve(layerServer, {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(Layer.build);
+
+      const httpClient = yield* HttpClient.HttpClient;
+      const callEcho = (token: string, sessionId: string, id: number, text: string) =>
+        httpClient.post("/mcp", {
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/json, text/event-stream",
+            "mcp-session-id": sessionId,
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: { name: "echo", arguments: { text } },
+            }),
+            "application/json",
+          ),
+        });
+
+      // Concurrent calls from a kept subprocess carrying its pre-restart MCP-Session-Id rebind cleanly.
+      const [first, second] = yield* Effect.all(
+        [
+          callEcho(keptToken, "pre-restart-session-1", 1, "one"),
+          callEcho(keptToken, "pre-restart-session-1", 2, "two"),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(yield* first.json).toMatchObject({
+        id: 1,
+        result: { structuredContent: { echoed: "one" } },
+      });
+      expect(yield* second.json).toMatchObject({
+        id: 2,
+        result: { structuredContent: { echoed: "two" } },
+      });
+
+      // Follow-up calls reuse the rebound session directly.
+      const third = yield* callEcho(keptToken, "pre-restart-session-1", 3, "three");
+      expect(third.status).toBe(200);
+      expect(yield* third.json).toMatchObject({
+        id: 3,
+        result: { structuredContent: { echoed: "three" } },
+      });
+
+      // Explicit DELETE terminates the rebound session so later calls receive 404.
+      const deleted = yield* httpClient.del("/mcp", {
+        headers: {
+          authorization: `Bearer ${keptToken}`,
+          "mcp-session-id": "pre-restart-session-1",
+          "mcp-protocol-version": "2025-06-18",
+        },
+      });
+      expect(deleted.status).toBe(204);
+      const afterDelete = yield* callEcho(keptToken, "pre-restart-session-1", 4, "four");
+      expect(afterDelete.status).toBe(404);
+
+      // Fresh (non-kept) credentials still receive HTTP 404 for unknown session IDs.
+      const freshUnknown = yield* callEcho(freshToken, "unknown-session-id", 5, "five");
+      expect(freshUnknown.status).toBe(404);
+
+      // GET /mcp on Effect's POST-only McpServer returns spec-compliant 405 (not 404).
+      const keptGet = yield* httpClient.get("/mcp", {
+        headers: {
+          authorization: `Bearer ${keptToken}`,
+          accept: "text/event-stream",
+          "mcp-session-id": "pre-restart-sse-session",
+          "mcp-protocol-version": "2025-06-18",
+        },
+      });
+      expect(keptGet.status).toBe(405);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "rebinds GET /mcp SSE streams and re-rebinds mapped POST /mcp calls if the rebound downstream session expires",
+  () =>
+    Effect.gen(function* () {
+      const rebinder = makeKeptSessionMcpRebinder("1.0.0");
+      const admitted: McpInvocationContext.McpInvocationScope = {
+        environmentId,
+        requestNamespace: "provider-session-kept",
+        thread: {
+          threadId: ThreadId.make("thread-kept-rerebind"),
+          providerSessionId: "provider-session-kept",
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          keptAcrossRestart: true,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      let activeDownstreamSession = "";
+      let issuedCounter = 0;
+      const fakeHttpEffect = Effect.gen(function* () {
+        const targetRequest = yield* HttpServerRequest.HttpServerRequest;
+        const sid = targetRequest.headers["mcp-session-id"];
+        if (targetRequest.method === "GET") {
+          if (sid !== activeDownstreamSession) {
+            return HttpServerResponse.empty({ status: 404 });
+          }
+          return HttpServerResponse.text("event: ping\ndata: {}\n\n", {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "mcp-session-id": sid },
+          });
+        }
+        const body = yield* targetRequest.text.pipe(Effect.orDie);
+        if (body.includes('"method":"initialize"')) {
+          issuedCounter += 1;
+          activeDownstreamSession = `downstream-${issuedCounter}`;
+          return HttpServerResponse.jsonUnsafe(
+            { jsonrpc: "2.0", id: 1, result: {} },
+            { headers: { "mcp-session-id": activeDownstreamSession } },
+          );
+        }
+        if (body.includes('"method":"notifications/initialized"')) {
+          return HttpServerResponse.empty({ status: 202 });
+        }
+        if (sid !== activeDownstreamSession) {
+          return HttpServerResponse.empty({ status: 404 });
+        }
+        return HttpServerResponse.jsonUnsafe({ jsonrpc: "2.0", id: 7, result: { ok: sid } });
+      });
+      const runWith = (targetRequest: HttpServerRequest.HttpServerRequest) =>
+        fakeHttpEffect.pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, targetRequest),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+        );
+      const invokeRebinder = (request: HttpServerRequest.HttpServerRequest) =>
+        rebinder
+          .handle({
+            request,
+            admitted,
+            httpEffect: fakeHttpEffect,
+            runEffectWithRequest: runWith,
+            finalizeResponse: (r) => r,
+          })
+          .pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request));
+
+      const makeGet = (sessionId: string) =>
+        HttpServerRequest.fromWeb(
+          new Request("http://127.0.0.1/mcp", {
+            method: "GET",
+            headers: {
+              accept: "text/event-stream",
+              "mcp-session-id": sessionId,
+              "mcp-protocol-version": "2025-06-18",
+            },
+          }),
+        );
+      const makePost = (sessionId: string) =>
+        HttpServerRequest.fromWeb(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "mcp-session-id": sessionId,
+              "mcp-protocol-version": "2025-06-18",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: {} }),
+          }),
+        );
+
+      // 1. GET /mcp SSE stream with pre-restart MCP-Session-Id rebinds -> downstream-1 and returns 200 SSE.
+      const sseRes1 = yield* invokeRebinder(makeGet("pre-restart-x"));
+      expect(sseRes1?.status).toBe(200);
+      expect(sseRes1?.headers["content-type"]).toBe("text/event-stream");
+      expect(activeDownstreamSession).toBe("downstream-1");
+
+      // 2. Subsequent POST /mcp reuses downstream-1 without re-initializing.
+      const postRes1 = yield* invokeRebinder(makePost("pre-restart-x"));
+      expect(postRes1?.status).toBe(200);
+      expect(issuedCounter).toBe(1);
+
+      // 3. If downstream-1 expires externally, mapped POST clears stale mapping and rebinds -> downstream-2.
+      activeDownstreamSession = "expired";
+      const postRes2 = yield* invokeRebinder(makePost("pre-restart-x"));
+      expect(postRes2?.status).toBe(200);
+      expect(activeDownstreamSession).toBe("downstream-2");
+      expect(issuedCounter).toBe(2);
+
+      // 4. If downstream-2 expires externally, mapped GET also clears stale mapping and rebinds -> downstream-3.
+      activeDownstreamSession = "expired";
+      const sseRes2 = yield* invokeRebinder(makeGet("pre-restart-x"));
+      expect(sseRes2?.status).toBe(200);
+      expect(activeDownstreamSession).toBe("downstream-3");
+      expect(issuedCounter).toBe(3);
+    }),
+);
+
+it.effect(
+  "McpRequestDrain returns immediately when idle and waits for in-flight MCP responses",
+  () =>
+    Effect.gen(function* () {
+      const drain = yield* McpRequestDrain.McpRequestDrain;
+      expect(yield* drain.inFlightCount).toBe(0);
+      // Idle drain completes immediately without waiting.
+      yield* drain.drain("3 seconds");
+
+      const release = yield* Deferred.make<void>();
+      const trackedFiber = yield* drain
+        .trackResponse(
+          Deferred.await(release).pipe(Effect.as(HttpServerResponse.jsonUnsafe({ ok: true }))),
+        )
+        .pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      expect(yield* drain.inFlightCount).toBe(1);
+
+      const drainDone = yield* Deferred.make<void>();
+      const drainFiber = yield* drain
+        .drain("3 seconds")
+        .pipe(Effect.andThen(Deferred.succeed(drainDone, undefined)), Effect.forkChild);
+      yield* Effect.yieldNow;
+      expect(Option.isNone(yield* Deferred.poll(drainDone))).toBe(true);
+
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(trackedFiber);
+      yield* Fiber.join(drainFiber);
+      expect(yield* drain.inFlightCount).toBe(0);
+    }).pipe(Effect.provide(McpRequestDrain.layer)),
 );

@@ -13,13 +13,30 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import * as DateTime from "effect/DateTime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mobilePreferencesAtom } from "../../state/preferences";
+import { planMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
+import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import {
+  buildMailboxDeferralOptions,
+  findLastUserMessageAnchor,
+  findMailboxWorkingRequeueReminder,
+  isThreadMailboxQueueable,
+} from "@t3tools/client-runtime/state/thread-list";
+import { MailboxWorkingReminderNotice } from "./MailboxWorkingReminderNotice";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
+import { resolveActiveWorkspaceSentFromKey } from "@t3tools/client-runtime/state/workspace-profiles";
+import {
+  syncedMobileWorkspacesStateAtom,
+  workspaceProfileEnvironment,
+} from "../../state/workspaceProfiles";
 import {
   useChildThreadInputs,
   useEnvironmentServerConfig,
@@ -62,13 +79,14 @@ import {
   type NativeLayoutMetrics,
 } from "../../lib/reserved-regions";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
+import type { PostboxThreadState } from "@t3tools/contracts/agentCity";
 import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import type {
-  EnvironmentId,
+import {
   MessageId,
-  RuntimeRequestId,
-  RunId,
+  type EnvironmentId,
+  type RuntimeRequestId,
+  type RunId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
@@ -186,6 +204,7 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
   finishThreadMessageJump,
   pendingThreadMessageJump,
+  requestThreadMessageJump,
   subscribeThreadMessageJump,
 } from "@t3tools/client-runtime/thread-message-jump";
 import {
@@ -196,6 +215,7 @@ import {
   environmentThreadDetails,
   environmentThreadShells,
   threadEnvironment,
+  threadFamilies,
 } from "../../state/threads";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { threadStreamHaptics } from "./threadStreamHaptics";
@@ -257,13 +277,14 @@ import {
   type ThreadComposerProps,
 } from "./ThreadComposer";
 import { ComposerPopoverHost } from "./ComposerPopoverHost";
-import { ThreadFeed, type ThreadFeedHistoryControls } from "./ThreadFeed";
+import { ThreadFeed, type ThreadFeedHistoryControls, type ThreadSpawnerLink } from "./ThreadFeed";
 import { WorkspaceMutationIdProvider } from "./WorkspaceMutationIdProvider";
 import { useThreadHasSubagents, useThreadTurnSubagents } from "./ThreadAgentsSheet";
 import { ComposerQueuedEditBanner } from "./ComposerQueuedEdit";
 import { useThreadQueuedCount } from "./ThreadQueueControl";
 import { ThreadGuestShareBar } from "./ThreadGuestShareBar";
 import { ThreadSideChatsRow } from "./ThreadSideChatsRow";
+import { MobileAgentCityBar } from "../agent-city/MobileAgentCityBar";
 import { ReadAloudBar } from "../read-aloud/ReadAloudBar";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-scroll-position";
@@ -330,6 +351,8 @@ export interface ThreadDetailScreenProps {
   readonly respondingUserInputId: RuntimeRequestId | null;
   readonly connectionStateLabel: EnvironmentConnectionPhase;
   readonly historyControls?: ThreadFeedHistoryControls;
+  readonly spawnerLink?: ThreadSpawnerLink | null;
+  readonly postboxState?: PostboxThreadState | null;
   readonly activeThreadBusy: boolean;
   readonly canStopThread: boolean;
   readonly queuedRunEdit: QueuedRunEdit | null;
@@ -389,6 +412,11 @@ export interface ThreadDetailScreenProps {
   ) => void;
   readonly onSubmitUserInput: () => Promise<unknown>;
   readonly onDismissUserInput: () => Promise<unknown>;
+  readonly otherWorkspaceGate?: {
+    readonly workspaceName: string;
+    readonly activating: boolean;
+  } | null;
+  readonly onActivateOtherWorkspace?: () => void;
   readonly showContent?: boolean;
 }
 
@@ -442,6 +470,18 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
   return Atom.make((get) => {
     const shell = get(environmentThreadShells.threadShellAtom(ref));
     if (shell === null) return null;
+    // Read the server-confirmed visit watermark so unconfirmed optimistic visits cannot mark themselves accepted.
+    const confirmedThread = get(threadFamilies.snapshotAtom(ref.environmentId))?.threads.find(
+      (candidate) => candidate.id === ref.threadId,
+    );
+    const confirmedLastVisitedAt =
+      confirmedThread === undefined
+        ? shell.lastVisitedAt
+        : confirmedThread.lastVisitedAt === undefined
+          ? undefined
+          : confirmedThread.lastVisitedAt === null
+            ? null
+            : DateTime.formatIso(confirmedThread.lastVisitedAt);
     const nowMs = Date.now();
     const wokeAt = threadWokeAt(shell, { now: new Date(nowMs).toISOString() });
     const wakeAtMs = shell.snoozedUntil == null ? NaN : Date.parse(shell.snoozedUntil);
@@ -452,7 +492,18 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
       );
       get.addFinalizer(() => clearTimeout(timer));
     }
-    return { ...shell, wokeAt };
+    return {
+      ...shell,
+      lastVisitedAt: confirmedLastVisitedAt,
+      wokeAt,
+      unseenWorkspaceSendKey: resolveActiveWorkspaceSentFromKey({
+        activeWorkspaceId: get(syncedMobileWorkspacesStateAtom).activeWorkspace.id,
+        statesForThread:
+          get(workspaceProfileEnvironment.statesAtom(ref.environmentId)).statesByThreadId.get(
+            ref.threadId,
+          ) ?? [],
+      }),
+    };
   }).pipe(Atom.withLabel(`mobile-thread-visit-shell:${key}`));
 });
 
@@ -947,7 +998,12 @@ function ThreadDetailBody(
   const backgroundLine = props.onCloseBackground ? workLine("background", background, true) : null;
   const userActionLine = workLine("user-action", userAction, backgroundLine === null);
   const lifecycleLine = ((): ThreadStatusLineModel | null => {
-    if (contentPresentationKind !== "ready" || !(lifecycleSnoozed || settled || woke)) return null;
+    if (
+      props.otherWorkspaceGate ||
+      contentPresentationKind !== "ready" ||
+      !(lifecycleSnoozed || settled || woke)
+    )
+      return null;
     const actionLabel = lifecycleSnoozed
       ? gt`Wake now`
       : settled
@@ -1512,10 +1568,105 @@ function ThreadDetailBody(
     }
   };
   const showContent = props.showContent ?? true;
-  // Showing the thread counts as viewing it, before its live shell arrives too.
+  const { isMailboxMode, mailboxQueueDeferrals, deferThreadInMailbox, clearThreadDeferral } =
+    useMobileThreadViews();
+  const activeWorkingRequeueReminder =
+    !props.draftMode && props.selectedThread.settledOverride !== "settled"
+      ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, selectedThreadKey)
+      : null;
+  const readLastUserMessageForMailbox = () => {
+    const optimisticUserMessages = [
+      ...(props.pendingCreationMessage
+        ? [
+            {
+              id: props.pendingCreationMessage.messageId,
+              text: props.pendingCreationMessage.text,
+            },
+          ]
+        : []),
+      ...props.queuedMessages.map((entry) => ({
+        id: entry.messageId,
+        text: entry.text,
+      })),
+    ];
+    const visibleTurnItems =
+      props.selectedThreadDetailRef !== null
+        ? appAtomRegistry.get(
+            environmentThreadDetails.quietVisibleTurnItemsAtom(props.selectedThreadDetailRef),
+          )
+        : undefined;
+    const projectionMessages =
+      selectedThreadFeed !== undefined
+        ? selectedThreadFeed.flatMap((entry) =>
+            entry.type === "message"
+              ? [
+                  {
+                    id: entry.message.id,
+                    role: entry.message.role,
+                    text: entry.message.text,
+                  },
+                ]
+              : [],
+          )
+        : props.selectedThreadDetailRef !== null
+          ? appAtomRegistry.get(
+              environmentThreadDetails.quietThreadAtom(props.selectedThreadDetailRef),
+            )?.projection.messages
+          : undefined;
+    return findLastUserMessageAnchor({
+      optimisticUserMessages,
+      visibleTurnItems,
+      projectionMessages,
+    });
+  };
+  const handleJumpToWorkingReminderMessage = () => {
+    const anchoredId = activeWorkingRequeueReminder?.anchorMessageId
+      ? MessageId.make(activeWorkingRequeueReminder.anchorMessageId)
+      : null;
+    const targetMessageId = anchoredId ?? readLastUserMessageForMailbox()?.id ?? null;
+    if (targetMessageId === null) return;
+    Keyboard.dismiss();
+    requestThreadMessageJump(selectedThreadKey, targetMessageId);
+  };
+  const canMailboxRequeue =
+    !props.draftMode && isMailboxMode && isThreadMailboxQueueable(props.selectedThread);
+  const handleMailboxRequeue = () => {
+    if (!canMailboxRequeue || props.connectionStateLabel !== "connected") return;
+    const threadRef = {
+      environmentId: props.environmentId,
+      threadId: props.selectedThread.id,
+    };
+    const shell =
+      appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef)) ??
+      props.selectedThread;
+    const threadIsWorking =
+      props.activePendingApprovals.length === 0 &&
+      (props.activeThreadBusy || isThreadWorking(shell));
+    const lastUserMessage = threadIsWorking ? readLastUserMessageForMailbox() : null;
+    const applied = deferThreadInMailbox(
+      {
+        environmentId: threadRef.environmentId,
+        id: threadRef.threadId,
+        latestRun: shell.latestRun,
+      },
+      undefined,
+      buildMailboxDeferralOptions({
+        isWorking: threadIsWorking,
+        anchorMessage: lastUserMessage,
+      }),
+    );
+    if (!applied) return;
+    Keyboard.dismiss();
+    const mailboxAdvance = planMobileMailboxAdvance(threadRef);
+    const openedNext = mailboxAdvance?.() ?? false;
+    if (!openedNext && !isSplitLayout && navigation.canGoBack()) {
+      navigation.goBack();
+    }
+  };
+  // Showing the thread counts as viewing it unless in mailbox mode, where threads stay unread until acted on.
   useAtomMount(
     threadVisitTracker(
-      showContent && !props.draftMode
+      showContent && !props.draftMode && !isMailboxMode
         ? { environmentId: props.environmentId, threadId: props.selectedThread.id }
         : null,
     ),
@@ -1638,6 +1789,13 @@ function ThreadDetailBody(
             );
           }
         : undefined;
+    const mailboxAdvance =
+      !props.draftMode && isMailboxMode && props.connectionStateLabel === "connected"
+        ? planMobileMailboxAdvance({
+            environmentId: props.environmentId,
+            threadId: props.selectedThread.id,
+          })
+        : null;
     let dismissingKeyboard = false;
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
@@ -1656,6 +1814,14 @@ function ThreadDetailBody(
     }
 
     clearUsageLimitsFor(targetThreadKey);
+    clearThreadDeferral(targetThreadKey);
+    if (mailboxAdvance !== null) {
+      const openedNext = mailboxAdvance();
+      if (!openedNext && !isSplitLayout && navigation.canGoBack()) {
+        navigation.goBack();
+      }
+      return messageId;
+    }
 
     const nextAnchorMessageId = resolveThreadFeedSubmissionAnchor({
       currentAnchorMessageId: anchorMessageId,
@@ -1883,6 +2049,8 @@ function ThreadDetailBody(
         (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : FEED_END_GAP),
     contentMaxWidth,
     historyControls: props.historyControls,
+    spawnerLink: props.spawnerLink ?? null,
+    postboxState: props.postboxState ?? null,
     contentSideInsets: deriveContentSideInsets(nativeMetrics),
     layoutVariant,
     usesAutomaticContentInsets: props.usesAutomaticContentInsets,
@@ -2120,6 +2288,12 @@ function ThreadDetailBody(
                       threadRef={props.selectedThreadDetailRef}
                       canOperateThread={props.canOperateThread}
                     />
+                    {props.draftMode ? null : (
+                      <MobileAgentCityBar
+                        environmentId={props.environmentId}
+                        threadId={props.selectedThread.id}
+                      />
+                    )}
                     {props.sideChats?.length ? (
                       <ThreadSideChatsRow
                         sideChats={props.sideChats}
@@ -2140,6 +2314,12 @@ function ThreadDetailBody(
                         onDismiss={() => props.onDismissFeedback(submission.id)}
                       />
                     ))}
+                    {activeWorkingRequeueReminder !== null ? (
+                      <MailboxWorkingReminderNotice
+                        reminder={activeWorkingRequeueReminder}
+                        onPress={handleJumpToWorkingReminderMessage}
+                      />
+                    ) : null}
                     {freshSessionAvailable ? (
                       <FreshSessionNotice threadKey={selectedThreadKey} />
                     ) : null}
@@ -2309,6 +2489,34 @@ function ThreadDetailBody(
                         }
                       />
                     </View>
+                  ) : props.otherWorkspaceGate ? (
+                    <View
+                      testID="mobile-other-workspace-composer-gate"
+                      className="self-center px-3 pt-1.5"
+                      style={{
+                        width: "100%",
+                        maxWidth: contentMaxWidth,
+                        paddingBottom: composerBottomInset + 6,
+                      }}
+                    >
+                      <View className="flex-row items-center justify-between gap-3 rounded-2xl border border-border-subtle bg-card px-3.5 py-2.5">
+                        <Text className="min-w-0 flex-1 text-xs text-foreground-muted">
+                          {gt`This thread is in another workspace.`}
+                        </Text>
+                        <View testID="mobile-activate-in-workspace-button">
+                          <Button
+                            tone="primary"
+                            size="compact"
+                            loading={props.otherWorkspaceGate.activating}
+                            disabled={
+                              !props.canOperateThread || props.otherWorkspaceGate.activating
+                            }
+                            label={gt`Activate in workspace ${{ name: props.otherWorkspaceGate.workspaceName }}`}
+                            onPress={() => props.onActivateOtherWorkspace?.()}
+                          />
+                        </View>
+                      </View>
+                    </View>
                   ) : (
                     <>
                       <ThreadComposer
@@ -2399,6 +2607,8 @@ function ThreadDetailBody(
                         onRemoveDraftImage={props.onRemoveDraftImage}
                         onStopThread={props.onStopThread}
                         onResumeQueue={props.onResumeQueue}
+                        onMailboxRequeue={canMailboxRequeue ? handleMailboxRequeue : undefined}
+                        mailboxRequeueDisabled={props.connectionStateLabel !== "connected"}
                         onSendMessage={handleSendMessage}
                         onShowUsageLimits={showUsageLimits}
                         canSwitchProvider={props.canSwitchThreadProvider}

@@ -236,6 +236,7 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Cancel", "Canceling", "Requested cancellation of", "a delegated task"],
     "task-cancel",
   ),
+  task_reparent: tool(["Move", "Moving", "Moved", "a delegated subagent"], "thread-update"),
   schedule_task: tool(["Schedule", "Scheduling", "Scheduled", "a task"], "schedule-create"),
   list_scheduled_tasks: tool(["List", "Listing", "Listed", "scheduled tasks"], "schedule-list"),
   update_scheduled_task: tool(
@@ -386,6 +387,21 @@ const T3_MCP_TOOL_DEFINITIONS = {
   ),
   t3_workflow: tool(["Use", "Using", "Used", "workflow runs"], "thread-send"),
   t3_submit_output: tool(["Submit", "Submitting", "Submitted", "the result"], "thread-send"),
+  t3_thread_compact: tool(["Compact", "Compacting", "Compacted", "a thread"], "thread-fork"),
+  t3_thread_fork_handoff: tool(
+    ["Fork with handoff", "Forking with handoff", "Forked with handoff", "a thread"],
+    "thread-fork",
+  ),
+  t3_mailbox: tool(["Use", "Using", "Used", "Agent City mailbox"], "thread-send"),
+  t3_mailbox_triage: tool(
+    ["Triage", "Triaging", "Triaged", "an Agent City mailbox message"],
+    "thread-send",
+  ),
+  t3_mailbox_receive: tool(
+    ["Check", "Checking", "Checked", "Agent City mailbox messages"],
+    "thread-read",
+  ),
+  t3_city: tool(["Manage", "Managing", "Managed", "Agent City"], "thread-create"),
   t3_queue_list: tool(["List", "Listing", "Listed", "queued messages"], "queue-list"),
   t3_queue_read: tool(["Read", "Reading", "Read", "a queued message"], "queue-read"),
   t3_queue_edit: tool(["Edit", "Editing", "Edited", "a queued message"], "queue-edit"),
@@ -467,6 +483,14 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_thread_import: tool(
     ["Import", "Importing", "Imported", "a thread from another environment"],
     "thread-create",
+  ),
+  t3_reminder_notify_agent: tool(
+    ["Notify", "Notifying", "Notified", "main thread agent"],
+    "thread-send",
+  ),
+  t3_reminder_message_human: tool(
+    ["Post", "Posting", "Posted", "reminder update to chat"],
+    "send-to-user",
   ),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),

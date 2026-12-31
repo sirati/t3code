@@ -69,6 +69,7 @@ import {
   ArrowLeftIcon,
   BotIcon,
   BugIcon,
+  Building2Icon,
   ChartNoAxesColumnIcon,
   GiftIcon,
   CheckIcon,
@@ -78,7 +79,9 @@ import {
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
+  GitForkIcon,
   MessageSquareDashedIcon,
+  Minimize2Icon,
   LinkIcon,
   MessageSquareIcon,
   PaletteIcon,
@@ -142,6 +145,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { useWorkflowEnvironmentIds } from "./workflows/useWorkflowEnvironmentIds";
+import { openAgentCityDialog } from "~/state/agentCity";
 import { useStartTriage } from "../hooks/useStartTriage";
 import { pickTriageEnvironment } from "@t3tools/client-runtime/state/triage-target";
 import { useNewProject } from "../hooks/useNewProject";
@@ -293,6 +297,7 @@ import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { openUseInAnotherApp } from "./mcp/useInAnotherAppDialogStore";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
+import { ThreadQuickSearch } from "./ThreadQuickSearch";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
 import { CommandDialogPopup, CommandFooterAction } from "./ui/command";
@@ -378,7 +383,9 @@ export function CommandPaletteDialog(props: {
           ? gt`File picker`
           : props.mode === "content"
             ? gt`Search project contents`
-            : gt`Command palette`
+            : props.mode === "threads"
+              ? gt`Search threads`
+              : gt`Command palette`
       }
       className={cn("overflow-hidden", props.mode === "content" && "h-105")}
       data-command-palette="true"
@@ -403,6 +410,8 @@ export function CommandPaletteDialog(props: {
         <ProjectFilePicker setOpen={props.setOpen} />
       ) : props.mode === "content" ? (
         <ProjectContentSearchDialog onOpenChange={props.setOpen} />
+      ) : props.mode === "threads" ? (
+        <ThreadQuickSearch key={props.session} setOpen={props.setOpen} />
       ) : (
         <OpenCommandPaletteDialog
           key={props.session}
@@ -2052,6 +2061,69 @@ function OpenCommandPaletteDialog(props: {
         await navigate({ to: "/workflows" });
       },
     });
+  }
+
+  if (currentProjectEnvironmentId !== null && currentProjectId !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:agent-city-create",
+      searchTerms: [
+        "agent city",
+        "gas town",
+        "city",
+        "multi-agent",
+        "postbox",
+        "research",
+        "planner",
+        "keep on track",
+      ],
+      title: gt`Launch Agent City`,
+      icon: <Building2Icon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        openAgentCityDialog({
+          kind: "create",
+          environmentId: currentProjectEnvironmentId,
+          projectId: currentProjectId,
+        });
+      },
+    });
+  }
+
+  if (paletteRouteTarget?.kind === "server" && activeThread !== null) {
+    const serverThreadRef = paletteRouteTarget.threadRef;
+    const serverThreadTitle = activeThread.title;
+    actionItems.push(
+      {
+        kind: "action",
+        value: "action:thread-compact-on-demand",
+        searchTerms: ["compact", "compaction", "summarize", "context", "instructions"],
+        title: gt`Compact thread on demand`,
+        icon: <Minimize2Icon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          openAgentCityDialog({
+            kind: "compact",
+            environmentId: serverThreadRef.environmentId,
+            threadId: serverThreadRef.threadId,
+            threadTitle: serverThreadTitle,
+          });
+        },
+      },
+      {
+        kind: "action",
+        value: "action:thread-fork-handoff",
+        searchTerms: ["fork", "compact", "handoff", "implementation", "planning"],
+        title: gt`Fork and compact thread`,
+        icon: <GitForkIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          openAgentCityDialog({
+            kind: "fork_handoff",
+            environmentId: serverThreadRef.environmentId,
+            threadId: serverThreadRef.threadId,
+            threadTitle: serverThreadTitle,
+          });
+        },
+      },
+    );
   }
 
   actionItems.push({

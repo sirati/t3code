@@ -8,7 +8,10 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  readAntigravityFirstStepUsage,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
@@ -173,8 +176,10 @@ const QUOTED_NOTICE = Buffer.from(
 );
 const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
-const failureOf = <A>(outcome: A | "completed") =>
-  outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
+const failureOf = <A>(outcome: A | "completed" | "in_progress") =>
+  outcome === "completed" || outcome === "in_progress"
+    ? assert.fail(`expected no ${outcome} outcome`)
+    : outcome;
 
 describe("watchAntigravityPromptOutcome", () => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>
@@ -298,6 +303,56 @@ describe("watchAntigravityPromptOutcome", () => {
           code: "RESOURCE_EXHAUSTED",
           retryable: true,
           resetAt: "1970-01-01T00:00:42.000Z",
+        }),
+      );
+      // Relay recovery markers survive both hardcoded QUOTA_EXHAUSTED messages and 429/5xx responses.
+      const relayQuotaError = errorPayload(
+        "Error 429, Message: Quota exhausted. [cliproxy-recovery:AgQuota123456789], Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com reason:QUOTA_EXHAUSTED]]",
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, relayQuotaError],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message: "You have reached your Antigravity quota for this period.",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          proxyRecoveryId: "AgQuota123456789",
+        }),
+      );
+      const relayRateLimitError = errorPayload(
+        "Error 429, Message: Every Antigravity credential of the proxy has exhausted its quota for this call. [cliproxy-recovery:AgRate1234567890], Status: RESOURCE_EXHAUSTED, Details: []",
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, relayRateLimitError],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message:
+            "Every Antigravity credential of the proxy has exhausted its quota for this call. [cliproxy-recovery:AgRate1234567890]",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          proxyRecoveryId: "AgRate1234567890",
+        }),
+      );
+      const relayUnavailableError = errorPayload(
+        "Error 503, Message: Cloud Code is unavailable. [cliproxy-recovery:AgOutage12345678], Status: UNAVAILABLE, Details: []",
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, relayUnavailableError],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message: "Cloud Code is unavailable. [cliproxy-recovery:AgOutage12345678]",
+          code: "UNAVAILABLE",
+          retryable: true,
+          proxyRecoveryId: "AgOutage12345678",
         }),
       );
       assert.deepEqual(
@@ -681,21 +736,32 @@ describe("watchAntigravityPromptOutcome", () => {
           ]),
           "completed",
         );
-        assert.isUndefined(
+        assert.equal(
           yield* runRetired([
             [USER_INPUT, 3, 0, Buffer.from("Run command")],
             [PLANNER_RESPONSE, 3, 0, toolCallPlannerPayload],
           ]),
+          "in_progress",
           "a DONE planner response that issued tool calls has not finished the turn",
         );
-        assert.isUndefined(
+        assert.equal(
           yield* runRetired([
             [USER_INPUT, 3, 0, Buffer.from("Still thinking")],
             [PLANNER_RESPONSE, 2, 0, finalPlannerPayload],
           ]),
+          "in_progress",
         );
-        assert.isUndefined(
+        assert.equal(
+          yield* runRetired([
+            [USER_INPUT, 3, 0, Buffer.from("Compacting")],
+            [TOOL, 3, 0, Buffer.from("checkpoint")],
+          ]),
+          "in_progress",
+        );
+        assert.isUndefined(yield* runRetired([]));
+        assert.equal(
           yield* runRetired([[PLANNER_RESPONSE, 3, 0, finalPlannerPayload]], true),
+          "in_progress",
           "a steered prompt's final reply counts only after agy reads the steer",
         );
         assert.equal(
@@ -738,5 +804,153 @@ describe("watchAntigravityPromptOutcome", () => {
           assert.isUndefined(yield* outcomeOf(payload));
         }
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "readAntigravityFirstStepUsage returns Step-1 cold-miss usage after prompt baseline and ignores parent and later steps",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const profileDirectory = yield* fs.makeTempDirectoryScoped({
+            prefix: "agy-step1-usage-",
+          });
+          const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+          yield* fs.makeDirectory(conversations, { recursive: true });
+
+          const varint = (value: number): number[] => {
+            const out: number[] = [];
+            let current = value;
+            do {
+              const byte = current % 128;
+              current = Math.floor(current / 128);
+              out.push(byte + (current > 0 ? 128 : 0));
+            } while (current > 0);
+            return out;
+          };
+          const protoNum = (field: number, value: number) => [
+            ...varint(field * 8),
+            ...varint(value),
+          ];
+          const protoBytes = (field: number, payload: readonly number[]) => [
+            ...varint(field * 8 + 2),
+            ...varint(payload.length),
+            ...payload,
+          ];
+          const stepUsageMeta = (uncached: number, cached: number, cacheCreation = 0) =>
+            new Uint8Array(
+              protoBytes(9, [
+                ...protoNum(2, uncached),
+                ...(cacheCreation > 0 ? protoNum(4, cacheCreation) : []),
+                ...(cached > 0 ? protoNum(5, cached) : []),
+              ]),
+            );
+
+          const sessionId = "fork-session-step1";
+          const dbPath = path.join(conversations, `${sessionId}.db`);
+          const seedDb = (fn: (db: NodeSqlite.DatabaseSync) => void) => {
+            const db = new NodeSqlite.DatabaseSync(dbPath);
+            try {
+              fn(db);
+            } finally {
+              db.close();
+            }
+          };
+
+          // Seed parent steps copied by session/fork before the fork's first prompt begins.
+          seedDb((db) => {
+            db.exec(
+              "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB, metadata BLOB)",
+            );
+            const insert = db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)");
+            insert.run(0, USER_INPUT, 3, 0, Buffer.from("Parent prompt"), null);
+            insert.run(
+              1,
+              PLANNER_RESPONSE,
+              3,
+              0,
+              Buffer.from("Parent reply"),
+              stepUsageMeta(10_000, 440_000),
+            );
+          });
+
+          const turnStart = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+
+          // Append fork Run 1: USER_INPUT, Step 1 cold miss (0/454,822), Step 2 warm self-hit (454,822/455,000).
+          seedDb((db) => {
+            const insert = db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)");
+            insert.run(2, USER_INPUT, 3, 0, Buffer.from("Fork prompt"), null);
+            insert.run(
+              3,
+              PLANNER_RESPONSE,
+              3,
+              0,
+              Buffer.from("Step 1 tool call"),
+              stepUsageMeta(454_822, 0),
+            );
+            insert.run(
+              4,
+              PLANNER_RESPONSE,
+              3,
+              0,
+              Buffer.from("Step 2 final"),
+              stepUsageMeta(178, 454_822),
+            );
+          });
+
+          const step1 = yield* readAntigravityFirstStepUsage(
+            profileDirectory,
+            sessionId,
+            turnStart,
+          );
+          assert.deepEqual(step1, {
+            inputTokens: 454_822,
+            cachedInputTokens: 0,
+          });
+
+          // Also verify gen_metadata fallback when steps lacks a metadata column.
+          const genSessionId = "fork-session-gen-meta";
+          const genDbPath = path.join(conversations, `${genSessionId}.db`);
+          const seedGenDb = (fn: (db: NodeSqlite.DatabaseSync) => void) => {
+            const db = new NodeSqlite.DatabaseSync(genDbPath);
+            try {
+              fn(db);
+            } finally {
+              db.close();
+            }
+          };
+          const genBlob = (uncached: number, cached: number) =>
+            new Uint8Array(
+              protoBytes(
+                1,
+                protoBytes(4, [
+                  ...protoNum(2, uncached),
+                  ...(cached > 0 ? protoNum(5, cached) : []),
+                ]),
+              ),
+            );
+          seedGenDb((db) => {
+            db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER)");
+            db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)");
+            db.prepare("INSERT INTO steps VALUES (?, ?)").run(0, PLANNER_RESPONSE);
+            db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(0, genBlob(5_000, 100_000));
+          });
+          const genTurnStart = yield* watchAntigravityPromptOutcome(profileDirectory, genSessionId);
+          seedGenDb((db) => {
+            db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(1, genBlob(200_000, 0));
+            db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(2, genBlob(500, 200_000));
+          });
+          const genStep1 = yield* readAntigravityFirstStepUsage(
+            profileDirectory,
+            genSessionId,
+            genTurnStart,
+          );
+          assert.deepEqual(genStep1, {
+            inputTokens: 200_000,
+            cachedInputTokens: 0,
+          });
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

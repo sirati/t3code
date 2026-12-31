@@ -186,6 +186,16 @@ const SETTINGS_SEARCH_TERMS = {
     msg({ context: "settings search keyword" })`project folders`,
     msg({ context: "settings search keyword" })`new threads`,
     msg({ context: "settings search keyword" })`last project`,
+    msg({ context: "settings search keyword" })`workspaces`,
+  ],
+  SettingsWorkspaces: [
+    msg({ context: "settings search keyword" })`workspaces`,
+    msg({ context: "settings search keyword" })`workspace`,
+    msg({ context: "settings search keyword" })`active workspace`,
+    msg({ context: "settings search keyword" })`default workspace`,
+    msg({ context: "settings search keyword" })`create workspace`,
+    msg({ context: "settings search keyword" })`switch workspace`,
+    msg({ context: "settings search keyword" })`profiles`,
   ],
   SettingsThreads: [
     msg("Auto-settle"),

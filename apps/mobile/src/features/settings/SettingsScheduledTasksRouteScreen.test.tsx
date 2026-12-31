@@ -15,6 +15,7 @@ const { Children, mocks } = vi.hoisted(() => ({
     confirm: vi.fn(),
     preventRemove: null as ((event: { data: { action: unknown } }) => void) | null,
     tasks: [] as ScheduledTask[],
+    capabilities: {} as Record<string, boolean>,
     timePicker: null as {
       value: Date;
       onValueChange: (event: unknown, selected: Date) => void;
@@ -112,7 +113,13 @@ vi.mock("../../state/entities", () => ({
     { environmentId: "target", id: "target-project", title: "Target project" },
   ],
   useServerConfigs: () => new Map(),
-  useEnvironmentServerConfig: () => null,
+  useEnvironmentServerConfig: () => ({
+    environment: {
+      platform: { os: "linux", arch: "x64" },
+      capabilities: mocks.capabilities,
+    },
+    providers: [],
+  }),
   useQuietThreadShell: () => null,
 }));
 vi.mock("./settings-environment-filter", () => ({
@@ -166,6 +173,7 @@ beforeEach(() => {
   mocks.alert.mockReset();
   mocks.confirm.mockReset();
   mocks.upsert.mockReset();
+  mocks.capabilities = {};
   mocks.timePicker = null;
   const task: ScheduledTask = {
     id: ScheduledTaskId.make("task"),
@@ -311,5 +319,49 @@ describe("scheduled task batched edits", () => {
       if (previousZone === undefined) delete process.env.TZ;
       else process.env.TZ = previousZone;
     }
+  });
+
+  it("offers Fork & rejoin when supported and normalizes to queue on webhook switch", async () => {
+    mocks.capabilities = { scheduledTaskSendMode: true, scheduledTaskForkRejoin: true };
+    const boundTask: ScheduledTask = {
+      ...mocks.tasks[0]!,
+      threadMode: "continue",
+      sendMode: "queue",
+    };
+    mocks.tasks = [boundTask];
+    act(() => {
+      startScheduledTaskEditor({
+        environmentId: EnvironmentId.make("environment"),
+        environmentLabel: "Environment",
+        draft: editDraft(boundTask),
+      });
+      root.render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <SettingsScheduledTaskEditRouteScreen />
+        </RegistryContext.Provider>,
+      );
+    });
+
+    await act(async () => {
+      button("Select Fork & rejoin").click();
+      button("Save changes").click();
+    });
+    expect(mocks.upsert).toHaveBeenLastCalledWith({
+      environmentId: "environment",
+      input: expect.objectContaining({ id: "task", sendMode: "fork_rejoin" }),
+    });
+
+    // Switching to webhook normalizes fork_rejoin back to queue and hides Fork & rejoin.
+    act(() => {
+      button("On webhook").click();
+    });
+    expect(appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current?.draft.sendMode).toBe(
+      "queue",
+    );
+    expect(
+      Array.from(container.querySelectorAll("button")).some(
+        (el) => el.textContent === "Select Fork & rejoin",
+      ),
+    ).toBe(false);
   });
 });

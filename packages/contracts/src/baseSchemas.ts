@@ -338,6 +338,10 @@ export const GuestShareId = makeEntityId("GuestShareId");
 export type GuestShareId = typeof GuestShareId.Type;
 export const GuestMessageId = makeEntityId("GuestMessageId");
 export type GuestMessageId = typeof GuestMessageId.Type;
+export const PostboxId = makeEntityId("PostboxId");
+export type PostboxId = typeof PostboxId.Type;
+export const MailboxMessageId = makeEntityId("MailboxMessageId");
+export type MailboxMessageId = typeof MailboxMessageId.Type;
 export const AuthSessionId = makeEntityId("AuthSessionId");
 export type AuthSessionId = typeof AuthSessionId.Type;
 export const RpcClientId = NonNegativeInt.pipe(Schema.brand("RpcClientId"));
@@ -402,3 +406,9 @@ export const RawEventId = makeEntityId("RawEventId");
 export type RawEventId = typeof RawEventId.Type;
 export const PlanId = makeEntityId("PlanId");
 export type PlanId = typeof PlanId.Type;
+
+/** Reserve appearance keywords so published themes cannot replace stock preferences. */
+export const EnvironmentThemeId = Schema.String.check(
+  Schema.isPattern(/^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$/),
+);
+export type EnvironmentThemeId = typeof EnvironmentThemeId.Type;

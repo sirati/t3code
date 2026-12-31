@@ -28,7 +28,7 @@ function makeTickStore<A>(read: () => A, periodMs: number): ClockStore<A> {
         const next = read();
         if (next !== value) {
           value = next;
-          for (const listener of listeners) listener();
+          for (const listener of Array.from(listeners)) listener();
         }
         // Listeners may unsubscribe (stopping the clock) or resubscribe (arming
         // a fresh timer) while notified; only continue a clock nobody re-armed.
@@ -207,7 +207,7 @@ function passDeadline(entry: DeadlineEntry) {
   clearTimeout(entry.timer);
   entry.timer = undefined;
   entry.passed = true;
-  for (const listener of entry.listeners) listener();
+  for (const listener of Array.from(entry.listeners)) listener();
 }
 
 function armDeadline(entry: DeadlineEntry, deadlineMs: number) {
@@ -259,6 +259,91 @@ export function deadlineStore(deadlineMs: number | null): DeadlineStore {
       const entry = deadlines.get(deadlineMs);
       if (entry !== undefined && !entry.passed && Date.now() >= deadlineMs) passDeadline(entry);
     },
+  };
+  return store;
+}
+
+const zeroCountdown: ClockStore<number> = {
+  subscribe: () => () => {},
+  getSnapshot: () => 0,
+};
+
+interface CountdownEntry {
+  readonly store: ClockStore<number>;
+  readonly listeners: Set<() => void>;
+  value: number;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+const countdowns = new Map<number, CountdownEntry>();
+
+function remainingSecondsUntil(deadlineMs: number): number {
+  return Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+}
+
+function scheduleCountdown(entry: CountdownEntry, deadlineMs: number) {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
+    if (entry.value !== 0) {
+      entry.value = 0;
+      for (const listener of Array.from(entry.listeners)) listener();
+    }
+    return;
+  }
+  const currentSeconds = Math.ceil(remainingMs / 1000);
+  const delayMs = Math.max(1, remainingMs - (currentSeconds - 1) * 1000);
+  entry.timer = setTimeout(
+    () => {
+      entry.timer = undefined;
+      const next = remainingSecondsUntil(deadlineMs);
+      if (next !== entry.value) {
+        entry.value = next;
+        for (const listener of Array.from(entry.listeners)) listener();
+      }
+      if (entry.listeners.size > 0 && entry.value > 0 && entry.timer === undefined) {
+        scheduleCountdown(entry, deadlineMs);
+      }
+    },
+    Math.min(delayMs, MAX_TIMEOUT_MS),
+  );
+}
+
+/**
+ * Whole seconds remaining until `deadlineMs` (rounded up), ticking once per second while
+ * subscribed and stopping its timer as soon as the countdown reaches 0.
+ */
+export function countdownSecondsStore(deadlineMs: number | null): ClockStore<number> {
+  if (deadlineMs === null || !Number.isFinite(deadlineMs)) return zeroCountdown;
+  if (remainingSecondsUntil(deadlineMs) <= 0) return zeroCountdown;
+  const existing = countdowns.get(deadlineMs);
+  if (existing !== undefined) return existing.store;
+
+  const store: ClockStore<number> = {
+    subscribe: (listener) => {
+      let entry = countdowns.get(deadlineMs);
+      if (entry === undefined) {
+        entry = {
+          store,
+          listeners: new Set(),
+          value: remainingSecondsUntil(deadlineMs),
+          timer: undefined,
+        };
+        countdowns.set(deadlineMs, entry);
+        if (entry.value > 0) scheduleCountdown(entry, deadlineMs);
+      }
+      const joined = entry;
+      joined.listeners.add(listener);
+      return () => {
+        joined.listeners.delete(listener);
+        if (joined.listeners.size > 0) return;
+        clearTimeout(joined.timer);
+        joined.timer = undefined;
+        if (countdowns.get(deadlineMs) === joined) countdowns.delete(deadlineMs);
+      };
+    },
+    getSnapshot: () => countdowns.get(deadlineMs)?.value ?? remainingSecondsUntil(deadlineMs),
   };
   return store;
 }

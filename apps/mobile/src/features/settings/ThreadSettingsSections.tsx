@@ -34,6 +34,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { planAutoSettleSettingsSync, type AutoSettleSettings } from "./autoSettleSettingsSync";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 import { useHiddenSettingsState } from "./useHiddenSettings";
+import { AgentCityLabsSection } from "../agent-city/AgentCityLabsSection";
 import { managedSettingReason, resolveMobileSettingsTargets } from "./settings-scoped-server";
 
 export function SettingsLabsRouteScreen() {
@@ -119,6 +120,7 @@ export function SettingsLabsRouteScreen() {
           setting="backgroundCompactionEnabled"
           description={m(backgroundCompactionDescription)}
         />
+        <AgentCityLabsSection />
         {connected ? null : (
           <Text className="px-2 text-sm text-foreground-muted">
             {gt`Connect an environment to try its betas.`}

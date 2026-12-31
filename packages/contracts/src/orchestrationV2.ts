@@ -56,6 +56,7 @@ import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
 import { ThreadToolOverrides } from "./agentTools.ts";
+import { T3WorkspaceProfileId } from "./workspaceProfileId.ts";
 import {
   OrchestrationSearchThreadsInput,
   OrchestrationSearchThreadsResult,
@@ -92,7 +93,7 @@ import {
 } from "./providerPolicy.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
-import { PROJECT_TRACKED_FOLDERS_MAX, ProjectIconOverride } from "./project.ts";
+import { PROJECT_TRACKED_FOLDERS_MAX } from "./project.ts";
 import {
   TurnTokenUsage,
   ToolActivitySurface,
@@ -155,6 +156,17 @@ export const OrchestrationV2DelegatedFrom = Schema.Struct({
   title: Schema.String,
 });
 export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.Type;
+
+/**
+ * The agent thread that spawned this top-level thread (via `t3_thread_launch`,
+ * `create_threads`, or promoting a subagent to top-level).
+ */
+export const OrchestrationV2ThreadSpawner = Schema.Struct({
+  threadId: ThreadId,
+  environmentId: Schema.optional(EnvironmentId),
+  title: Schema.optional(Schema.String),
+});
+export type OrchestrationV2ThreadSpawner = typeof OrchestrationV2ThreadSpawner.Type;
 
 /**
  * The thread in a linked environment whose agent sent this message here, and its title
@@ -530,10 +542,23 @@ export const OrchestrationV2ProviderCapabilities = Schema.Struct({
 });
 export type OrchestrationV2ProviderCapabilities = typeof OrchestrationV2ProviderCapabilities.Type;
 
+const CliproxyRecoveryId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{16}$/));
+
+export const OrchestrationV2UsageLimitSource = Schema.Literals([
+  "provider",
+  "cliproxy",
+  "backoff",
+  "provider_error",
+]);
+export type OrchestrationV2UsageLimitSource = typeof OrchestrationV2UsageLimitSource.Type;
+
 export const OrchestrationV2LimitRecovery = Schema.Struct({
   requestId: Schema.optional(CommandId),
   runId: RunId,
-  resetAt: IsoDateTime,
+  resetAt: Schema.NullOr(IsoDateTime),
+  proxyRecoveryId: Schema.optional(CliproxyRecoveryId),
+  source: Schema.optional(OrchestrationV2UsageLimitSource),
+  budgetBucket: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   autoResume: Schema.Boolean,
   snooze: Schema.optional(Schema.Boolean),
 });
@@ -541,7 +566,10 @@ export type OrchestrationV2LimitRecovery = typeof OrchestrationV2LimitRecovery.T
 
 export const OrchestrationV2LimitRecoveryUpdate = Schema.Struct({
   runId: RunId,
-  resetAt: IsoDateTime,
+  resetAt: Schema.NullOr(IsoDateTime),
+  proxyRecoveryId: Schema.optional(CliproxyRecoveryId),
+  source: Schema.optional(OrchestrationV2UsageLimitSource),
+  budgetBucket: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   autoResume: Schema.optional(Schema.Boolean),
   snooze: Schema.optional(Schema.Boolean),
 }).check(
@@ -599,25 +627,8 @@ export function missingWorkspacePath(message: string | null | undefined): string
     : cwd;
 }
 
-// A group is joined across environments by id. A name alone can collide on unrelated machines.
-export const ThreadGroup = Schema.Struct({
-  id: TrimmedNonEmptyString.check(Schema.isMaxLength(64), Schema.isPattern(/^[a-zA-Z0-9_-]+$/)),
-  name: TrimmedNonEmptyString.check(Schema.isMaxLength(80), Schema.isPattern(/^[^\p{Cc}]+$/u)),
-  icon: Schema.optional(ProjectIconOverride),
-});
-export type ThreadGroup = typeof ThreadGroup.Type;
-
-const iconKey = (icon: ProjectIconOverride | undefined) =>
-  icon === undefined
-    ? ""
-    : icon.kind === "emoji"
-      ? `emoji:${icon.emoji}`
-      : `${icon.kind}:${icon.kind === "lucide" ? icon.name : icon.text}:${icon.color}`;
-
-export const sameThreadGroup = (
-  a: ThreadGroup | null | undefined,
-  b: ThreadGroup | null | undefined,
-) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
+import { ThreadGroup, sameThreadGroup } from "./threadGroup.ts";
+export { ThreadGroup, sameThreadGroup };
 
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
@@ -643,6 +654,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   /** The thread whose agent launched this one as a thread of its own. Not on shells. */
   launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
+  spawnedBy: Schema.optional(OrchestrationV2ThreadSpawner),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
   movedFrom: Schema.optional(OrchestrationV2MovedFrom),
@@ -1012,6 +1024,7 @@ export const OrchestrationV2Run = Schema.Struct({
   restartContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
   usageLimitContinuationOfRunId: Schema.optional(RunId),
+  providerErrorRetryOfRunId: Schema.optional(RunId),
   delegatedTaskId: Schema.optional(NodeId),
   workStartedAt: Schema.optional(Schema.DateTimeUtc),
   restartCancelledBackgroundWork: Schema.optional(
@@ -1289,6 +1302,19 @@ export function isOrchestrationV2WorkActive(
   return status === "pending" || status === "running" || status === "waiting";
 }
 
+export const OrchestrationV2SubagentReparented = Schema.Struct({
+  role: Schema.Literals(["source_parent", "target_parent"]),
+  childThreadId: ThreadId,
+  previousParentThreadId: Schema.NullOr(ThreadId),
+  targetParentThreadId: Schema.NullOr(ThreadId),
+  previousTaskIds: Schema.Array(NodeId),
+  newTaskId: Schema.NullOr(NodeId),
+  removedNodeIds: Schema.Array(NodeId),
+  removedTurnItemIds: Schema.Array(TurnItemId),
+  updatedAt: Schema.DateTimeUtc,
+});
+export type OrchestrationV2SubagentReparented = typeof OrchestrationV2SubagentReparented.Type;
+
 export const OrchestrationV2CheckpointScope = Schema.Struct({
   id: CheckpointScopeId,
   threadId: ThreadId,
@@ -1456,6 +1482,10 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
       runtimeInstructions: Schema.optional(Schema.String),
     }),
   ),
+  /** Stable CLIProxyAPI relay instance ID bound to this native session (Antigravity `/agy/<instance>`). */
+  cliproxyRelayInstanceId: Schema.optional(TrimmedNonEmptyString),
+  /** Last known CLIProxyAPI serving account ID for soft account affinity across respawns and forks. */
+  cliproxyServingAccountId: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;
@@ -2095,6 +2125,7 @@ export const OrchestrationV2ProviderFailure = Schema.Struct({
   retryable: Schema.NullOr(Schema.Boolean),
   resetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   verificationUrl: Schema.optionalKey(GoogleAccountVerificationUrl),
+  proxyRecoveryId: Schema.optional(CliproxyRecoveryId),
 });
 export type OrchestrationV2ProviderFailure = typeof OrchestrationV2ProviderFailure.Type;
 
@@ -2718,6 +2749,11 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("subagent.reparented"),
+    payload: OrchestrationV2SubagentReparented,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
     type: Schema.Literals(["provider-session.attached", "provider-session.updated"]),
     payload: OrchestrationV2ProviderSession,
   }),
@@ -2874,6 +2910,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  spawnedBy: Schema.optional(OrchestrationV2ThreadSpawner),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
   movedFrom: Schema.optional(OrchestrationV2MovedFrom),
@@ -2901,6 +2938,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   lastErrorClass: Schema.optional(Schema.NullOr(OrchestrationV2ProviderFailureClass)),
   lastErrorCode: Schema.optional(Schema.NullOr(Schema.String)),
   usageLimitResetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  proxyRecoveryId: Schema.optional(Schema.NullOr(CliproxyRecoveryId)),
   pendingRuntimeRequest: Schema.NullOr(OrchestrationV2PendingRuntimeRequestSummary),
   /** Guest messages waiting for the owner to send or dismiss. Absent from older servers. */
   pendingGuestMessageCount: Schema.optional(NonNegativeInt),
@@ -2988,6 +3026,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   historyOrigin: OrchestrationV2ThreadShell.fields.historyOrigin,
   linkOrigin: OrchestrationV2ThreadShell.fields.linkOrigin,
   delegatedFrom: OrchestrationV2ThreadShell.fields.delegatedFrom,
+  spawnedBy: OrchestrationV2ThreadShell.fields.spawnedBy,
   workflowRun: OrchestrationV2ThreadShell.fields.workflowRun,
   handoff: OrchestrationV2ThreadShell.fields.handoff,
   movedFrom: OrchestrationV2ThreadShell.fields.movedFrom,
@@ -3009,6 +3048,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   lastErrorClass: OrchestrationV2ThreadShell.fields.lastErrorClass,
   lastErrorCode: OrchestrationV2ThreadShell.fields.lastErrorCode,
   usageLimitResetAt: OrchestrationV2ThreadShell.fields.usageLimitResetAt,
+  proxyRecoveryId: OrchestrationV2ThreadShell.fields.proxyRecoveryId,
   pendingRuntimeRequest: Schema.optionalKey(
     OrchestrationV2ThreadShell.fields.pendingRuntimeRequest,
   ),
@@ -3339,6 +3379,15 @@ export const OrchestrationV2SubagentJson = OrchestrationV2Subagent.mapFields((fi
 }));
 export type OrchestrationV2SubagentJson = typeof OrchestrationV2SubagentJson.Type;
 
+export const OrchestrationV2SubagentReparentedJson = OrchestrationV2SubagentReparented.mapFields(
+  (fields) => ({
+    ...fields,
+    updatedAt: Schema.DateTimeUtcFromString,
+  }),
+);
+export type OrchestrationV2SubagentReparentedJson =
+  typeof OrchestrationV2SubagentReparentedJson.Type;
+
 export const OrchestrationV2CheckpointScopeJson = OrchestrationV2CheckpointScope.mapFields(
   (fields) => ({
     ...fields,
@@ -3632,6 +3681,11 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("subagent.reparented"),
+    payload: OrchestrationV2SubagentReparentedJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literals(["provider-session.attached", "provider-session.updated"]),
     payload: OrchestrationV2ProviderSessionJson,
   }),
@@ -3719,6 +3773,7 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.create"),
     ...OrchestrationV2CreationFields,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     commandId: CommandId,
     threadId: ThreadId,
     projectId: ProjectId,
@@ -3744,8 +3799,17 @@ export const OrchestrationV2Command = Schema.Union([
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a thread another thread's agent launched. */
     launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
+    /** Only the server sets this, for an agent-spawned top-level thread. */
+    spawnedBy: Schema.optional(OrchestrationV2ThreadSpawner),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+    /** Only the server sets this, to attach a server-managed worker thread under a parent's subagent tree. */
+    subagentParent: Schema.optional(
+      Schema.Struct({
+        parentThreadId: ThreadId,
+        rootThreadId: ThreadId,
+      }),
+    ),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -3779,6 +3843,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.close"),
@@ -3797,6 +3862,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.unarchive"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.delete"),
@@ -3809,6 +3875,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.settle"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     expectedLatestRunId: Schema.optional(RunId),
     settledAt: Schema.optional(Schema.DateTimeUtc),
   }),
@@ -3824,6 +3891,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.unsettle"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     reason: Schema.Literal("user"),
     // Undo of a settle restores the Active anchor it cleared instead of moving the thread to the top.
     restoreUnsettledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
@@ -3850,12 +3918,14 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.pin"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     orderKey: Schema.optional(TrimmedNonEmptyString),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unpin"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.tag.set"),
@@ -3869,6 +3939,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.group.set"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     group: Schema.NullOr(ThreadGroup),
     expectedGroup: Schema.optional(Schema.NullOr(ThreadGroup)),
   }),
@@ -3900,6 +3971,7 @@ export const OrchestrationV2Command = Schema.Union([
     // Older servers ignore both fields and only move the read watermark.
     opened: Schema.optional(Schema.Boolean),
     searchQuery: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.mark-unread"),
@@ -4043,6 +4115,7 @@ export const OrchestrationV2Command = Schema.Union([
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     ...OrchestrationV2CreationFields,
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     senderThreadId: Schema.optional(ThreadId),
@@ -4063,10 +4136,14 @@ export const OrchestrationV2Command = Schema.Union([
     sourcePlanRef: Schema.optional(Schema.Struct({ threadId: ThreadId, planId: PlanId })),
     restartContinuationOfRunId: Schema.optional(RunId),
     usageLimitContinuationOfRunId: Schema.optional(RunId),
+    providerErrorRetryOfRunId: Schema.optional(RunId),
     manualContinuationOfRunId: Schema.optional(RunId),
     steerFollowUpOfRunId: Schema.optional(RunId),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
+    providerErrorRecoveryRequestId: Schema.optional(CommandId),
+    proxyRecoveryAvailableId: Schema.optional(CliproxyRecoveryId),
+    proxyRouteAvailable: Schema.optional(Schema.Boolean),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
     delegatedCompletion: Schema.optional(
@@ -4212,12 +4289,14 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.fork"),
     ...OrchestrationV2CreationFields,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     commandId: CommandId,
     sourceThreadId: ThreadId,
     targetThreadId: ThreadId,
     sourcePoint: OrchestrationV2ThreadForkSourcePoint,
     title: Schema.optional(TrimmedNonEmptyString),
     sideChat: Schema.optional(Schema.Boolean),
+    asSubagent: Schema.optional(Schema.Boolean),
     createdAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({
@@ -4708,6 +4787,7 @@ export type OrchestrationV2ArchivedShellSnapshot = typeof OrchestrationV2Archive
 export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   commandId: CommandId,
   creationSource: Schema.optional(OrchestrationV2CreationSource),
+  workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   threadId: Schema.optional(ThreadId),
   reuseExistingThread: Schema.optional(Schema.Boolean),
   projectId: ProjectId,
@@ -4896,6 +4976,8 @@ export const OrchestrationV2GetOlderSettledThreadsInput = Schema.Struct({
   before: OrchestrationV2OlderSettledCursor,
   /** Every project when absent. */
   projectIds: Schema.optionalKey(Schema.Array(ProjectId)),
+  /** Every workspace when absent or `"everything"`. */
+  workspaceId: Schema.optionalKey(T3WorkspaceProfileId),
   /** 0 reads only the counts. */
   limit: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 50 })),
   compactShell: Schema.optionalKey(Schema.Boolean),

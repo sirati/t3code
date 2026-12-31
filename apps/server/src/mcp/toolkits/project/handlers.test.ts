@@ -14,6 +14,7 @@ import {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2DomainEvent,
+  OrchestrationV2LinkedSender,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -57,6 +58,7 @@ const clientLaunchHarness = (input: {
   readonly runtimeModeCeiling: RuntimeMode;
   readonly pullRequests?: boolean;
   readonly linked?: boolean;
+  readonly senderThread?: OrchestrationV2LinkedSender;
   readonly defaultRuntimeMode?: RuntimeMode;
   readonly defaultThreadEnvMode?: "local" | "worktree";
   readonly fallbackModel?: ModelSelection;
@@ -325,6 +327,7 @@ const clientLaunchHarness = (input: {
               label: "Claude Code",
               access: input.runtimeModeCeiling,
               ...(input.linked ? { linked: true } : {}),
+              ...(input.senderThread === undefined ? {} : { senderThread: input.senderThread }),
               hostedAppUrl: input.hostedAppUrl,
             }
           : undefined,
@@ -1470,4 +1473,86 @@ it.live("notifyOnCompletion wakes the caller after a restart resumes the launche
       expect(Option.isSome(woken), "the caller hears that the resumed run ended").toBe(true);
     }).pipe(Effect.provide(makeServer(true)));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("t3_thread_launch records spawnedBy and callerThreadId for local caller threads", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const callerId = ThreadId.make("thread:spawn-caller");
+      const launched: ThreadLaunch.ThreadLaunchInput[] = [];
+      const { projectId, call } = yield* clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        callerThread: {
+          ...liveThreadShell(callerId),
+          projectId: ProjectId.make("project:client-target"),
+        },
+        launched,
+      });
+
+      const result = yield* call("t3_thread_launch", {
+        projectId,
+        title: "Empty spawned thread",
+      });
+
+      expect(result.at(-1)?.result).toMatchObject({ projectId });
+      expect(launched).toHaveLength(1);
+      expect(launched[0]?.callerThreadId).toBe(callerId);
+      expect(launched[0]?.spawnedBy).toEqual({
+        threadId: callerId,
+        title: liveThreadShell(callerId).title,
+      });
+      expect(launched[0]?.initialMessage).toBeUndefined();
+    }),
+  ),
+);
+
+it.effect(
+  "t3_thread_launch records spawnedBy for linked senders and omits it for delegatedFrom and workflowRun",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteEnv = EnvironmentId.make("env:laptop");
+        const senderThread = {
+          environmentId: remoteEnv,
+          threadId: ThreadId.make("thread:remote-boss"),
+          title: "Remote boss",
+        };
+        const launched: ThreadLaunch.ThreadLaunchInput[] = [];
+        const { projectId, call } = yield* clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          linked: true,
+          senderThread,
+          launched,
+        });
+
+        yield* call("t3_thread_launch", {
+          projectId,
+          title: "Top-level from linked agent",
+        });
+        yield* call("t3_thread_launch", {
+          projectId,
+          title: "Remote delegated child",
+          delegatedFrom: senderThread,
+        });
+        yield* call("t3_thread_launch", {
+          projectId,
+          title: "Workflow step child",
+          workflowRun: {
+            environmentId: remoteEnv,
+            runId: "run:wf-1",
+            workflow: "deploy",
+            step: "verify",
+          },
+        });
+
+        expect(launched).toHaveLength(3);
+        expect(launched[0]?.spawnedBy).toEqual({
+          threadId: senderThread.threadId,
+          environmentId: senderThread.environmentId,
+          title: senderThread.title,
+        });
+        expect(launched[1]?.spawnedBy).toBeUndefined();
+        expect(launched[2]?.spawnedBy).toBeUndefined();
+      }),
+    ),
 );

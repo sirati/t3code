@@ -1,6 +1,6 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
-import { RunId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { RESUME_AFTER_FORK_PROMPT } from "@t3tools/contracts/forkCacheMonitor";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -30,6 +30,15 @@ vi.mock(import("../../state/entities"), async (importOriginal) => ({
     target === null || target.environmentId === "environment:linked"
       ? null
       : { title: "Release lead" }) as never,
+  useQuietThreadShellSelector: ((
+    target: { readonly environmentId: string } | null,
+    selector: (shell: { readonly title: string } | null) => unknown,
+  ) =>
+    selector(
+      target === null || target.environmentId !== "environment:test"
+        ? null
+        : { title: "Release lead" },
+    )) as never,
 }));
 
 vi.mock(import("../../state/environments"), async (importOriginal) => ({
@@ -313,4 +322,81 @@ it("renders a queued fork continue run as a compact non-editable system label", 
   await expect.element(page.getByText("Continuing after fork")).toBeVisible();
   expect(document.querySelector('[data-fork-disruption-queued="continue"]')).not.toBeNull();
   await expect.element(page.getByRole("button", { name: "Edit queued message" })).toBeDisabled();
+});
+
+it("opens the sender agent's thread when clicking the sender name on a queued message", async () => {
+  setup();
+  const onOpenThread = vi.fn();
+  const localSenderId = ThreadId.make("thread:sender-local");
+  const linkedSenderId = ThreadId.make("thread:sender-linked");
+  const linkedEnvId = EnvironmentId.make("environment:linked");
+  const now = DateTime.makeUnsafe("2026-12-24T07:00:00.000Z");
+  state.workflow = {
+    activeRun: { id: "run:active" },
+    canPromoteToSteer: true,
+    queuedRuns: [
+      {
+        run: { id: RunId.make("run:agent-local"), userMessageId: "message:agent-local" },
+        text: "Local worker finished",
+        attachments: [],
+        stopBlocksPromotion: false,
+        message: {
+          id: "message:agent-local",
+          role: "user",
+          text: "Local worker finished",
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: localSenderId,
+          createdAt: now,
+        },
+      },
+      {
+        run: { id: RunId.make("run:agent-linked"), userMessageId: "message:agent-linked" },
+        text: "Remote worker finished",
+        attachments: [],
+        stopBlocksPromotion: false,
+        message: {
+          id: "message:agent-linked",
+          role: "user",
+          text: "Remote worker finished",
+          createdBy: "agent",
+          creationSource: "mcp",
+          linkedSender: {
+            environmentId: linkedEnvId,
+            threadId: linkedSenderId,
+            title: "Build runner",
+          },
+          createdAt: now,
+        },
+      },
+      {
+        run: {
+          id: RunId.make("run:agent-orphan"),
+          userMessageId: "message:agent-orphan",
+        },
+        text: "Orphan worker finished",
+        attachments: [],
+        stopBlocksPromotion: false,
+        message: {
+          id: "message:agent-orphan",
+          role: "user",
+          text: "Orphan worker finished",
+          createdBy: "agent",
+          creationSource: "mcp",
+          createdAt: now,
+        },
+      },
+    ],
+  };
+  await using _screen = await renderQueue({ onOpenThread });
+
+  await page.getByRole("button", { name: "Release lead", exact: true }).click();
+  expect(onOpenThread).toHaveBeenCalledWith(localSenderId, "environment:test");
+
+  await page.getByRole("button", { name: "Build runner", exact: true }).click();
+  expect(onOpenThread).toHaveBeenCalledWith(linkedSenderId, linkedEnvId);
+
+  await expect
+    .element(page.getByRole("button", { name: "Agent", exact: true }))
+    .not.toBeInTheDocument();
 });

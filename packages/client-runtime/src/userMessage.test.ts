@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { GuestMessageId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, GuestMessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
 import {
   RESUME_AFTER_FORK_PROMPT,
@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/forkCacheMonitor";
 
 import {
+  canOpenInterAgentSender,
   deriveForkDisruptionTimelineState,
   forkDisruptionQueuedLabelKey,
   forkDisruptionTimelineLabelKey,
@@ -15,6 +16,7 @@ import {
   isForkYieldMessage,
   isMemoryRecycleContinueMessage,
   isMemoryRecycleYieldMessage,
+  resolveInterAgentSenderTarget,
   resolveUserMessageFileCards,
   resolveUserMessageGrouping,
   resolveUserMessagePresentation,
@@ -502,5 +504,36 @@ describe("fork disruption detection and timeline melting", () => {
     expect(forkDisruptionQueuedLabelKey("continue", "memory-recycle")).toBe(
       "Continuing after harness recycle",
     );
+  });
+});
+
+describe("resolveInterAgentSenderTarget", () => {
+  const localEnv = EnvironmentId.make("env:local");
+  const linkedEnv = EnvironmentId.make("env:linked");
+  const senderThread = ThreadId.make("thread:sender");
+
+  it("resolves same-environment and linked-environment senders and gates linked reachability", () => {
+    const local = resolveInterAgentSenderTarget(localEnv, { senderThreadId: senderThread });
+    expect(local).toEqual({
+      ref: { environmentId: localEnv, threadId: senderThread },
+      linked: false,
+      fallbackTitle: undefined,
+    });
+    expect(canOpenInterAgentSender(local, false)).toBe(true);
+
+    const linked = resolveInterAgentSenderTarget(localEnv, {
+      linkedSender: { environmentId: linkedEnv, threadId: senderThread, title: "  Release lead  " },
+    });
+    expect(linked).toEqual({
+      ref: { environmentId: linkedEnv, threadId: senderThread },
+      linked: true,
+      fallbackTitle: "Release lead",
+    });
+    expect(canOpenInterAgentSender(linked, false)).toBe(false);
+    expect(canOpenInterAgentSender(linked, true)).toBe(true);
+
+    const missing = resolveInterAgentSenderTarget(localEnv, {});
+    expect(missing).toBeNull();
+    expect(canOpenInterAgentSender(missing, true)).toBe(false);
   });
 });

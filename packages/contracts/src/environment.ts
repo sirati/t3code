@@ -41,6 +41,8 @@ export const WORKSPACE_PROFILES_CAPABILITY = "workspaceProfiles";
 export const POSTBOX_UI_CAPABILITY = "postboxUi";
 /** Client supports the `"fork_rejoin"` scheduled task delivery mode; older clients receive `"auto"`. */
 export const SCHEDULED_TASK_FORK_REJOIN_CAPABILITY = "scheduledTaskForkRejoin";
+/** Client renders clickable inter-agent sender links directly in the folded message header. */
+export const CLICKABLE_AGENT_SENDER_CAPABILITY = "clickableAgentSender";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",

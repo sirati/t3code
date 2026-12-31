@@ -72,6 +72,11 @@ import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as PostboxVanillaProjection from "../agentCity/PostboxVanillaProjection.ts";
 import { loadPostboxBaseThreadsMap } from "../workspaceProfiles/vanillaWsProjection.ts";
 import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
+import {
+  decorateHistoryPageForVanillaAgentSenderIfNeeded,
+  decorateProjectionForVanillaAgentSenderIfNeeded,
+  requestDeclaresClickableAgentSender,
+} from "./VanillaAgentSenderWire.ts";
 
 const isInvalidThreadHistoryCursorError = Schema.is(InvalidThreadHistoryCursorError);
 
@@ -227,18 +232,35 @@ export const layer = HttpApiBuilder.group(
       });
     });
 
+    const projectSnapshotForWire = Effect.fn("http.orchestration.projectSnapshotForWire")(
+      function* <
+        T extends { readonly projection: Parameters<typeof projectThreadProjectionForWire>[0] },
+      >(snapshot: T, decorateVanillaAgentSender: boolean) {
+        const projection = yield* decorateProjectionForVanillaAgentSenderIfNeeded(
+          snapshot.projection,
+          {
+            enabled: decorateVanillaAgentSender,
+            hostEnvironmentId: yield* environment.getEnvironmentId,
+            getThreadShell: threadManagement.getThreadShell,
+          },
+        );
+        return {
+          ...snapshot,
+          projection: projectThreadProjectionForWire(projection),
+        };
+      },
+    );
+
     const loadThreadSnapshot = Effect.fn("http.orchestration.loadThreadSnapshot")(function* (
       threadId: Parameters<typeof threadManagement.getThreadSnapshot>[0],
       failureReason:
         | "orchestration_thread_snapshot_failed"
         | "orchestration_thread_bounded_snapshot_failed"
         | "orchestration_thread_history_failed",
+      decorateVanillaAgentSender = false,
     ) {
       return yield* threadManagement.getThreadSnapshot(threadId).pipe(
-        Effect.map((snapshot) => ({
-          ...snapshot,
-          projection: projectThreadProjectionForWire(snapshot.projection),
-        })),
+        Effect.flatMap((snapshot) => projectSnapshotForWire(snapshot, decorateVanillaAgentSender)),
         Effect.catch(
           Effect.fnUntraced(function* (error) {
             if (isThreadNotFound(error)) {
@@ -262,6 +284,7 @@ export const layer = HttpApiBuilder.group(
         deferWork: boolean | DeferredWorkMode = false,
         pruneOffWindowMessages = false,
         detachPrompt = false,
+        decorateVanillaAgentSender = false,
       ) {
         return yield* threadManagement
           .getThreadSnapshotWindow(threadId, {
@@ -277,10 +300,9 @@ export const layer = HttpApiBuilder.group(
             ...(anchorThreadId === undefined ? {} : { anchorThreadId }),
           })
           .pipe(
-            Effect.map((snapshot) => ({
-              ...snapshot,
-              projection: projectThreadProjectionForWire(snapshot.projection),
-            })),
+            Effect.flatMap((snapshot) =>
+              projectSnapshotForWire(snapshot, decorateVanillaAgentSender),
+            ),
             Effect.catch(
               Effect.fnUntraced(function* (error) {
                 if (isThreadNotFound(error)) {
@@ -484,9 +506,14 @@ export const layer = HttpApiBuilder.group(
             args.request.headers,
           );
           const baseThreads = !postboxUi ? yield* loadPostboxBaseThreads() : undefined;
+          const decorateVanillaAgentSender = !requestDeclaresClickableAgentSender({
+            url: args.request.url,
+            headers: args.request.headers,
+          });
           const body = yield* loadThreadSnapshot(
             args.params.threadId,
             "orchestration_thread_snapshot_failed",
+            decorateVanillaAgentSender,
           ).pipe(
             Effect.flatMap((snapshot) =>
               encodeThreadSnapshotBody({
@@ -558,6 +585,10 @@ export const layer = HttpApiBuilder.group(
             args.request.headers,
           );
           const baseThreads = !postboxUi ? yield* loadPostboxBaseThreads() : undefined;
+          const decorateVanillaAgentSender = !requestDeclaresClickableAgentSender({
+            url: args.request.url,
+            headers: args.request.headers,
+          });
           const snapshot = yield* loadThreadSnapshotWindow(
             args.params.threadId,
             undefined,
@@ -565,6 +596,7 @@ export const layer = HttpApiBuilder.group(
             deferWork ? (args.query.deferTurns === "1" ? "turn" : true) : false,
             pruneOffWindowMessages,
             args.query.historyGap === "1",
+            decorateVanillaAgentSender,
           ).pipe(traceLocalHandlerWork);
           const bounded = buildBoundedThreadProjection({
             projection: postboxUi
@@ -636,6 +668,10 @@ export const layer = HttpApiBuilder.group(
           const conversationOnly = args.query.view === "conversation";
           const deferTurns =
             !conversationOnly && args.query.deferWork === "1" && args.query.deferTurns === "1";
+          const decorateVanillaAgentSender = !requestDeclaresClickableAgentSender({
+            url: args.request.url,
+            headers: args.request.headers,
+          });
           return yield* threadManagement
             .getThreadHistoryPage(
               args.params.threadId,
@@ -656,15 +692,26 @@ export const layer = HttpApiBuilder.group(
               args.query.throughStart === "1",
             )
             .pipe(
-              Effect.map((page) => {
-                const compacted =
-                  args.query.compactItemBodies === "1" ? compactHistoryPageForWire(page) : page;
-                const deduped =
-                  args.query.dedupeBodies === "1" ? dedupeHistoryPageBodies(compacted) : compacted;
-                return args.query.compactIds === "1"
-                  ? { ...deduped, idTable: true as const }
-                  : deduped;
-              }),
+              Effect.flatMap((page) =>
+                Effect.gen(function* () {
+                  const decorated = yield* decorateHistoryPageForVanillaAgentSenderIfNeeded(page, {
+                    enabled: decorateVanillaAgentSender,
+                    hostEnvironmentId: yield* environment.getEnvironmentId,
+                    getThreadShell: threadManagement.getThreadShell,
+                  });
+                  const compacted =
+                    args.query.compactItemBodies === "1"
+                      ? compactHistoryPageForWire(decorated)
+                      : decorated;
+                  const deduped =
+                    args.query.dedupeBodies === "1"
+                      ? dedupeHistoryPageBodies(compacted)
+                      : compacted;
+                  return args.query.compactIds === "1"
+                    ? { ...deduped, idTable: true as const }
+                    : deduped;
+                }),
+              ),
               traceLocalHandlerWork,
               Effect.catch(
                 Effect.fnUntraced(function* (cause) {

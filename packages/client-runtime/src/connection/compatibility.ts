@@ -1,6 +1,7 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import {
+  CLICKABLE_AGENT_SENDER_CAPABILITY,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   POSTBOX_UI_CAPABILITY,
@@ -61,6 +62,7 @@ export function appendOrchestrationProtocol(socketUrl: string): string {
       WORKSPACE_PROFILES_CAPABILITY,
       POSTBOX_UI_CAPABILITY,
       SCHEDULED_TASK_FORK_REJOIN_CAPABILITY,
+      CLICKABLE_AGENT_SENDER_CAPABILITY,
     ].join(","),
   );
   return url.toString();

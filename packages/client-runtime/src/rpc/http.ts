@@ -2,6 +2,7 @@ import { MarkedText, markedTextEnglish, translatableMessage } from "../errors/tr
 import { msg, type Msg } from "gt-i18n";
 import type { EnvironmentScopeRequiredError } from "@t3tools/contracts/environmentConnectHttp";
 import {
+  CLICKABLE_AGENT_SENDER_CAPABILITY,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   POSTBOX_UI_CAPABILITY,
   PROVIDER_ERROR_RECOVERY_CAPABILITY,
@@ -150,6 +151,7 @@ const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
   WORKSPACE_PROFILES_CAPABILITY,
   POSTBOX_UI_CAPABILITY,
   SCHEDULED_TASK_FORK_REJOIN_CAPABILITY,
+  CLICKABLE_AGENT_SENDER_CAPABILITY,
 ].join(",");
 
 /** The URL an orchestration request sends, for signing; other URLs are returned as is. */
@@ -158,7 +160,7 @@ export const withProxyLimitRecoveryCapability = (url: string): string =>
     ? `${url}${url.includes("?") ? "&" : "?"}${CLIENT_CAPABILITIES_QUERY_PARAM}=${HTTP_ORCHESTRATION_CLIENT_CAPABILITIES}`
     : url;
 
-const declareProxyLimitRecovery = HttpClient.mapRequest((request) =>
+const declareOrchestrationClientCapabilities = HttpClient.mapRequest((request) =>
   isOrchestrationRequest(request.url)
     ? HttpClientRequest.appendUrlParam(
         request,
@@ -171,7 +173,7 @@ const declareProxyLimitRecovery = HttpClient.mapRequest((request) =>
 export const makeEnvironmentHttpApiClient = (httpBaseUrl: string) =>
   HttpApiClient.make(EnvironmentHttpApi, {
     baseUrl: remoteApiBaseUrl(httpBaseUrl),
-    transformClient: declareProxyLimitRecovery,
+    transformClient: declareOrchestrationClientCapabilities,
   });
 
 type EnvironmentHttpApiGroup = keyof typeof EnvironmentHttpApi.groups;
@@ -182,7 +184,7 @@ const buildGroupClient = <Group extends EnvironmentHttpApiGroup>(
   baseUrl: string,
 ) =>
   HttpApiClient.group(EnvironmentHttpApi, {
-    httpClient: declareProxyLimitRecovery(httpClient),
+    httpClient: declareOrchestrationClientCapabilities(httpClient),
     group,
     baseUrl,
   });

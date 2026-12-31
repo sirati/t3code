@@ -1,4 +1,4 @@
-import { ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
+import { type EnvironmentId, ScheduledTaskId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment, ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import type {
   ComposerContextRecord,
@@ -11,13 +11,16 @@ import {
   RESUME_AFTER_FORK_PROMPT,
   YIELD_TO_FORK_PROMPT,
 } from "@t3tools/contracts/forkCacheMonitor";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2IdleCompaction,
+  OrchestrationV2LinkedSender,
   OrchestrationV2TurnItem,
   OrchestrationV2UserMessageInputIntent,
 } from "@t3tools/contracts/orchestrationV2";
+import { scopeThreadRef } from "./environment/scoped.ts";
 import {
   collectComposerContextReferences,
   isAttachmentOnlyBootstrapPrompt,
@@ -479,4 +482,47 @@ export function resolveUserMessageGrouping(
     groupedWithNext: isOwnMessage(message) && isOwnMessage(next),
     continuesSteer: groupedWithPrevious && isSteer(message) && isSteer(previous),
   };
+}
+
+export interface InterAgentSenderTarget {
+  readonly ref: ScopedThreadRef;
+  readonly linked: boolean;
+  readonly fallbackTitle: string | undefined;
+}
+
+/** Resolves the thread that sent an inter-agent message, in this environment or a linked one. */
+export function resolveInterAgentSenderTarget(
+  environmentId: EnvironmentId,
+  message:
+    | {
+        readonly senderThreadId?: ThreadId | undefined;
+        readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
+      }
+    | null
+    | undefined,
+): InterAgentSenderTarget | null {
+  if (message == null) return null;
+  if (message.linkedSender !== undefined) {
+    return {
+      ref: scopeThreadRef(message.linkedSender.environmentId, message.linkedSender.threadId),
+      linked: true,
+      fallbackTitle: message.linkedSender.title.trim() || undefined,
+    };
+  }
+  if (message.senderThreadId !== undefined) {
+    return {
+      ref: scopeThreadRef(environmentId, message.senderThreadId),
+      linked: false,
+      fallbackTitle: undefined,
+    };
+  }
+  return null;
+}
+
+/** A same-environment sender always opens; a linked sender opens only when this client reaches it. */
+export function canOpenInterAgentSender(
+  sender: InterAgentSenderTarget | null,
+  hasLinkedEnvironment: boolean,
+): sender is InterAgentSenderTarget {
+  return sender !== null && (!sender.linked || hasLinkedEnvironment);
 }

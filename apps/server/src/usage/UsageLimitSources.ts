@@ -14,7 +14,11 @@ import {
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
-import { hubRoutes, windowLimitsModel } from "@t3tools/shared/usageLimits";
+import {
+  antigravityWindowLimitsModel,
+  hubRoutes,
+  windowLimitsModel,
+} from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -72,6 +76,7 @@ export class UsageLimitSources extends Context.Service<
     readonly current: Effect.Effect<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly streamChanges: Stream.Stream<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly refresh: Effect.Effect<void>;
+    readonly refreshFresh: Effect.Effect<void>;
     readonly consumeResetCredit: (
       input: UsageLimitSourceConsumeResetCreditInput,
     ) => Effect.Effect<ProviderConsumeResetCreditResult, UsageLimitSourceError>;
@@ -197,6 +202,7 @@ export const make = Effect.gen(function* () {
   const readSource = Effect.fn("UsageLimitSources.readSource")(function* (
     id: UsageLimitSourceId,
     config: UsageLimitSourceConfig,
+    freshAntigravity = false,
   ) {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const url = URL.parse(config.url);
@@ -253,7 +259,7 @@ export const make = Effect.gen(function* () {
       return { ...base, accounts: [], error: missingManagementKey(config) };
     }
     const accounts = yield* api
-      .readAccounts({ url: config.url, managementKey })
+      .readAccounts({ url: config.url, managementKey, freshAntigravity })
       .pipe(Effect.result);
     if (accounts._tag === "Failure") {
       yield* Effect.logDebug("usage limit source read failed", { id, cause: accounts.failure });
@@ -279,7 +285,7 @@ export const make = Effect.gen(function* () {
   // Serialize refreshes so slow old-settings reads cannot resurrect removed sources after newer refreshes.
   const refreshLock = yield* Semaphore.make(1);
   const refreshSources = Effect.fn("UsageLimitSources.refresh")(
-    function* (automatic: boolean) {
+    function* (options: { readonly automatic: boolean; readonly freshAntigravity: boolean }) {
       const settings = yield* settingsService.getSettings.pipe(
         Effect.orElseSucceed((): ServerSettings | null => null),
       );
@@ -292,12 +298,12 @@ export const make = Effect.gen(function* () {
         entries,
         ([id, config]) => {
           const last =
-            automatic && config.kind === "cliproxy"
+            options.automatic && config.kind === "cliproxy"
               ? previous.find((source) => source.id === id)
               : undefined;
           return last && now - Date.parse(last.checkedAt) < HUB_AUTOMATIC_READ_INTERVAL_MS
             ? Effect.succeed(last)
-            : readSource(id as UsageLimitSourceId, config);
+            : readSource(id as UsageLimitSourceId, config, options.freshAntigravity);
         },
         { concurrency: "unbounded" },
       );
@@ -306,8 +312,9 @@ export const make = Effect.gen(function* () {
     refreshLock.withPermits(1),
     Effect.ignoreCause({ log: true }),
   );
-  const refresh = refreshSources(false);
-  const automaticRefresh = refreshSources(true);
+  const refresh = refreshSources({ automatic: false, freshAntigravity: false });
+  const automaticRefresh = refreshSources({ automatic: true, freshAntigravity: false });
+  const refreshFresh = refreshSources({ automatic: false, freshAntigravity: true });
 
   // Shares the refresh lock so a stale in-flight read cannot overwrite a redemption.
   const consumeResetCredit = Effect.fn("UsageLimitSources.consumeResetCredit")(function* (
@@ -407,6 +414,7 @@ export const make = Effect.gen(function* () {
     current: Ref.get(stateRef),
     consumeResetCredit,
     refresh,
+    refreshFresh,
     get streamChanges() {
       return Stream.unwrap(
         Effect.gen(function* () {
@@ -438,7 +446,10 @@ export function hubPoolResetAt(
     // An unread account may be the one still blocked, so its refill is unknown.
     if (account.usageLimits.unavailable) return null;
     const spent = account.usageLimits.windows.filter(
-      (window) => window.usedPercent >= 100 && windowLimitsModel(window, model),
+      (window) =>
+        window.usedPercent >= 100 &&
+        windowLimitsModel(window, model) &&
+        (account.driver !== "antigravity" || antigravityWindowLimitsModel(window, model)),
     );
     if (spent.length === 0) return null;
     const resets = spent.map((window) => Date.parse(window.resetsAt ?? ""));

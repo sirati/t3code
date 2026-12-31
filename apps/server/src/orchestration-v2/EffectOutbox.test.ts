@@ -1354,4 +1354,112 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
         yield* outbox.succeed({ effectId: reclaimed.id, workerId: "recovery-worker" });
       }),
   );
+
+  it.effect(
+    "preserves pending turn starts and restarts for kept threads while cancelling stale running leases",
+    () =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const keptPendingThread = ThreadId.make("thread:kept-pending-start");
+        const keptRestartThread = ThreadId.make("thread:kept-pending-restart");
+        const keptRunningThread = ThreadId.make("thread:kept-running-start");
+        const unkeptThread = ThreadId.make("thread:unkept-pending-start");
+        const handoffThread = ThreadId.make("thread:kept-handoff-detach");
+        const plainDetachThread = ThreadId.make("thread:kept-plain-detach");
+        const pendingRunId = RunId.make("run:kept-pending-start");
+        const restartRunId = RunId.make("run:kept-pending-restart");
+        const runningRunId = RunId.make("run:kept-running-start");
+        const unkeptRunId = RunId.make("run:unkept-pending-start");
+        const handoffRunId = RunId.make("run:kept-handoff-detach");
+
+        yield* outbox.enqueue([
+          {
+            id: "effect:kept-running-start",
+            commandId: CommandId.make("command:kept-running-start"),
+            threadId: keptRunningThread,
+            request: { type: "provider-turn.start", runId: runningRunId },
+          },
+        ]);
+        const claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId: "dead-worker" }));
+        assert.equal(claimed.id, "effect:kept-running-start");
+
+        yield* outbox.enqueue([
+          {
+            id: "effect:kept-pending-start",
+            commandId: CommandId.make("command:kept-pending-start"),
+            threadId: keptPendingThread,
+            request: { type: "provider-turn.start", runId: pendingRunId },
+          },
+          {
+            id: "effect:kept-pending-restart",
+            commandId: CommandId.make("command:kept-pending-restart"),
+            threadId: keptRestartThread,
+            request: {
+              type: "provider-turn.restart",
+              providerSessionId: ProviderSessionId.make("session:kept-restart"),
+              providerThreadId: ProviderThreadId.make("pthread:kept-restart"),
+              providerTurnId: ProviderTurnId.make("pturn:kept-restart"),
+              interruptedAttemptId: RunAttemptId.make("attempt:kept-restart"),
+              runId: restartRunId,
+            },
+          },
+          {
+            id: "effect:unkept-pending-start",
+            commandId: CommandId.make("command:unkept-pending-start"),
+            threadId: unkeptThread,
+            request: { type: "provider-turn.start", runId: unkeptRunId },
+          },
+          {
+            id: "effect:kept-handoff-detach",
+            commandId: CommandId.make("command:kept-handoff-detach"),
+            threadId: handoffThread,
+            request: {
+              type: "provider-session.detach",
+              providerSessionId: ProviderSessionId.make("session:kept-handoff"),
+              handoffRunId,
+            },
+          },
+          {
+            id: "effect:kept-plain-detach",
+            commandId: CommandId.make("command:kept-plain-detach"),
+            threadId: plainDetachThread,
+            request: {
+              type: "provider-session.detach",
+              providerSessionId: ProviderSessionId.make("session:kept-plain-detach"),
+            },
+          },
+        ]);
+
+        assert.deepEqual(
+          yield* outbox.reconcileAfterProcessLossPreserving!(
+            new Set([keptPendingThread, keptRestartThread, keptRunningThread]),
+          ),
+          { cancelled: 2, requeued: 0 },
+        );
+        assert.equal(
+          Option.getOrThrow(yield* outbox.get("effect:kept-pending-start")).status,
+          "pending",
+        );
+        assert.equal(
+          Option.getOrThrow(yield* outbox.get("effect:kept-pending-restart")).status,
+          "pending",
+        );
+        assert.equal(
+          Option.getOrThrow(yield* outbox.get("effect:kept-running-start")).status,
+          "cancelled",
+        );
+        assert.equal(
+          Option.getOrThrow(yield* outbox.get("effect:unkept-pending-start")).status,
+          "cancelled",
+        );
+
+        assert.isTrue(yield* outbox.hasUnsettledStartingEffect!(keptPendingThread, pendingRunId));
+        assert.isFalse(yield* outbox.hasUnsettledStartingEffect!(keptPendingThread, restartRunId));
+        assert.isTrue(yield* outbox.hasUnsettledStartingEffect!(keptRestartThread, restartRunId));
+        assert.isFalse(yield* outbox.hasUnsettledStartingEffect!(keptRunningThread, runningRunId));
+        assert.isFalse(yield* outbox.hasUnsettledStartingEffect!(unkeptThread, unkeptRunId));
+        assert.isTrue(yield* outbox.hasUnsettledStartingEffect!(handoffThread, handoffRunId));
+        assert.isFalse(yield* outbox.hasUnsettledStartingEffect!(plainDetachThread));
+      }).pipe(Effect.provide(layerIsolatedOutbox)),
+  );
 });

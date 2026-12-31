@@ -993,6 +993,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
           requestId: wait.id,
           updatedAt: child.updatedAt,
           waitsForInput: wait.waitsForInput,
+          ...(wait.waitsForSecret === true ? { waitsForSecret: true } : {}),
         };
       }
     }

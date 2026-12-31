@@ -2520,6 +2520,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         isWebEnvironmentConnectedForMailbox(threadRef.environmentId) &&
         threadBefore !== null &&
         !threadBefore.hasPendingApprovals &&
+        threadBefore.hasPendingSecret !== true &&
         !threadBefore.hasPendingUserInput &&
         threadBefore.pendingSubagentRequest == null &&
         !isThreadWorking(threadBefore)

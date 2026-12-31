@@ -2673,6 +2673,7 @@ function secretRequestAsPendingInput(
     createdAt: item.startedAt ?? item.updatedAt,
     blocking: true,
     userOnly: true,
+    ...(item.type === "secret_request" ? { secret: true as const } : {}),
   };
 }
 
@@ -2780,12 +2781,14 @@ export function threadShellFromProjection(
         )
         .toSorted(
           (left, right) =>
+            Number(left.type !== "secret_request") - Number(right.type !== "secret_request") ||
             DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
         )[0] ?? null,
     );
     if (
       waitingCard !== null &&
       (pendingRuntimeRequest === null ||
+        waitingCard.secret === true ||
         DateTime.toEpochMillis(waitingCard.createdAt) >=
           DateTime.toEpochMillis(pendingRuntimeRequest.createdAt))
     ) {
@@ -14642,12 +14645,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           const waitingCard = secretRequestAsPendingInput(
             waitingCards.toSorted(
               (left, right) =>
+                Number(left.type !== "secret_request") - Number(right.type !== "secret_request") ||
                 DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
             )[0] ?? null,
           );
           if (
             waitingCard !== null &&
             (pendingRuntimeRequest === null ||
+              waitingCard.secret === true ||
               DateTime.toEpochMillis(waitingCard.createdAt) >=
                 DateTime.toEpochMillis(pendingRuntimeRequest.createdAt))
           ) {

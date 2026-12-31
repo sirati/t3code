@@ -15,7 +15,10 @@ import {
   backgroundWorkRefusedRunId,
   isBackgroundWorkRefusal,
 } from "@t3tools/client-runtime/state/thread-execution";
-import { resolveThreadRequest } from "@t3tools/client-runtime/state/thread-status";
+import {
+  hasOwnPendingSecret,
+  resolveThreadRequest,
+} from "@t3tools/client-runtime/state/thread-status";
 import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
 import {
   StackActions,
@@ -813,6 +816,7 @@ function ThreadRouteContent(
     approvalRequestId: requests.activePendingApproval?.requestId ?? null,
     userInputRequestId: requests.activePendingUserInput?.requestId ?? null,
     shellRequestId: selectedThread?.source.pendingRuntimeRequest?.id ?? null,
+    shellPendingSecret: selectedThread !== null && hasOwnPendingSecret(selectedThread),
     shellPendingUserInput: selectedThread?.hasPendingUserInput === true,
     working: composer.activeWorkStartedAt !== null || composer.isCompacting,
     run: composer.selectedThreadAnnouncedRun,

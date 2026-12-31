@@ -27,6 +27,13 @@ internal enum class ActivityPhase(
     "Approve",
     R.color.agent_activity_attention
   ),
+  SECRET(
+    "Secret",
+    "Secret needed",
+    "Secret",
+    "Open",
+    R.color.agent_activity_attention
+  ),
   INPUT(
     "Input",
     "Question for you",
@@ -56,7 +63,7 @@ internal enum class ActivityPhase(
     R.color.agent_activity_failed
   );
 
-  val needsUser get() = this == APPROVAL || this == INPUT
+  val needsUser get() = this == APPROVAL || this == SECRET || this == INPUT
   val finished get() = this == COMPLETED || this == FAILED
 
   companion object {
@@ -79,7 +86,13 @@ internal fun activityPhase(data: Map<String, String>, rows: List<ActivityRow>): 
     "starting" -> ActivityPhase.STARTING
     "running" -> ActivityPhase.RUNNING
     "waiting_for_approval" -> ActivityPhase.APPROVAL
-    "waiting_for_input" -> ActivityPhase.INPUT
+    "waiting_for_secret" -> ActivityPhase.SECRET
+    "waiting_for_input" ->
+      if (rows.firstOrNull()?.status == ActivityPhase.SECRET.status) {
+        ActivityPhase.SECRET
+      } else {
+        ActivityPhase.INPUT
+      }
     "stale" -> ActivityPhase.STALE
     "completed" -> ActivityPhase.COMPLETED
     "failed" -> ActivityPhase.FAILED

@@ -26,6 +26,7 @@ import {
   CircleDashedIcon,
   CircleStopIcon,
   GitBranchIcon,
+  KeyRoundIcon,
   MessageCircleIcon,
   ShieldQuestionIcon,
   TargetIcon,
@@ -78,6 +79,8 @@ export function childInputNowItem(
     // The only line at the end of the timeline that needs you gets the info color.
     icon: first.hasPendingApprovals ? (
       <ShieldQuestionIcon className="text-info-foreground" />
+    ) : first.hasPendingSecret === true ? (
+      <KeyRoundIcon className="text-info-foreground" />
     ) : (
       <MessageCircleIcon className="text-info-foreground" />
     ),
@@ -115,7 +118,13 @@ export function childInputNowItem(
           )
         }
       >
-        {first.hasPendingApprovals ? <T>Open approval</T> : <T>Open question</T>}
+        {first.hasPendingApprovals ? (
+          <T>Open approval</T>
+        ) : first.hasPendingSecret === true ? (
+          <T>Open secret</T>
+        ) : (
+          <T>Open question</T>
+        )}
       </InlineButton>
     ),
   };

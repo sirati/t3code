@@ -11760,122 +11760,6 @@
     ],
     "d"
   ],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Subagent wymaga zatwierdzenia",
-              "input": "Subagent wymaga odpowiedzi",
-              "other": "Subagent potrzebuje Ciebie"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Czat boczny wymaga zatwierdzenia",
-              "input": "Czat boczny wymaga odpowiedzi",
-              "other": "Czat boczny potrzebuje Ciebie"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " wątki wymagają zatwierdzenia"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " wątki wymagają odpowiedzi"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " wątki potrzebują Ciebie"
-              ]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " czaty boczne wymagają zatwierdzenia"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " czaty boczne wymagają odpowiedzi"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " czaty boczne potrzebują Ciebie"
-              ]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " subagenty wymagają zatwierdzenia"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " subagenty wymagają odpowiedzi"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " subagenty potrzebują Ciebie"
-              ]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [
     [
       "total",
@@ -37116,7 +37000,6 @@
     ]
   ],
   "cdcdc54a444a3636": "Zeskanuj aparatem telefonu.",
-  "b98758fde5f1896b": "Alerty systemowe, gdy wątek się zakończy, zakończy się niepowodzeniem albo wymaga danych lub zatwierdzenia. Dotyczy tego urządzenia, gdy T3 Code jest otwarty.",
   "8f3543ce0f2efc8f": "Powiadomienia wymagają obsługiwanej przeglądarki przez HTTPS lub aplikacji pulpitowej. Sam dźwięk nadal jest dostępny.",
   "ef17f1556922239b": "Powiadomienia są niedostępne w tej przeglądarce. Sam dźwięk nadal jest dostępny.",
   "9ee6f063bf6f5ed6": "Zezwól na powiadomienia w ustawieniach przeglądarki lub systemu, a potem wybierz tę opcję ponownie. Sam dźwięk nadal jest dostępny.",
@@ -39456,8 +39339,6 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Najnowsza",
-  "80a5a5cada75eaa6": "Zatwierdzenia, pytania i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
-  "cbf6a6bbc17e75e1": "Pokazuj powiadomienie, gdy inny wątek kończy się, kończy się niepowodzeniem lub wymaga danych wejściowych lub zatwierdzenia, gdy ta aplikacja ma fokus.",
   "83ca942c7163904f": "Łącz pasujące repozytoria między środowiskami.",
   "609da998ca13521e": "Kolejność projektów w selektorze projektów na pasku bocznym i palecie poleceń.",
   "6bf140af465efa9f": "Zwiń wątki robocze i monitorowane do sekcji roboczej. Wracają na górę skrzynki odbiorczej, gdy potrzebują Cię. Nudny pasek boczny nie ma sekcji roboczej.",
@@ -52060,5 +51941,152 @@
   "b9947e139b9eb51c": "Send failed",
   "d417a555712fbcd8": "Retry sending queued message",
   "a526b46a7936ac88": "Drag to reorder queued message",
-  "532be2b293453f94": "Drag to reorder"
+  "532be2b293453f94": "Drag to reorder",
+  "3bb3c3d5825fa17a": "Wymaga sekretu",
+  "79b6844df5fa8ef0": "wymaga sekretu",
+  "a60ffc8b207cd701": "Oczekuje na sekret",
+  "c48b9620cac2f1b7": "Wymagany sekret",
+  "edf39dbbbbdea018": "Otwórz sekret",
+  "66ddde73c98f8b5b": "Zatwierdzenia, sekrety i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
+  "0c75cfc80c3a6f31": "Pokazuj powiadomienie, gdy inny wątek kończy się, kończy się niepowodzeniem lub wymaga sekretu albo zatwierdzenia, gdy ta aplikacja ma fokus.",
+  "a1ab537100fd5734": "Sekret",
+  "35060ccd7fbb0494": "Wymaga sekretu",
+  "9a9d7c945e7e2c30": "wymaga sekretu",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Subagent wymaga zatwierdzenia",
+              "input": "Subagent wymaga odpowiedzi",
+              "other": "Subagent potrzebuje Ciebie",
+              "secret": "Subagent wymaga sekretu"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Czat boczny wymaga zatwierdzenia",
+              "input": "Czat boczny wymaga odpowiedzi",
+              "other": "Czat boczny potrzebuje Ciebie",
+              "secret": "Czat boczny wymaga sekretu"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " wątki wymagają zatwierdzenia"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " wątki wymagają odpowiedzi"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " wątki potrzebują Ciebie"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " wątki wymagają sekretu"
+              ]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " czaty boczne wymagają zatwierdzenia"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " czaty boczne wymagają odpowiedzi"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " czaty boczne potrzebują Ciebie"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " czaty boczne wymagają sekretu"
+              ]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " subagenty wymagają zatwierdzenia"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " subagenty wymagają odpowiedzi"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " subagenty potrzebują Ciebie"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " subagenty wymagają sekretu"
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "82b017dc68eb9865": "Alerty systemowe, gdy wątek się zakończy, zakończy się niepowodzeniem albo wymaga sekretu lub zatwierdzenia. Dotyczy tego urządzenia, gdy T3 Code jest otwarty."
 }

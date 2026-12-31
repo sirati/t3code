@@ -78,6 +78,8 @@ export type MailQueueThread = Pick<
   | "unsettledAt"
   | "updatedAt"
 > & {
+  readonly hasPendingSecret?: EnvironmentThreadShell["hasPendingSecret"] | undefined;
+  readonly pendingSecretAt?: EnvironmentThreadShell["pendingSecretAt"] | undefined;
   readonly lastVisitedAt?: EnvironmentThreadShell["lastVisitedAt"] | undefined;
   readonly archivedAt?: EnvironmentThreadShell["archivedAt"] | undefined;
   readonly settledAt?: EnvironmentThreadShell["settledAt"] | undefined;
@@ -826,18 +828,47 @@ export function isThreadInMailQueue(
   return rowStatus === "failed" || rowStatus === "limited";
 }
 
+function latestPendingRequestTimestampMs(
+  thread: Pick<MailQueueThread, "pendingUserInputAt" | "pendingSecretAt" | "source">,
+): number | null {
+  let latest = Number.NEGATIVE_INFINITY;
+  const userInputMs = toSortableTimestamp(thread.pendingUserInputAt ?? undefined);
+  if (userInputMs !== null && userInputMs > latest) latest = userInputMs;
+  const secretMs = toSortableTimestamp(thread.pendingSecretAt ?? undefined);
+  if (secretMs !== null && secretMs > latest) latest = secretMs;
+  const pendingRequest = thread.source?.pendingRuntimeRequest;
+  if (pendingRequest != null) {
+    const requestMs = DateTime.toEpochMillis(pendingRequest.createdAt);
+    if (Number.isFinite(requestMs) && requestMs > latest) latest = requestMs;
+  }
+  return Number.isFinite(latest) ? latest : null;
+}
+
+function hasMailboxTopPriorityRequest(thread: MailboxQueueSortableThread): boolean {
+  return (
+    thread.hasPendingSecret === true ||
+    thread.source?.pendingRuntimeRequest?.secret === true ||
+    thread.hasPendingUserInput ||
+    thread.hasPendingApprovals ||
+    thread.pendingSubagentRequest != null
+  );
+}
+
 /** Active until a newer completion, request, or snooze wake (`requeuedWhileWorking` persists until cleared). */
 export function isMailboxDeferralActive(
   thread: Pick<
     MailQueueThread,
     | "hasPendingApprovals"
+    | "hasPendingSecret"
     | "hasPendingUserInput"
     | "latestRun"
     | "pendingGuestMessageCount"
+    | "pendingSecretAt"
     | "pendingSubagentRequest"
     | "pendingUserInputAt"
     | "snoozedAt"
     | "snoozedUntil"
+    | "source"
     | "unsettledAt"
     | "settledOverride"
   >,
@@ -857,11 +888,9 @@ export function isMailboxDeferralActive(
     }
   }
 
-  if (thread.pendingUserInputAt) {
-    const pendingAtMs = Date.parse(thread.pendingUserInputAt);
-    if (!Number.isNaN(pendingAtMs) && pendingAtMs > deferredAtMs) {
-      return false;
-    }
+  const pendingAtMs = latestPendingRequestTimestampMs(thread);
+  if (pendingAtMs !== null && pendingAtMs > deferredAtMs) {
+    return false;
   }
 
   const wokeAt = threadWokeAt(thread, options);
@@ -916,13 +945,16 @@ export function isMailboxViewSnoozeActive(
   thread: Pick<
     MailQueueThread,
     | "hasPendingApprovals"
+    | "hasPendingSecret"
     | "hasPendingUserInput"
     | "latestRun"
     | "pendingGuestMessageCount"
+    | "pendingSecretAt"
     | "pendingSubagentRequest"
     | "pendingUserInputAt"
     | "snoozedAt"
     | "snoozedUntil"
+    | "source"
     | "unsettledAt"
     | "settledOverride"
   >,
@@ -948,11 +980,9 @@ export function isMailboxViewSnoozeActive(
     }
   }
 
-  if (thread.pendingUserInputAt) {
-    const pendingAtMs = Date.parse(thread.pendingUserInputAt);
-    if (!Number.isNaN(pendingAtMs) && pendingAtMs > snoozedAtMs) {
-      return false;
-    }
+  const pendingAtMs = latestPendingRequestTimestampMs(thread);
+  if (pendingAtMs !== null && pendingAtMs > snoozedAtMs) {
+    return false;
   }
 
   const wokeAt = threadWokeAt(thread, options);
@@ -1028,9 +1058,11 @@ export type MailboxQueueSortableThread = InboxThreadInput &
     | "environmentId"
     | "id"
     | "hasPendingApprovals"
+    | "hasPendingSecret"
     | "hasPendingUserInput"
     | "latestRun"
     | "pendingGuestMessageCount"
+    | "pendingSecretAt"
     | "pendingSubagentRequest"
     | "pendingUserInputAt"
     | "snoozedAt"
@@ -1040,6 +1072,7 @@ export type MailboxQueueSortableThread = InboxThreadInput &
   > & {
     readonly runtime?: MailQueueThread["runtime"] | undefined;
     readonly source?: MailQueueThread["source"] | undefined;
+    readonly updatedAt?: string | undefined;
   };
 
 /** FIFO queue-entry timestamp (epoch ms) from the triggering completion, request, wake, or deferral. */
@@ -1067,6 +1100,7 @@ function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThrea
     toSortableTimestamp(thread.latestRun?.startedAt ?? undefined) ?? 0,
     toSortableTimestamp(thread.latestRun?.completedAt ?? undefined) ?? 0,
     toSortableTimestamp(thread.pendingUserInputAt ?? undefined) ?? 0,
+    toSortableTimestamp(thread.pendingSecretAt ?? undefined) ?? 0,
   );
 
   const observedReturnMs = options.inboxReturnAt?.(thread);
@@ -1094,8 +1128,14 @@ function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThrea
         latestRun: thread.latestRun,
         snoozedAt: thread.snoozedAt,
         snoozedUntil: thread.snoozedUntil,
+        ...(thread.hasPendingSecret !== undefined
+          ? { hasPendingSecret: thread.hasPendingSecret }
+          : {}),
         ...(thread.pendingUserInputAt !== undefined
           ? { pendingUserInputAt: thread.pendingUserInputAt }
+          : {}),
+        ...(thread.pendingSecretAt !== undefined
+          ? { pendingSecretAt: thread.pendingSecretAt }
           : {}),
         ...(thread.pendingSubagentRequest !== undefined
           ? { pendingSubagentRequest: thread.pendingSubagentRequest }
@@ -1134,14 +1174,18 @@ function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThrea
   const hasFallbackRuntimeSignal =
     (thread.runtime?.status === "failed" && thread.latestRun?.status !== "failed") ||
     ((thread.hasPendingApprovals ||
+      thread.hasPendingSecret === true ||
       thread.pendingSubagentRequest != null ||
       (thread.pendingGuestMessageCount ?? 0) > 0) &&
       pendingRequest == null &&
-      thread.pendingUserInputAt == null);
+      thread.pendingUserInputAt == null &&
+      thread.pendingSecretAt == null);
   if (hasFallbackRuntimeSignal) {
-    const runtimeUpdatedMs = toSortableTimestamp(thread.runtime?.updatedAt ?? undefined);
-    if (runtimeUpdatedMs !== null && runtimeUpdatedMs > entryMs) {
-      entryMs = runtimeUpdatedMs;
+    const fallbackUpdatedMs = toSortableTimestamp(
+      thread.runtime?.updatedAt ?? thread.updatedAt ?? undefined,
+    );
+    if (fallbackUpdatedMs !== null && fallbackUpdatedMs > entryMs) {
+      entryMs = fallbackUpdatedMs;
     }
   }
 
@@ -1153,8 +1197,9 @@ function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThrea
 }
 
 /**
- * Orders mailbox queue threads strictly FIFO (ascending by queue-entry timestamp: oldest waiting
- * first at top, newly finished at bottom, and empty-Enter requeues at the back via `deferredAt`).
+ * Orders mailbox queue threads with pending secret, user input, and approval threads at the top
+ * (FIFO within that priority tier; explicitly deferred threads drop out of the top tier to the
+ * back via `deferredAt`), followed by done/unread/requeued threads in strict FIFO order.
  */
 export function sortMailboxQueueThreads<T extends MailboxQueueSortableThread>(
   threads: readonly T[],
@@ -1177,11 +1222,16 @@ export function sortMailboxQueueThreads<T extends MailboxQueueSortableThread>(
       : null;
   const decorated = threads.map((thread) => {
     const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const deferral = deferralByKey?.get(key);
+    const deferralActive =
+      deferral !== undefined && isMailboxDeferralActive(thread, deferral, { now: options.now });
+    const priority = !deferralActive && hasMailboxTopPriorityRequest(thread) ? 0 : 1;
     return {
       thread,
+      priority,
       entryMs: resolveMailboxQueueEntryTimestampMs(thread, {
         now: options.now,
-        deferral: deferralByKey?.get(key),
+        deferral,
         mailboxSnooze: mailboxSnoozeByKey?.get(key),
         inboxReturnAt,
       }),
@@ -1189,6 +1239,7 @@ export function sortMailboxQueueThreads<T extends MailboxQueueSortableThread>(
   });
   decorated.sort(
     (left, right) =>
+      left.priority - right.priority ||
       left.entryMs - right.entryMs ||
       left.thread.id.localeCompare(right.thread.id) ||
       left.thread.environmentId.localeCompare(right.thread.environmentId),

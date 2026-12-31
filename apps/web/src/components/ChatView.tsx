@@ -4,7 +4,9 @@ import {
 } from "@t3tools/client-runtime/composer-shortcut-context";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { PendingSubagentRequest } from "@t3tools/client-runtime/state/models";
 import { resolveThreadSpawner } from "@t3tools/client-runtime/state/thread-spawner";
+import { hasOwnPendingSecret } from "@t3tools/client-runtime/state/thread-status";
 import { msg, T, useGT, useMessages, plural, part as gtPart } from "gt-react";
 import { resolveThreadOrigin } from "@t3tools/client-runtime/thread-origin";
 import { useThreadTitle } from "../state/threadTitles";
@@ -2547,27 +2549,30 @@ export default function ChatView(props: ChatViewProps) {
   const postboxPanelOpen = rightPanelOpen && activeRightPanelSurface?.kind === "postbox";
   // Built only from hook outputs that keep their identity, so the compiler reuses the map and
   // timeline rows skip a render each time this view does.
-  let subagentRequests: ReadonlyMap<ThreadId, "approval" | "user_input"> | undefined;
+  let subagentRequests: ReadonlyMap<ThreadId, PendingSubagentRequest> | undefined;
   if (rawChildSubagentShells.length > 0) {
     const runs = serverProjection?.runs;
     const subagents = serverProjection?.subagents;
     const rolledBack = partitionProjectionSubagents(
       runs && subagents ? { runs, subagents } : null,
     ).rolledBackOnlyChildThreadIds;
-    const next = new Map<ThreadId, "approval" | "user_input">();
+    const next = new Map<ThreadId, PendingSubagentRequest>();
     for (const shell of filterNonRolledBackSubagentShells(rawChildSubagentShells, rolledBack)) {
       const request = subagentRequest(shell);
       if (request) next.set(shell.id, request);
     }
     if (next.size > 0) subagentRequests = next;
   }
-  const subagentsTabStatus = [...(subagentRequests?.values() ?? [])].includes("approval")
+  const subagentRequestValues = [...(subagentRequests?.values() ?? [])];
+  const subagentsTabStatus = subagentRequestValues.includes("approval")
     ? ("approval" as const)
-    : subagentRequests !== undefined
-      ? ("user_input" as const)
-      : hasActiveSubagents
-        ? ("running" as const)
-        : null;
+    : subagentRequestValues.includes("secret")
+      ? ("secret" as const)
+      : subagentRequests !== undefined
+        ? ("user_input" as const)
+        : hasActiveSubagents
+          ? ("running" as const)
+          : null;
   const proactiveSubagents =
     isServerThread && !embedded
       ? deriveProactiveSubagentsKey({
@@ -4550,14 +4555,19 @@ export default function ChatView(props: ChatViewProps) {
                   awaitingUser={
                     activePendingApproval !== null
                       ? "approval"
-                      : activePendingUserInput !== null ||
-                          // A secret request has no runtime request; the shell carries it.
-                          activeThreadShell?.hasPendingUserInput === true
-                        ? "input"
-                        : null
+                      : activeThreadShell !== null && hasOwnPendingSecret(activeThreadShell)
+                        ? "secret"
+                        : activePendingUserInput !== null ||
+                            activeThreadShell?.hasPendingUserInput === true
+                          ? "input"
+                          : null
                   }
                   awaitingRequestId={
-                    activePendingApproval?.requestId ?? activePendingUserInput?.requestId ?? null
+                    activePendingApproval !== null
+                      ? activePendingApproval.requestId
+                      : activeThreadShell !== null && hasOwnPendingSecret(activeThreadShell)
+                        ? (activeThreadShell.source.pendingRuntimeRequest?.id ?? null)
+                        : (activePendingUserInput?.requestId ?? null)
                   }
                   activeTurnStartedAt={activeWorkStartedAt}
                   providerStartingLabel={

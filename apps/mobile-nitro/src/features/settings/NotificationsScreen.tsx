@@ -295,7 +295,7 @@ export function NotificationsScreen() {
         <ToggleRow
           title={m(msg("Device Notifications"))}
           description={m(
-            msg("Approvals, questions and finished work, from every environment on your account"),
+            msg("Approvals, secrets and finished work, from every environment on your account"),
           )}
           value={permission === "checking" ? null : permission === "granted" && notificationsReady}
           disabled={!accountLoaded || requesting}
@@ -303,7 +303,7 @@ export function NotificationsScreen() {
         />
         <ToggleRow
           title={m(msg("Only when a thread needs you"))}
-          description={m(msg("Approvals, questions and failures. Finished turns stay quiet."))}
+          description={m(msg("Approvals, secrets and failures. Finished turns stay quiet."))}
           value={preferencesLoaded ? preferences.notificationsOnlyWhenNeeded : null}
           disabled={savingOnlyWhenNeeded}
           onChange={(value) => void onOnlyWhenNeededChange(value)}

@@ -341,11 +341,12 @@ function writeDatabaseValueOnConnection(
 }
 
 // The read and the write share a transaction, so another tab cannot write between them.
+// Passing `Option.none()` evicts an older stored entry when a newer snapshot exceeds the cache cap.
 function replaceDatabaseValueOnConnection(
   database: IDBDatabase,
   storeName: string,
   key: IDBValidKey,
-  value: unknown,
+  value: Option.Option<unknown>,
   replaces: (stored: unknown) => boolean,
 ) {
   return Effect.callback<boolean, ConnectionTransientError>((resume) => {
@@ -362,8 +363,12 @@ function replaceDatabaseValueOnConnection(
       const read = store.get(key);
       read.addEventListener("success", () => {
         if (!replaces(read.result)) return;
-        store.put(value, key);
-        wrote = true;
+        if (Option.isSome(value)) {
+          store.put(value.value, key);
+          wrote = true;
+        } else if (read.result !== undefined) {
+          store.delete(key);
+        }
       });
     } catch (cause) {
       resume(Effect.fail(catalogError("write", cause)));
@@ -1143,13 +1148,13 @@ export const layer = Layer.effectContext(
             threadId,
             snapshot,
           }).pipe(Effect.mapError((cause) => persistenceError("save-thread", cause)));
-          if (Option.isNone(encoded)) return false;
+          if (!wanted()) return false;
           return yield* withDatabase(database, (opened) =>
             replaceDatabaseValueOnConnection(
               opened,
               THREAD_STORE_NAME,
               threadCacheKey(environmentId, threadId),
-              encoded.value,
+              encoded,
               (stored) =>
                 wanted() &&
                 storedThreadIsOlderThan(isPackedThread(stored) ? stored.head : stored, snapshot),

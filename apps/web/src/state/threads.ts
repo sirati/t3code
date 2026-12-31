@@ -20,6 +20,7 @@ import { isBranchPullRequestLinkedElsewhere } from "@t3tools/client-runtime/thre
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -51,6 +52,10 @@ export const threadEnvironment = createThreadEnvironmentAtoms(
 );
 const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
 export const environmentThreadStateAtom = environmentThreads.stateAtom;
+export const isEnvironmentThreadWarm = (ref: ScopedThreadRef): boolean =>
+  environmentThreads.peekWarmState(appAtomRegistry, ref) !== undefined;
+export const setPrefetchedEnvironmentThreads = (refs: ReadonlyArray<ScopedThreadRef>): void =>
+  environmentThreads.setPrefetchedThreads(appAtomRegistry, refs);
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
 );

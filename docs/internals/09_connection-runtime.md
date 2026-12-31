@@ -98,18 +98,21 @@ active connections stay manageable without extending the credential's lifetime.
   longer has. Keep, save and send the two together; the server answers a pair it does not hold
   with a snapshot.
 - Loading a thread nobody is reading must not subscribe to it. The server counts each thread
-  subscriber as a viewer and keeps that thread's provider session loaded for it, so a background
-  load fetches the bounded snapshot over HTTP
-  ([`saveLatestPage`](../../packages/client-runtime/src/state/environmentThreads.ts)).
-- A background load skips a thread that has a reader: the reader saves its own state without a
-  sequence check when it leaves, so the page could be written over a newer copy or be overwritten.
-  Leaving a thread is not enough reason to skip it. A turn often finishes just after the user
-  leaves, even while that last save is still running, and nothing fetches that page later, so the
-  load waits for the save instead. The page also replaces an older resume snapshot, which otherwise
-  seeds the next open with the unfinished turn, but not when the user loaded earlier turns that the
-  page would drop. The store replaces only an absent or older copy, or one with another
-  `eventLogId`, checked at the write, because another tab can save in between. The resume
-  snapshot then moves up to that tab's copy, never to the refused page, which the store may lack.
+  subscriber as a viewer and keeps that thread's provider session loaded for it, so background
+  loads fetch the bounded snapshot over HTTP
+  ([`saveLatestPage` / `prefetchLatestPage`](../../packages/client-runtime/src/state/environmentThreads.ts)).
+- Background loads skip threads with an active mounted reader: the reader saves its own state
+  without a sequence check when it leaves, so the page could be written over a newer copy or be
+  overwritten. Leaving a thread is not enough reason to skip it. A turn often finishes just after
+  the user leaves, even while that last save is still running, and nothing fetches that page later,
+  so `saveLatestPage` waits for the exiting save instead. Idle unmounted resume entries are
+  refreshed in place without regressing sequence (or dropping expanded earlier turns). Mailbox
+  prefetch (`prefetchLatestPage`) immediately seeds the in-memory resume cache under a bounded
+  window hold so opening paints on Frame 0, then persists to disk asynchronously via
+  `saveThreadIfNewer`. The store replaces only an absent or older copy, or one with another
+  `eventLogId`, checked at the write (and evicts an older copy if the newer snapshot exceeds the
+  disk size cap), because another tab can save in between. The resume snapshot then moves up to
+  that tab's copy, never to the refused page, which the store may lack.
 - Attachment bytes travel on their own HTTP request, so a running upload must outlive a lost socket:
   on a link that drops often, an upload that starts over each time never finishes. Only its start
   needs the connection.

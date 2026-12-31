@@ -223,7 +223,10 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
             EnvironmentThreads.EnvironmentThreads.of({
               changes: () => options?.threadChanges ?? Stream.empty,
               loadEarlier: () => options?.loadEarlier?.() ?? Effect.die("unused"),
-              saveLatestPage: () => Effect.void,
+              peekWarmState: () => undefined,
+              setPrefetchedThreads: () => Effect.void,
+              prefetchLatestPage: () => Effect.succeed("saved" as const),
+              saveLatestPage: () => Effect.succeed("saved" as const),
               forget: () => Effect.void,
               reconcilePendingWork: ({ threadId }) =>
                 options?.reconcilePendingWork?.(threadId) ?? Queue.offer(reconciled, threadId),

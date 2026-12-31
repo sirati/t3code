@@ -316,6 +316,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
   makeProviderFailure,
+  proxyRecoveryIdFromText,
   makeProviderRetryTurnItem,
   PROVIDER_RETRY_BUDGET_MS,
   providerProcessExitGuidance,
@@ -6559,6 +6560,11 @@ function providerFailureFromResult(
   failureHint?: string,
   usageLimited = false,
 ): OrchestrationV2ProviderFailure | null {
+  const proxyRecoveryId = proxyRecoveryIdFromText(
+    [failureHint, message.subtype === "success" ? message.result : message.errors.join("\n")].join(
+      "\n",
+    ),
+  );
   const gatewayResetAt =
     failureHint === undefined &&
     message.subtype === "success" &&
@@ -6574,6 +6580,7 @@ function providerFailureFromResult(
       : undefined;
   if (gatewayResetAt !== undefined) {
     return makeProviderFailure({
+      proxyRecoveryId,
       class: "usage_limit",
       message: "Claude API rate limit reached. Try again later.",
       code: "api_error_429",
@@ -6609,6 +6616,7 @@ function providerFailureFromResult(
   if (message.subtype !== "success") {
     const text = listedError ?? structuredError ?? message.errors.join("\n");
     return makeProviderFailure({
+      proxyRecoveryId,
       message: text,
       quotedFrom: text === structuredError ? undefined : claudeQuoteSource(text),
       code: message.subtype,
@@ -6630,7 +6638,7 @@ function providerFailureFromResult(
             ? (/^API Error: Request rejected \(429\) · All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)? \((?:reset|retry) after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)/.exec(
                 message.result,
               ) ??
-                /^API Error: Request rejected \(429\) · All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)? \(last error: [\s\S]*\) \((?:reset|retry) after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)$/.exec(
+                /^API Error: Request rejected \(429\) · All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)? \(last error: [\s\S]*\) \((?:reset|retry) after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)(?: \[cliproxy-recovery:[A-Za-z0-9_-]{16}\])?$/.exec(
                   message.result,
                 ))
             : /\((?:reset|retry) after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)/.exec(
@@ -6641,6 +6649,7 @@ function providerFailureFromResult(
       : undefined;
   const text = listedError ?? structuredError ?? failureHint ?? message.result;
   return makeProviderFailure({
+    proxyRecoveryId,
     message: text,
     quotedFrom:
       text === listedError || text === message.result ? claudeQuoteSource(text) : undefined,

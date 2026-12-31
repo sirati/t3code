@@ -3198,13 +3198,16 @@ export default function ChatView(props: ChatViewProps) {
           runId: limitRecoveryRun.runId,
           errorCode: serverRuntime?.lastErrorCode ?? null,
           resetAt: limitRecoveryResetAt,
-          isRetry: limitRecoveryResetAt !== (activeThreadShell.runtime?.usageLimitResetAt ?? null),
+          isRetry:
+            activeThreadShell.limitRecovery?.source !== "cliproxy" &&
+            limitRecoveryResetAt !== (activeThreadShell.runtime?.usageLimitResetAt ?? null),
           stoppedAt:
             limitRecoveryRun.completedAt ??
             limitRecoveryRun.requestedAt ??
             activeThreadShell.updatedAt,
           settled: activeThreadShell.settledOverride === "settled",
           requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
+          proxyRecoveryId: serverRuntime?.proxyRecoveryId ?? null,
           recovery: activeThreadShell.limitRecovery ?? null,
           snoozedUntil: activeThreadShell.snoozedUntil,
           timestampFormat,

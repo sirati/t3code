@@ -1,7 +1,10 @@
-import type { RunAttemptId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { IsoDateTime, RunAttemptId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ServerProviderUsageWindow,
+  UsageLimitSourceSnapshot,
+} from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import {
@@ -10,7 +13,13 @@ import {
   usageReports,
   workspaceUsage,
 } from "@t3tools/provider-core/server/usageLimits";
-import { exhaustedUsageWindow, windowLimitsModel } from "@t3tools/shared/usageLimits";
+import {
+  antigravityWindowLimitsModel,
+  exhaustedUsageWindow,
+  hubConfirmedRoutes,
+  planUsageWindows,
+  windowLimitsModel,
+} from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -23,6 +32,7 @@ import * as Stream from "effect/Stream";
 import type * as Scope from "effect/Scope";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import type { EffectOutboxError } from "./EffectOutbox.ts";
 
 // A provider accepts a turn before it sends the first retry. Count recent launches
@@ -144,6 +154,14 @@ export interface LaunchSlot {
   readonly setResendWaiting?: (waiting: boolean) => Effect.Effect<void, EffectOutboxError>;
 }
 
+export interface ActiveDelegateQuotaHold {
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string | undefined;
+  readonly resetAt: IsoDateTime | null;
+  readonly scope: "account" | "model";
+  readonly parkedAtMs: number;
+}
+
 interface Job {
   readonly checkout: string | undefined;
   readonly instanceId: ProviderInstanceId;
@@ -153,6 +171,7 @@ interface Job {
   readonly slot: LaunchSlot;
   readonly parent: ThreadId;
   readonly arrival: number;
+  parkedAtMs: number;
   parentTurn: number;
   grantOrder?: number;
   ready: Deferred.Deferred<void>;
@@ -168,6 +187,18 @@ interface QuotaHold {
 
 function quotaDeadline(hold: QuotaHold | undefined) {
   return Math.max(hold?.probeUntil ?? 0, hold?.reset ?? 0);
+}
+
+function formatResetIso(ms: number): IsoDateTime | null {
+  return Number.isFinite(ms) && ms > 0 ? DateTime.formatIso(DateTime.makeUnsafe(ms)) : null;
+}
+
+function accountEndpoint(account: Account, provider?: ServerProvider): string | undefined {
+  return account.login?.auth.endpoint ?? account.endpoint ?? provider?.auth.endpoint;
+}
+
+function instanceIdFromKey(key: string): string {
+  return key.startsWith("instance:\0") ? key.slice("instance:\0".length) : key;
 }
 
 function loginChanged(previous: ServerProvider["auth"], auth: ServerProvider["auth"]) {
@@ -188,13 +219,18 @@ function checkedAt(provider: UsageReport) {
   return Math.max(Date.parse(provider.checkedAt), probe);
 }
 
-function updateLogin(account: Account, report: UsageReport) {
+function updateLogin(account: Account, report: UsageReport): Array<string | null> {
+  account.driver = report.driver;
   const { auth } = report;
-  if (auth.status !== "authenticated") return;
+  if (auth.status !== "authenticated") {
+    if (!account.login && auth.endpoint) account.endpoint = auth.endpoint;
+    return [];
+  }
   const at = checkedAt(report);
   const previous = account.login;
-  if (previous && at <= previous.at) return;
+  if (previous && at <= previous.at) return [];
   const switched = previous && loginChanged(previous.auth, auth);
+  const cleared: Array<string | null> = [];
   if (switched) {
     // Only unaccepted starts still occupy a worker. Accepted attempts are
     // observation samples for the previous login.
@@ -203,12 +239,21 @@ function updateLogin(account: Account, report: UsageReport) {
       else launch.phase = "stale";
     }
     // Startup candidates need a check of the current login, even if the cached login changed.
-    if (account.quota?.candidateUntil === undefined) delete account.quota;
-    account.modelResets.clear();
+    if (account.quota && account.quota.candidateUntil === undefined) {
+      delete account.quota;
+      cleared.push(null);
+    }
+    for (const [modelKey, hold] of account.modelResets) {
+      if (hold.candidateUntil !== undefined) continue;
+      account.modelResets.delete(modelKey);
+      cleared.push(typeof hold.model === "string" ? hold.model : modelKey);
+    }
     if (account.pressure.phase !== "probing") account.pressure = { phase: "healthy" };
   }
   // A failed allowance probe can still confirm the email but omit the workspace.
   account.login = { auth: switched ? auth : { ...previous?.auth, ...auth }, at };
+  account.endpoint = account.login.auth.endpoint;
+  return cleared;
 }
 
 function reconcileQuota(
@@ -223,9 +268,10 @@ function reconcileQuota(
     const { auth, usageLimits } = provider;
     if (hold.auth && checkedAt(provider) > hold.at && loginChanged(hold.auth, auth)) return;
     if (!usageLimits || Date.parse(usageLimits.checkedAt) <= hold.at) continue;
-    // A subscription check cannot confirm a stored limit for an API key.
+    // A direct API key has no subscription check or hub that can confirm a stored limit.
     if (
       hold.candidateUntil !== undefined &&
+      !auth.endpoint &&
       auth.type === "apiKey" &&
       auth.status === "authenticated" &&
       usageLimits.unavailable?.reason === "unsupported"
@@ -266,7 +312,93 @@ function reconcileQuota(
   return next;
 }
 
+function reconcileHubHold(
+  hold: QuotaHold,
+  hubSources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  driver: ProviderDriverKind | undefined,
+  endpoint: string | undefined,
+  model: string | null,
+  now: number,
+): QuotaHold | undefined {
+  if (!driver || !endpoint) return hold;
+  const matchingSources = hubSources.filter((source) => source.origin === endpoint);
+  if (
+    matchingSources.length === 0 ||
+    matchingSources.some((source) => source.error !== undefined && source.accounts.length === 0)
+  ) {
+    return hold;
+  }
+  const routes = hubConfirmedRoutes(matchingSources, driver, model);
+  const routingAccounts = matchingSources.flatMap((source) => source.accounts).filter(routes);
+  if (routingAccounts.length === 0) return hold;
+
+  let latestCheckedAt = hold.at;
+  for (const account of routingAccounts) {
+    if (account.usageLimits.unavailable) return hold;
+    const accountCheckedAt = Date.parse(account.usageLimits.checkedAt);
+    if (!Number.isFinite(accountCheckedAt) || accountCheckedAt <= hold.at) return hold;
+    if (accountCheckedAt > latestCheckedAt) latestCheckedAt = accountCheckedAt;
+  }
+
+  let earliest = Number.POSITIVE_INFINITY;
+  let unknownReset = false;
+  for (const account of routingAccounts) {
+    const windows = planUsageWindows(account.driver, account.usageLimits.windows);
+    const hasClaudePlanWindows =
+      account.driver === "claudeAgent" &&
+      windows.some((window) => window.id === "five_hour" || window.id === "seven_day");
+    const applicableWindows = windows.filter(
+      (window) =>
+        !(hasClaudePlanWindows && window.id === "monthly_spend") &&
+        (typeof hold.model === "object"
+          ? window.id === hold.model.id ||
+            (hold.model.id.startsWith("seven_day_") && windowLimitsModel(window, null))
+          : windowLimitsModel(window, model) &&
+            (account.driver !== "antigravity" || antigravityWindowLimitsModel(window, model))),
+    );
+    // An account with no observed applicable quota window cannot prove remaining budget.
+    if (applicableWindows.length === 0) {
+      unknownReset = true;
+      continue;
+    }
+    const spent = applicableWindows.filter((window) => window.usedPercent >= 100);
+    const futureResets: Array<number> = [];
+    let hasUndatedSpent = false;
+    for (const window of spent) {
+      const reset = Date.parse(window.resetsAt ?? "");
+      if (!Number.isFinite(reset) || reset <= now) hasUndatedSpent = true;
+      else futureResets.push(reset);
+    }
+    if (futureResets.length === 0 && !hasUndatedSpent) {
+      return undefined;
+    }
+    if (hasUndatedSpent) {
+      unknownReset = true;
+      continue;
+    }
+    earliest = Math.min(earliest, Math.max(...futureResets));
+  }
+
+  if (unknownReset || !Number.isFinite(earliest) || earliest <= now) return hold;
+  if (
+    hold.reset === earliest &&
+    hold.at === latestCheckedAt &&
+    hold.candidateUntil === undefined &&
+    hold.probeUntil === undefined
+  ) {
+    return hold;
+  }
+  return {
+    at: latestCheckedAt,
+    auth: hold.auth,
+    reset: earliest,
+    ...(hold.model !== undefined && { model: hold.model }),
+  };
+}
+
 interface Account {
+  driver?: ProviderDriverKind | undefined;
+  endpoint?: string | undefined;
   login?: { auth: ServerProvider["auth"]; at: number };
   quota?: QuotaHold;
   pressure: Pressure;
@@ -310,28 +442,53 @@ function limit(account: Account, now: number, until = now) {
   });
 }
 
-function modelBlocked({ modelResets }: Account, model: string | undefined) {
-  return (
-    model &&
-    modelResets.size &&
-    (modelResets.has(model) ||
-      modelResets
-        .values()
-        .some(
-          ({ model: window }) =>
-            typeof window === "object" &&
-            (window.modelIds?.includes(model) ?? windowLimitsModel(window, model)),
-        ))
-  );
+function matchingModelHold(
+  { modelResets }: Account,
+  model: string | undefined,
+  now: number,
+): QuotaHold | undefined {
+  if (!model || !modelResets.size) return undefined;
+  const direct = modelResets.get(model);
+  let active = direct && quotaDeadline(direct) > now ? direct : undefined;
+  for (const hold of modelResets.values()) {
+    if (quotaDeadline(hold) <= now) continue;
+    const target = hold.model;
+    const matches =
+      typeof target === "string"
+        ? target === model
+        : typeof target === "object" &&
+          (target.modelIds?.includes(model) ?? windowLimitsModel(target, model));
+    if (!matches) continue;
+    if (!active || quotaDeadline(hold) > quotaDeadline(active)) active = hold;
+  }
+  return active;
 }
 
-function nextJob(account: Account, waiting: ReadonlySet<string>) {
+function modelBlocked(account: Account, model: string | undefined, now: number) {
+  return matchingModelHold(account, model, now) !== undefined;
+}
+
+function activeHoldForJob(
+  account: Account,
+  model: string | undefined,
+  now: number,
+): { readonly scope: "account" | "model"; readonly deadline: number } | null {
+  const accountDeadline = quotaDeadline(account.quota);
+  const modelDeadline = quotaDeadline(matchingModelHold(account, model, now));
+  if (accountDeadline <= now && modelDeadline <= now) return null;
+  if (modelDeadline > now && modelDeadline >= accountDeadline) {
+    return { scope: "model", deadline: modelDeadline };
+  }
+  return { scope: "account", deadline: accountDeadline };
+}
+
+function nextJob(account: Account, waiting: ReadonlySet<string>, now: number) {
   // Siblings can inherit different rotation positions when two login queues merge.
   const heads = new Map<ThreadId, Job>();
   let retry: Job | undefined;
   for (const job of account.pending) {
     if (job.checkout && waiting.has(job.checkout)) continue;
-    if (modelBlocked(account, job.model)) continue;
+    if (modelBlocked(account, job.model, now)) continue;
     if (job.grantOrder !== undefined) {
       if (job.grantOrder < (retry?.grantOrder ?? Infinity)) retry = job;
       continue;
@@ -351,6 +508,9 @@ export class DelegateLaunches extends Context.Service<
   DelegateLaunches,
   {
     readonly quotaBlocks: Effect.Effect<readonly [ProviderInstanceId, string | null][]>;
+    readonly activeQuotaHoldForAttempt: (
+      attemptId: RunAttemptId,
+    ) => Effect.Effect<ActiveDelegateQuotaHold | null>;
     readonly acquire: (
       instanceId: ProviderInstanceId,
       parent: ThreadId,
@@ -393,10 +553,52 @@ const make = Effect.gen(function* () {
   const providers = Option.getOrUndefined(
     yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
   );
+  const usageLimitSources = Option.getOrUndefined(
+    yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources),
+  );
   const accounts = new Map<string, Account>();
   const knownAccounts = new WeakMap<ProviderInstance, string>();
   const wake = yield* Queue.sliding<void>(1);
   const signal = Queue.offer(wake, undefined).pipe(Effect.asVoid);
+
+  const logQuotaHoldSet = (input: {
+    readonly instanceId: string;
+    readonly model: string | null;
+    readonly scope: "account" | "model";
+    readonly resetAt: IsoDateTime | null;
+    readonly endpoint: string | undefined;
+  }) =>
+    Effect.logInfo("orchestration-v2.delegate-launches.quota-hold-set", {
+      instanceId: input.instanceId,
+      model: input.model,
+      scope: input.scope,
+      resetAt: input.resetAt,
+      ...(input.endpoint !== undefined ? { endpoint: input.endpoint } : {}),
+    });
+
+  const logQuotaHoldCleared = (
+    key: string,
+    model: string | null,
+    reason: "expired" | "provider_reconciled" | "hub_reconciled" | "login_switched",
+  ) =>
+    Effect.logInfo("orchestration-v2.delegate-launches.quota-hold-cleared", {
+      key,
+      model,
+      reason,
+    });
+
+  // Inline logging helper shared across callers that already own a span.
+  const applyLoginUpdate = Effect.fnUntraced(function* (
+    key: string,
+    account: Account,
+    report: UsageReport,
+  ) {
+    const cleared = updateLogin(account, report);
+    for (const model of cleared) {
+      yield* logQuotaHoldCleared(key, model, "login_switched");
+    }
+  });
+
   const accountKey = Effect.fn("DelegateLaunches.accountKey")(function* (
     id: ProviderInstanceId,
     cached?: ServerProvider,
@@ -404,11 +606,19 @@ const make = Effect.gen(function* () {
     const instance = yield* instances.getInstance(id);
     const binding = instance?.auth?.credentialBinding;
     const individual = `instance:\0${id}`;
-    if (instance?.driverKind === "opencode") return { key: `opencode:\0${id}`, provider: cached };
-    if (!instance || !binding) return { key: individual, provider: cached };
+    if (instance?.driverKind === "opencode")
+      return { key: `opencode:\0${id}`, provider: cached, driver: instance.driverKind };
+    if (!instance || !binding) {
+      const snap =
+        cached === undefined && instance ? yield* instance.snapshot.getSnapshot : undefined;
+      const provider = cached ?? (snap && "auth" in snap && snap.auth ? snap : undefined);
+      return { key: individual, provider, driver: instance?.driverKind ?? provider?.driver };
+    }
     const shared = `binding:\0${instance.driverKind}\0${binding.owner}\0${instance.usageLimitKey ?? binding.key}`;
-    if (binding.owner === "t3")
-      return { key: shared, provider: cached ?? (yield* instance.snapshot.getSnapshot) };
+    if (binding.owner === "t3") {
+      const provider = cached ?? (yield* instance.snapshot.getSnapshot);
+      return { key: shared, provider, driver: instance.driverKind };
+    }
     // The driver can confirm a new login before registry enrichment finishes.
     const provider = yield* instance.snapshot.getSnapshot;
     const known = knownAccounts.get(instance);
@@ -416,7 +626,7 @@ const make = Effect.gen(function* () {
     // A failed probe omits the auth type. Keep the last known override for
     // this instance so a missing API key classification cannot bypass a retry.
     if (auth.status === "unknown" && !auth.type && !auth.endpoint) {
-      if (known) return { key: known, provider };
+      if (known) return { key: known, provider, driver: instance.driverKind };
       // Cached auth can route a startup check, but cannot confirm who sent a live retry.
       auth =
         cached?.auth ??
@@ -438,6 +648,10 @@ const make = Effect.gen(function* () {
       const account = accountFor(key);
       if (previous.quota && (!account.quota || previous.quota.reset > account.quota.reset))
         account.quota = previous.quota;
+      for (const [modelKey, hold] of previous.modelResets) {
+        const existing = account.modelResets.get(modelKey);
+        if (!existing || hold.reset > existing.reset) account.modelResets.set(modelKey, hold);
+      }
       if (
         account.pressure.phase === "healthy" ||
         (previous.pressure.phase === "recovering" &&
@@ -446,7 +660,7 @@ const make = Effect.gen(function* () {
         account.pressure = previous.pressure;
     }
     knownAccounts.set(instance, key);
-    return { key, provider };
+    return { key, provider, driver: instance.driverKind };
   });
   const accountFor = (key: string) => {
     const existing = accounts.get(key);
@@ -480,10 +694,18 @@ const make = Effect.gen(function* () {
   const accountSnapshots = Effect.fn("DelegateLaunches.accountSnapshots")(function* (
     snapshots: readonly ServerProvider[],
   ) {
-    const sources = new Map<ProviderInstanceId, { key: string; provider: ServerProvider }>();
+    const sources = new Map<
+      ProviderInstanceId,
+      { key: string; provider: ServerProvider; driver: ProviderDriverKind }
+    >();
     for (const snapshot of snapshots) {
-      const { key, provider } = yield* accountKey(snapshot.instanceId, snapshot);
-      sources.set(snapshot.instanceId, { key, provider: provider ?? snapshot });
+      const { key, provider, driver } = yield* accountKey(snapshot.instanceId, snapshot);
+      const resolved = provider ?? snapshot;
+      sources.set(snapshot.instanceId, {
+        key,
+        provider: resolved,
+        driver: driver ?? resolved.driver,
+      });
     }
     const latest = new Map<string, UsageReport[]>();
     for (const report of sources.values().flatMap(({ provider }) => usageReports(provider))) {
@@ -553,12 +775,14 @@ const make = Effect.gen(function* () {
     return { sources, latest };
   });
 
-  const reconcileModels = (
+  // Shared across stream reconciliation and observe; callers already own a span.
+  const reconcileModels = Effect.fnUntraced(function* (
+    accountKeyName: string,
     account: Account,
     reports: readonly UsageReport[],
     now: number,
     since: number,
-  ) => {
+  ) {
     const { modelResets } = account;
     for (const [key, hold] of modelResets) {
       since = Math.min(since, hold.at);
@@ -566,7 +790,14 @@ const make = Effect.gen(function* () {
       if (next) modelResets.set(key, next);
       else {
         modelResets.delete(key);
-        if (account.pending.size) limit(account, now);
+        if (quotaDeadline(hold) > now) {
+          if (account.pending.size) limit(account, now);
+          yield* logQuotaHoldCleared(
+            accountKeyName,
+            typeof hold.model === "string" ? hold.model : key,
+            "provider_reconciled",
+          );
+        }
       }
     }
     // Startup has the failed instance and deadline but no reliable model.
@@ -605,7 +836,76 @@ const make = Effect.gen(function* () {
         } else modelResets.set(window.id, next);
       }
     }
-  };
+  });
+
+  // Untraced: called per hub/provider event and inside observe, where callers own the span.
+  const reconcileAccountHubHolds = Effect.fnUntraced(function* (
+    key: string,
+    account: Account,
+    hubSources: ReadonlyArray<UsageLimitSourceSnapshot>,
+    now: number,
+    explicitEndpoint?: string,
+  ) {
+    const endpoint = explicitEndpoint ?? accountEndpoint(account);
+    const driver = account.driver;
+    if (!endpoint || !driver || hubSources.length === 0) return false;
+    let changed = false;
+    for (const [modelKey, hold] of account.modelResets) {
+      const targetModel = typeof hold.model === "string" ? hold.model : null;
+      const next = reconcileHubHold(hold, hubSources, driver, endpoint, targetModel, now);
+      if (next === hold) continue;
+      changed = true;
+      if (next) {
+        account.modelResets.set(modelKey, next);
+        if (quotaDeadline(next) > now && quotaDeadline(next) !== quotaDeadline(hold)) {
+          yield* logQuotaHoldSet({
+            instanceId: instanceIdFromKey(key),
+            model: typeof next.model === "string" ? next.model : modelKey,
+            scope: "model",
+            resetAt: formatResetIso(quotaDeadline(next)),
+            endpoint,
+          });
+        }
+      } else {
+        account.modelResets.delete(modelKey);
+        if (quotaDeadline(hold) > now) {
+          if (account.pending.size) limit(account, now);
+          yield* logQuotaHoldCleared(
+            key,
+            typeof hold.model === "string" ? hold.model : modelKey,
+            "hub_reconciled",
+          );
+        }
+      }
+    }
+    const hold = account.quota;
+    if (hold) {
+      const next = reconcileHubHold(hold, hubSources, driver, endpoint, null, now);
+      if (next !== hold) {
+        changed = true;
+        if (next) {
+          account.quota = next;
+          if (next.reset && account.pressure.phase !== "recovering") limit(account, now);
+          if (quotaDeadline(next) > now && quotaDeadline(next) !== quotaDeadline(hold)) {
+            yield* logQuotaHoldSet({
+              instanceId: instanceIdFromKey(key),
+              model: null,
+              scope: "account",
+              resetAt: formatResetIso(quotaDeadline(next)),
+              endpoint,
+            });
+          }
+        } else {
+          delete account.quota;
+          account.pressure = transition(account.pressure, now, { type: "quota-opened" });
+          if (quotaDeadline(hold) > now) {
+            yield* logQuotaHoldCleared(key, null, "hub_reconciled");
+          }
+        }
+      }
+    }
+    return changed;
+  });
 
   // A credit redemption or new sign-in can release a quota hold early. The
   // provider's retry delay remains independent of its quota window.
@@ -617,24 +917,51 @@ const make = Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           const { sources, latest } = yield* accountSnapshots(snapshots);
           movePending((id) => sources.get(id)?.key);
+          const hubSources = usageLimitSources ? yield* usageLimitSources.current : [];
           for (const [key, reports] of latest) {
             const account = accounts.get(key);
             if (!account) continue;
-            for (const report of reports) updateLogin(account, report);
+            for (const report of reports) yield* applyLoginUpdate(key, account, report);
             const hold = account.quota;
-            reconcileModels(account, reports, now, hold?.at ?? Infinity);
-            if (!hold) continue;
-            const quota = reconcileQuota(hold, reports, now);
-            if (quota === hold) continue;
-            if (quota) {
-              account.quota = quota;
-              if (quota.reset && account.pressure.phase !== "recovering") limit(account, now);
-            } else {
-              delete account.quota;
-              account.pressure = transition(account.pressure, now, { type: "quota-opened" });
+            yield* reconcileModels(key, account, reports, now, hold?.at ?? Infinity);
+            if (hold) {
+              const quota = reconcileQuota(hold, reports, now);
+              if (quota !== hold) {
+                if (quota) {
+                  account.quota = quota;
+                  if (quota.reset && account.pressure.phase !== "recovering") limit(account, now);
+                } else {
+                  delete account.quota;
+                  account.pressure = transition(account.pressure, now, { type: "quota-opened" });
+                  if (quotaDeadline(hold) > now) {
+                    yield* logQuotaHoldCleared(key, null, "provider_reconciled");
+                  }
+                }
+              }
+            }
+            if (hubSources.length > 0 && accountEndpoint(account)) {
+              yield* reconcileAccountHubHolds(key, account, hubSources, now);
             }
           }
           yield* signal;
+        }),
+      ),
+      Effect.forkScoped,
+    );
+
+  if (usageLimitSources)
+    yield* usageLimitSources.streamChanges.pipe(
+      Stream.runForEach((hubSources) =>
+        Effect.gen(function* () {
+          if (!accounts.size) return;
+          const now = yield* Clock.currentTimeMillis;
+          let changed = false;
+          for (const [key, account] of accounts) {
+            if (yield* reconcileAccountHubHolds(key, account, hubSources, now)) {
+              changed = true;
+            }
+          }
+          if (changed) yield* signal;
         }),
       ),
       Effect.forkScoped,
@@ -669,11 +996,29 @@ const make = Effect.gen(function* () {
     }
     for (const [key, account] of accounts) {
       const { launches, pending } = account;
-      for (const [model, { reset }] of account.modelResets) {
-        if (reset > now) deadline = Math.min(deadline, reset);
-        else {
+      for (const [model, hold] of account.modelResets) {
+        const until = quotaDeadline(hold);
+        if (until > now) {
+          deadline = Math.min(deadline, until);
+          continue;
+        }
+        const modelLabel = typeof hold.model === "string" ? hold.model : model;
+        if (hold.reset) {
           account.modelResets.delete(model);
           limit(account, now);
+          yield* logQuotaHoldCleared(key, modelLabel, "expired");
+        } else if (hold.candidateUntil && hold.candidateUntil > now) {
+          if (hold.probeUntil !== undefined) {
+            const { probeUntil: _expired, ...rest } = hold;
+            account.modelResets.set(model, rest);
+            yield* logQuotaHoldCleared(key, modelLabel, "expired");
+          }
+          deadline = Math.min(deadline, hold.candidateUntil);
+        } else {
+          account.modelResets.delete(model);
+          if (hold.probeUntil !== undefined) {
+            yield* logQuotaHoldCleared(key, modelLabel, "expired");
+          }
         }
       }
       const blockedUntil = quotaDeadline(account.quota);
@@ -684,6 +1029,23 @@ const make = Effect.gen(function* () {
       if (account.quota?.reset) {
         delete account.quota;
         account.pressure = transition(account.pressure, now, { type: "quota-opened" });
+        yield* logQuotaHoldCleared(key, null, "expired");
+      } else if (account.quota?.probeUntil !== undefined) {
+        const candidateUntil = account.quota.candidateUntil;
+        if (candidateUntil !== undefined && candidateUntil > now) {
+          const { probeUntil: _expired, ...rest } = account.quota;
+          account.quota = rest;
+          deadline = Math.min(deadline, candidateUntil);
+        } else {
+          delete account.quota;
+        }
+        yield* logQuotaHoldCleared(key, null, "expired");
+      } else if (account.quota?.candidateUntil !== undefined) {
+        if (account.quota.candidateUntil > now) {
+          deadline = Math.min(deadline, account.quota.candidateUntil);
+        } else {
+          delete account.quota;
+        }
       }
       const pressure = account.pressure;
       if (!pending.size) {
@@ -713,7 +1075,7 @@ const make = Effect.gen(function* () {
           continue;
         }
       }
-      const job = nextJob(account, waiting);
+      const job = nextJob(account, waiting, now);
       if (!job) continue;
       const local = starting.get(account) ?? 0;
       if (occupied >= job.slot.capacity || local >= job.slot.capacity) continue;
@@ -756,28 +1118,74 @@ const make = Effect.gen(function* () {
           }
           if (!account?.modelResets.size) continue;
         }
+        const seen = new Set<string>();
         // A delegate's run keeps the model name its parent typed, which can be an alias.
-        for (const { slug, aliases = [] } of (yield* snapshot.getSnapshot).models)
+        for (const { slug, aliases = [] } of (yield* snapshot.getSnapshot).models ?? [])
           for (const model of [slug, ...aliases]) {
+            if (seen.has(model)) continue;
             const pool = accounts.get(launchKey(key, model));
-            if (pool && (quotaDeadline(pool.quota) > now || modelBlocked(pool, model)))
+            if (pool && (quotaDeadline(pool.quota) > now || modelBlocked(pool, model, now))) {
+              seen.add(model);
               blocked.push([instanceId, model]);
+            }
           }
+        for (const [poolKey, pool] of accounts) {
+          if (poolKey !== key && !(driverKind === "opencode" && poolKey.startsWith(`${key}\0`))) {
+            continue;
+          }
+          for (const [modelKey, hold] of pool.modelResets) {
+            if (quotaDeadline(hold) <= now) continue;
+            const model =
+              typeof hold.model === "string"
+                ? hold.model
+                : hold.model === undefined
+                  ? modelKey
+                  : undefined;
+            if (model && !seen.has(model)) {
+              seen.add(model);
+              blocked.push([instanceId, model]);
+            }
+          }
+        }
       }
       return blocked;
     }),
+    activeQuotaHoldForAttempt: Effect.fn("DelegateLaunches.activeQuotaHoldForAttempt")(
+      function* (attemptId) {
+        const now = yield* Clock.currentTimeMillis;
+        for (const account of accounts.values()) {
+          for (const job of account.pending) {
+            if (job.attemptId !== attemptId) continue;
+            const active = activeHoldForJob(account, job.model, now);
+            if (active === null) return null;
+            return {
+              instanceId: job.instanceId,
+              model: job.model,
+              resetAt: formatResetIso(active.deadline),
+              scope: active.scope,
+              parkedAtMs: job.parkedAtMs,
+            } satisfies ActiveDelegateQuotaHold;
+          }
+        }
+        return null;
+      },
+    ),
     acquire: Effect.fn("DelegateLaunches.acquire")(
       function* (instanceId, parent, attemptId, slot, model, checkout) {
         const ready = yield* Deferred.make<void>();
-        const { key, provider } = yield* accountKey(instanceId);
+        const { key, provider, driver } = yield* accountKey(instanceId);
         const job = yield* Effect.acquireRelease(
-          Effect.sync(() => {
+          Effect.gen(function* () {
+            const parkedAtMs = yield* Clock.currentTimeMillis;
             movePending((id) => (id === instanceId ? key : undefined));
-            const account = accountFor(launchKey(key, model));
-            if (provider) updateLogin(account, provider);
+            const poolKey = launchKey(key, model);
+            const account = accountFor(poolKey);
+            if (driver) account.driver = driver;
+            if (provider) yield* applyLoginUpdate(poolKey, account, provider);
             const queued: Job = {
               parent,
               arrival: ++sequence,
+              parkedAtMs,
               parentTurn: sequence,
               instanceId,
               model,
@@ -803,6 +1211,17 @@ const make = Effect.gen(function* () {
             }),
         );
         const wait = Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const activeHold = activeHoldForJob(job.account, job.model, now);
+          if (activeHold !== null) {
+            yield* Effect.logInfo("orchestration-v2.delegate-launches.quota-hold-parked", {
+              instanceId: job.instanceId,
+              attemptId: job.attemptId,
+              model: job.model ?? null,
+              scope: activeHold.scope,
+              resetAt: formatResetIso(activeHold.deadline),
+            });
+          }
           if (slot.setResendWaiting) yield* slot.setResendWaiting(true);
           yield* slot.release;
           yield* signal;
@@ -815,7 +1234,11 @@ const make = Effect.gen(function* () {
           // Transfer the grant back into the queue without a gap for a younger sibling.
           job.account.launches.delete(attemptId);
           movePending((id) => (id === instanceId ? current.key : undefined));
-          job.account = accountFor(launchKey(current.key, model));
+          const poolKey = launchKey(current.key, model);
+          job.account = accountFor(poolKey);
+          if (current.driver) job.account.driver = current.driver;
+          if (current.provider) yield* applyLoginUpdate(poolKey, job.account, current.provider);
+          job.parkedAtMs = yield* Clock.currentTimeMillis;
           job.ready = Deferred.makeUnsafe<void>();
           job.account.pending.add(job);
           yield* wait;
@@ -823,18 +1246,20 @@ const make = Effect.gen(function* () {
         const valid = Effect.gen(function* () {
           const current = yield* accountKey(instanceId);
           const { account } = job;
-          if (accounts.get(launchKey(current.key, model)) !== account) return false;
-          if (current.provider) updateLogin(account, current.provider);
+          const poolKey = launchKey(current.key, model);
+          if (accounts.get(poolKey) !== account) return false;
+          if (current.driver) account.driver = current.driver;
+          if (current.provider) yield* applyLoginUpdate(poolKey, account, current.provider);
+          const now = yield* Clock.currentTimeMillis;
           const launch = account.launches.get(attemptId);
           if (
             !launch ||
             launch.phase === "stale" ||
-            account.quota?.reset ||
-            modelBlocked(account, model)
+            quotaDeadline(account.quota) > now ||
+            modelBlocked(account, model, now)
           )
             return false;
           if (launch.phase === "starting") return true;
-          const now = yield* Clock.currentTimeMillis;
           const { pressure } = account;
           if (
             pressure.phase !== "healthy" &&
@@ -882,7 +1307,7 @@ const make = Effect.gen(function* () {
         : timing.reset;
       const now = yield* Clock.currentTimeMillis;
       const restoring = "resetAt" in item;
-      const instance = restoring ? yield* instances.getInstance(instanceId) : undefined;
+      const instance = yield* instances.getInstance(instanceId);
       // Claude can report a known account limit alongside an undated model limit.
       if (restoring && !item.resetAt && instance?.driverKind !== "claudeAgent") return;
       const checkQuota =
@@ -893,10 +1318,15 @@ const make = Effect.gen(function* () {
       const snapshots = providers ? yield* providers.getProviders : [];
       const { latest, sources } = yield* accountSnapshots(snapshots);
       const source = sources.get(instanceId) ?? (yield* accountKey(instanceId));
+      const observedModel = restoring ? item.model : (modelCooldown?.model ?? context?.model);
       const key = launchKey(source.key, restoring ? item.model : context?.model);
       const current = latest.get(key);
       const account = accountFor(key);
-      for (const report of current ?? []) updateLogin(account, report);
+      if (source.driver) account.driver = source.driver;
+      else if (instance?.driverKind) account.driver = instance.driverKind;
+      for (const report of current ?? []) {
+        yield* applyLoginUpdate(key, account, report);
+      }
       const auth = account.login?.auth ?? source.provider?.auth;
       const retryLogin = !restoring && item.status === "running" ? auth : undefined;
       const sessionCurrent = context?.isUsageLoginCurrent?.(retryLogin);
@@ -910,14 +1340,96 @@ const make = Effect.gen(function* () {
         loginChanged(source.provider.auth, auth)
       )
         return yield* signal;
+      if (!account.login && source.provider) {
+        yield* applyLoginUpdate(key, account, source.provider);
+      }
+      const endpoint = accountEndpoint(account, source.provider);
+      if (endpoint && !account.login) account.endpoint = endpoint;
       if (!checkQuota && !modelCooldown) {
         limit(account, now, until);
         return yield* signal;
       }
+      const hubSources = usageLimitSources ? yield* usageLimitSources.current : [];
       // Persisted failures identify an instance, not its current login. After a
       // restart only the current account's own exhausted windows can set a deadline.
       const awaitingProbe =
-        restoring && (yield* instance?.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false));
+        restoring && (yield* instance?.snapshot?.isAwaitingFirstCheck ?? Effect.succeed(false));
+      const explicitAccountReset =
+        modelCooldown?.accountResetAt != null ? Date.parse(modelCooldown.accountResetAt) || 0 : 0;
+      const proxiedModelScoped =
+        Boolean(endpoint) && Boolean(observedModel) && !(explicitAccountReset > now);
+
+      if (proxiedModelScoped && observedModel) {
+        const effectiveReset = modelCooldown?.resetAt
+          ? Date.parse(modelCooldown.resetAt) || timing.reset
+          : timing.reset;
+        const id = modelCooldown?.windowId ?? observedModel;
+        const rawHold: QuotaHold = {
+          model: modelCooldown?.windowId ? { id: modelCooldown.windowId } : observedModel,
+          reset: restoring ? 0 : effectiveReset,
+          at,
+          auth: restoring ? undefined : auth,
+          ...(restoring && { candidateUntil: effectiveReset }),
+          ...(awaitingProbe && {
+            probeUntil: Math.min(effectiveReset || Infinity, now + OBSERVATION_MS),
+          }),
+        };
+        const providerReconciled = current ? reconcileQuota(rawHold, current, now) : rawHold;
+        const targetModel = typeof rawHold.model === "string" ? rawHold.model : null;
+        const reconciled =
+          providerReconciled && hubSources.length > 0
+            ? reconcileHubHold(
+                providerReconciled,
+                hubSources,
+                account.driver,
+                endpoint,
+                targetModel,
+                now,
+              )
+            : providerReconciled;
+        if (current) yield* reconcileModels(key, account, current, now, at);
+        if (hubSources.length > 0) {
+          yield* reconcileAccountHubHolds(key, account, hubSources, now, endpoint);
+        }
+        if (
+          reconciled &&
+          (quotaDeadline(reconciled) > now || (reconciled.candidateUntil ?? 0) > now)
+        ) {
+          const previous = account.modelResets.get(id);
+          let installed: QuotaHold | undefined;
+          if (!previous || reconciled.reset > previous.reset) {
+            account.modelResets.set(id, reconciled);
+            installed = reconciled;
+          } else if (!previous.reset && !reconciled.reset) {
+            const nextProbeUntil = Math.max(previous.probeUntil ?? 0, reconciled.probeUntil ?? 0);
+            const nextCandidateUntil = Math.max(
+              previous.candidateUntil ?? 0,
+              reconciled.candidateUntil ?? 0,
+            );
+            const merged: QuotaHold = {
+              ...(previous.at > reconciled.at ? previous : reconciled),
+              ...(nextCandidateUntil > 0 && { candidateUntil: nextCandidateUntil }),
+              ...(nextProbeUntil > 0 && { probeUntil: nextProbeUntil }),
+            };
+            account.modelResets.set(id, merged);
+            if (quotaDeadline(merged) > quotaDeadline(previous)) installed = merged;
+          }
+          if (installed && quotaDeadline(installed) > now) {
+            yield* logQuotaHoldSet({
+              instanceId,
+              model: typeof installed.model === "string" ? installed.model : id,
+              scope: "model",
+              resetAt: formatResetIso(quotaDeadline(installed)),
+              endpoint,
+            });
+          }
+        }
+        const hasActiveModelHold = reconciled !== undefined && quotaDeadline(reconciled) > now;
+        // Only apply account-wide backoff when no model-scoped hold absorbed a live failure.
+        if (!restoring && !hasActiveModelHold) limit(account, now, until);
+        return yield* signal;
+      }
+
       const hold: QuotaHold = {
         ...(restoring && { candidateUntil: reset }),
         ...(awaitingProbe && { probeUntil: Math.min(reset || Infinity, now + OBSERVATION_MS) }),
@@ -929,24 +1441,74 @@ const make = Effect.gen(function* () {
         const { model, resetAt, windowId } = modelCooldown;
         const end = Date.parse(resetAt);
         const id = windowId ?? model;
-        if (end > Math.max(now, account.modelResets.get(id)?.reset ?? 0))
-          account.modelResets.set(id, { model: windowId ? { id } : model, reset: end, at, auth });
+        if (end > Math.max(now, account.modelResets.get(id)?.reset ?? 0)) {
+          const rawModelHold: QuotaHold = {
+            model: windowId ? { id } : model,
+            reset: end,
+            at,
+            auth,
+          };
+          const nextModelHold =
+            endpoint && hubSources.length > 0
+              ? reconcileHubHold(
+                  rawModelHold,
+                  hubSources,
+                  account.driver,
+                  endpoint,
+                  windowId ? null : model,
+                  now,
+                )
+              : rawModelHold;
+          if (nextModelHold && quotaDeadline(nextModelHold) > now) {
+            account.modelResets.set(id, nextModelHold);
+            yield* logQuotaHoldSet({
+              instanceId,
+              model: typeof nextModelHold.model === "string" ? nextModelHold.model : id,
+              scope: "model",
+              resetAt: formatResetIso(quotaDeadline(nextModelHold)),
+              endpoint,
+            });
+          }
+        }
       }
-      if (current) reconcileModels(account, current, now, at);
+      if (current) yield* reconcileModels(key, account, current, now, at);
+      if (endpoint && hubSources.length > 0) {
+        yield* reconcileAccountHubHolds(key, account, hubSources, now, endpoint);
+      }
       if (!checkQuota) return yield* signal;
-      const quota = current ? reconcileQuota(hold, current, now) : hold;
+      const providerQuota = current ? reconcileQuota(hold, current, now) : hold;
+      const quota =
+        providerQuota && endpoint && hubSources.length > 0
+          ? reconcileHubHold(providerQuota, hubSources, account.driver, endpoint, null, now)
+          : providerQuota;
       if (quota) {
         const previous = account.quota;
-        if (!previous || quota.reset > previous.reset) account.quota = quota;
-        else if (!previous.reset && !quota.reset) {
-          account.quota = {
+        let installed: QuotaHold | undefined;
+        if (!previous || quota.reset > previous.reset) {
+          account.quota = quota;
+          installed = quota;
+        } else if (!previous.reset && !quota.reset) {
+          const nextProbeUntil = Math.max(previous.probeUntil ?? 0, quota.probeUntil ?? 0);
+          const nextCandidateUntil = Math.max(
+            previous.candidateUntil ?? 0,
+            quota.candidateUntil ?? 0,
+          );
+          const merged: QuotaHold = {
             ...(previous.at > quota.at ? previous : quota),
-            ...(restoring &&
-              previous.candidateUntil !== undefined && {
-                candidateUntil: Math.max(previous.candidateUntil, reset),
-              }),
-            probeUntil: Math.max(previous.probeUntil ?? 0, quota.probeUntil ?? 0),
+            ...(nextCandidateUntil > 0 && { candidateUntil: nextCandidateUntil }),
+            ...(nextProbeUntil > 0 && { probeUntil: nextProbeUntil }),
           };
+          account.quota = merged;
+          if (quotaDeadline(merged) > quotaDeadline(previous)) installed = merged;
+        }
+        if (installed && quotaDeadline(installed) > now) {
+          yield* logQuotaHoldSet({
+            instanceId,
+            model: observedModel ?? null,
+            scope: "account",
+            resetAt: formatResetIso(quotaDeadline(installed)),
+            endpoint,
+          });
         }
       }
       if (!restoring || quota?.reset) limit(account, now, until);

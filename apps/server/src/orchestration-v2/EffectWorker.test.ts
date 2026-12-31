@@ -12,8 +12,12 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { VcsProcessExitError } from "@t3tools/contracts/vcs";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -23,14 +27,18 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as SqlError from "effect/sql/SqlError";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
@@ -195,6 +203,483 @@ it.effect(
         DelegateLaunches.layer.pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty)),
       ),
     ),
+);
+
+const PROXIED_HUB_ORIGIN = "http://127.0.0.1:8317";
+const PROXIED_CODEX_ID = ProviderInstanceId.make("codex");
+const CODEX_DRIVER = ProviderDriverKind.make("codex");
+
+function makeProxiedCodexProvider(checkedAt: string): ServerProvider {
+  return {
+    instanceId: PROXIED_CODEX_ID,
+    driver: CODEX_DRIVER,
+    enabled: true,
+    installed: true,
+    version: "0.90.0",
+    status: "ready",
+    auth: {
+      status: "authenticated",
+      type: "apiKey",
+      endpoint: PROXIED_HUB_ORIGIN,
+    },
+    checkedAt,
+    models: [
+      { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+      { slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null },
+    ],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt,
+      unavailable: { reason: "unsupported" },
+      windows: [],
+    },
+  };
+}
+
+function makeProxiedCodexLayer(input: {
+  readonly provider: ServerProvider;
+  readonly awaitingFirstCheck?: boolean;
+  readonly usageLimitSources?: UsageLimitSources.UsageLimitSources["Service"];
+}) {
+  const instance = {
+    instanceId: input.provider.instanceId,
+    driverKind: input.provider.driver,
+    continuationIdentity: {
+      driverKind: input.provider.driver,
+      continuationKey: `codex:${input.provider.instanceId}`,
+    },
+    displayName: "Codex Proxied",
+    enabled: true,
+    snapshot: {
+      getSnapshot: Effect.succeed(input.provider),
+      isAwaitingFirstCheck: Effect.succeed(input.awaitingFirstCheck ?? false),
+    } as unknown as ProviderInstance["snapshot"],
+    orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+    textGeneration: {} as ProviderInstance["textGeneration"],
+  } satisfies ProviderInstance;
+  const baseDeps = Layer.mergeAll(
+    Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+      getInstance: (id) => Effect.succeed(id === instance.instanceId ? instance : undefined),
+      listInstances: Effect.succeed([instance]),
+      listUnavailable: Effect.succeed([]),
+      streamChanges: Stream.empty,
+      subscribeChanges: Effect.never,
+    }),
+    ProviderRegistryMock.layer([input.provider]),
+    ...(input.usageLimitSources
+      ? [Layer.succeed(UsageLimitSources.UsageLimitSources, input.usageLimitSources)]
+      : []),
+  );
+  return DelegateLaunches.layer.pipe(Layer.provide(baseDeps));
+}
+
+function makeUsageLimitFailure(input: {
+  readonly id: string;
+  readonly resetAt: string | null;
+  readonly updatedAt: DateTime.Utc;
+}) {
+  return {
+    id: TurnItemId.make(input.id),
+    providerThreadId,
+    startedAt: input.updatedAt,
+    status: "failed" as const,
+    failure: {
+      class: "usage_limit" as const,
+      code: "usageLimitExceeded",
+      message: "Usage limit exceeded",
+      retryable: false,
+      ...(input.resetAt === null ? {} : { resetAt: input.resetAt }),
+    },
+    updatedAt: input.updatedAt,
+  };
+}
+
+function makeHubSnapshot(input: {
+  readonly checkedAt: string;
+  readonly accounts: ReadonlyArray<{
+    readonly id: string;
+    readonly models?: ReadonlyArray<string>;
+    readonly unavailable?: { readonly reason: "probeFailed" | "unsupported" };
+    readonly windows: ReadonlyArray<{
+      readonly id: string;
+      readonly usedPercent: number;
+      readonly resetsAt?: string;
+    }>;
+  }>;
+}): UsageLimitSourceSnapshot {
+  return {
+    id: UsageLimitSourceId.make("cliproxy-local"),
+    kind: "cliproxy",
+    label: "CLIProxy",
+    origin: PROXIED_HUB_ORIGIN,
+    endpoint: PROXIED_HUB_ORIGIN,
+    checkedAt: input.checkedAt,
+    accounts: input.accounts.map((account) => ({
+      id: account.id,
+      driver: CODEX_DRIVER,
+      ...(account.models === undefined ? {} : { models: account.models }),
+      usageLimits: {
+        checkedAt: input.checkedAt,
+        ...(account.unavailable === undefined ? {} : { unavailable: account.unavailable }),
+        windows: account.windows.map((window) => ({
+          id: window.id,
+          kind: "weekly" as const,
+          label: "Weekly",
+          usedPercent: window.usedPercent,
+          ...(window.resetsAt === undefined ? {} : { resetsAt: window.resetsAt }),
+        })),
+      },
+    })),
+  };
+}
+
+it.effect("scopes proxied usage_limit holds per model for live failures and startup restores", () =>
+  Effect.gen(function* () {
+    const startMs = Date.parse("2026-12-28T00:00:00.000Z");
+    yield* TestClock.setTime(startMs);
+    const startIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+    const resetIso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 6 * 3_600_000));
+    const provider = makeProxiedCodexProvider(startIso);
+
+    // Live failure with resetAt (and modelCooldown: undefined) blocks only the limited model.
+    yield* Effect.gen(function* () {
+      const launches = yield* DelegateLaunches.DelegateLaunches;
+      yield* launches.observe(
+        PROXIED_CODEX_ID,
+        makeUsageLimitFailure({
+          id: "astra-limit",
+          resetAt: resetIso,
+          updatedAt: DateTime.makeUnsafe(startMs),
+        }),
+        {
+          timedRetries: new Map(),
+          model: "gpt-6.3-astra",
+        },
+      );
+      assert.deepEqual(yield* launches.quotaBlocks, [[PROXIED_CODEX_ID, "gpt-6.3-astra"]]);
+
+      const astraParked = yield* Deferred.make<void>();
+      const astraAttempt = RunAttemptId.make("attempt:astra");
+      const astraFiber = yield* launches
+        .acquire(
+          PROXIED_CODEX_ID,
+          threadId,
+          astraAttempt,
+          { capacity: 2, release: Deferred.succeed(astraParked, undefined) },
+          "gpt-6.3-astra",
+        )
+        .pipe(
+          Effect.flatMap((admission) => admission.valid),
+          Effect.scoped,
+          Effect.forkScoped,
+        );
+      yield* Deferred.await(astraParked);
+
+      const hold = yield* launches.activeQuotaHoldForAttempt(astraAttempt);
+      assert.deepEqual(hold, {
+        instanceId: PROXIED_CODEX_ID,
+        model: "gpt-6.3-astra",
+        resetAt: resetIso,
+        scope: "model",
+        parkedAtMs: startMs,
+      });
+
+      // Other models on the same proxied instance launch immediately without waiting 6 hours.
+      for (const healthyModel of ["gpt-6.2-sol", "gpt-6-luna"]) {
+        const attempt = RunAttemptId.make(`attempt:${healthyModel}`);
+        const ok = yield* launches
+          .acquire(
+            PROXIED_CODEX_ID,
+            ThreadId.make(`parent:${healthyModel}`),
+            attempt,
+            { capacity: 2, release: Effect.void },
+            healthyModel,
+          )
+          .pipe(
+            Effect.flatMap((admission) =>
+              admission.valid.pipe(Effect.tap(() => launches.finish(attempt, true))),
+            ),
+            Effect.scoped,
+          );
+        assert.isTrue(ok);
+      }
+
+      // The limited model stays parked until resetAt.
+      assert.isNotNull(yield* launches.activeQuotaHoldForAttempt(astraAttempt));
+      yield* Fiber.interrupt(astraFiber);
+    }).pipe(Effect.provide(makeProxiedCodexLayer({ provider })), Effect.scoped);
+
+    // Startup restore preserves per-model scoping during the startup probe window.
+    yield* Effect.gen(function* () {
+      const launches = yield* DelegateLaunches.DelegateLaunches;
+      yield* launches.observe(PROXIED_CODEX_ID, {
+        resetAt: resetIso,
+        model: "gpt-6.3-astra",
+        updatedAt: DateTime.makeUnsafe(startMs - 60_000),
+      });
+      assert.deepEqual(yield* launches.quotaBlocks, [[PROXIED_CODEX_ID, "gpt-6.3-astra"]]);
+
+      const solOk = yield* launches
+        .acquire(
+          PROXIED_CODEX_ID,
+          threadId,
+          RunAttemptId.make("attempt:restore-sol"),
+          { capacity: 2, release: Effect.void },
+          "gpt-6.2-sol",
+        )
+        .pipe(
+          Effect.flatMap((admission) => admission.valid),
+          Effect.scoped,
+        );
+      assert.isTrue(solOk);
+    }).pipe(
+      Effect.provide(makeProxiedCodexLayer({ provider, awaitingFirstCheck: true })),
+      Effect.scoped,
+    );
+  }),
+);
+
+it.effect(
+  "reconciles proxied model holds against UsageLimitSources and ignores stale or unreadable hub snapshots",
+  () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-28T01:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const startIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+      const sixHoursIso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 6 * 3_600_000));
+      const twoHoursIso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 2 * 3_600_000));
+      const fourHoursIso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 4 * 3_600_000));
+      const provider = makeProxiedCodexProvider(startIso);
+
+      const stateRef = yield* Ref.make<ReadonlyArray<UsageLimitSourceSnapshot>>([]);
+      const pubsub = yield* PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>();
+      const publishHub = (snapshots: ReadonlyArray<UsageLimitSourceSnapshot>) =>
+        Ref.set(stateRef, snapshots).pipe(Effect.andThen(PubSub.publish(pubsub, snapshots)));
+      const usageLimitSources = UsageLimitSources.UsageLimitSources.of({
+        current: Ref.get(stateRef),
+        streamChanges: Stream.fromPubSub(pubsub),
+        refresh: Effect.void,
+        refreshFresh: Effect.void,
+        consumeResetCredit: () => Effect.die("unused"),
+      });
+
+      yield* Effect.gen(function* () {
+        const launches = yield* DelegateLaunches.DelegateLaunches;
+        yield* launches.observe(
+          PROXIED_CODEX_ID,
+          makeUsageLimitFailure({
+            id: "hub-astra-limit",
+            resetAt: sixHoursIso,
+            updatedAt: DateTime.makeUnsafe(startMs),
+          }),
+          { timedRetries: new Map(), model: "gpt-6.3-astra" },
+        );
+
+        const parked = yield* Deferred.make<void>();
+        const attemptId = RunAttemptId.make("attempt:hub-astra");
+        const parkedFiber = yield* launches
+          .acquire(
+            PROXIED_CODEX_ID,
+            threadId,
+            attemptId,
+            { capacity: 2, release: Deferred.succeed(parked, undefined) },
+            "gpt-6.3-astra",
+          )
+          .pipe(
+            Effect.flatMap((admission) => admission.valid),
+            Effect.scoped,
+            Effect.forkScoped,
+          );
+        yield* Deferred.await(parked);
+
+        // Stale snapshot (checkedAt <= hold.at) must not lift the hold.
+        yield* publishHub([
+          makeHubSnapshot({
+            checkedAt: startIso,
+            accounts: [
+              {
+                id: "healthy.json",
+                models: ["gpt-6.3-astra"],
+                windows: [{ id: "secondary", usedPercent: 10 }],
+              },
+            ],
+          }),
+        ]);
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* launches.activeQuotaHoldForAttempt(attemptId))?.resetAt, sixHoursIso);
+
+        // Unreadable account snapshot after hold.at must not lift the hold.
+        const t1Iso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 2_000));
+        yield* publishHub([
+          makeHubSnapshot({
+            checkedAt: t1Iso,
+            accounts: [
+              {
+                id: "healthy.json",
+                models: ["gpt-6.3-astra"],
+                windows: [{ id: "secondary", usedPercent: 10 }],
+              },
+              {
+                id: "unreadable.json",
+                models: ["gpt-6.3-astra"],
+                unavailable: { reason: "probeFailed" },
+                windows: [],
+              },
+            ],
+          }),
+        ]);
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* launches.activeQuotaHoldForAttempt(attemptId))?.resetAt, sixHoursIso);
+
+        // Fresh snapshot where every routing account is spent tightens resetAt to the earliest pool recovery.
+        const t2Iso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 4_000));
+        yield* publishHub([
+          makeHubSnapshot({
+            checkedAt: t2Iso,
+            accounts: [
+              {
+                id: "acct-a.json",
+                models: ["gpt-6.3-astra"],
+                windows: [{ id: "secondary", usedPercent: 100, resetsAt: twoHoursIso }],
+              },
+              {
+                id: "acct-b.json",
+                models: ["gpt-6.3-astra"],
+                windows: [{ id: "secondary", usedPercent: 100, resetsAt: fourHoursIso }],
+              },
+            ],
+          }),
+        ]);
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* launches.activeQuotaHoldForAttempt(attemptId))?.resetAt, twoHoursIso);
+
+        // Fresh snapshot showing one routing account has room lifts the hold and wakes the parked delegate early.
+        const t3Iso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 6_000));
+        yield* publishHub([
+          makeHubSnapshot({
+            checkedAt: t3Iso,
+            accounts: [
+              {
+                id: "acct-a.json",
+                models: ["gpt-6.3-astra"],
+                windows: [{ id: "secondary", usedPercent: 100, resetsAt: twoHoursIso }],
+              },
+              {
+                id: "acct-b.json",
+                models: ["gpt-6.3-astra"],
+                windows: [{ id: "secondary", usedPercent: 15, resetsAt: fourHoursIso }],
+              },
+            ],
+          }),
+        ]);
+        assert.isTrue(yield* Fiber.join(parkedFiber));
+        assert.isNull(yield* launches.activeQuotaHoldForAttempt(attemptId));
+      }).pipe(
+        Effect.provide(makeProxiedCodexLayer({ provider, usageLimitSources })),
+        Effect.scoped,
+      );
+
+      // Restored candidate hold promotes on fresh exhausted hub data and clears once room opens.
+      yield* Ref.set(stateRef, []);
+      yield* Effect.gen(function* () {
+        const launches = yield* DelegateLaunches.DelegateLaunches;
+        const restoreBase = startMs + 10_000;
+        yield* TestClock.setTime(restoreBase);
+        yield* launches.observe(PROXIED_CODEX_ID, {
+          resetAt: sixHoursIso,
+          model: "gpt-6.3-astra",
+          updatedAt: DateTime.makeUnsafe(restoreBase - 5_000),
+        });
+        // Before hub confirms, candidate has not blocked anything.
+        assert.deepEqual(yield* launches.quotaBlocks, []);
+
+        yield* publishHub([
+          makeHubSnapshot({
+            checkedAt: DateTime.formatIso(DateTime.makeUnsafe(restoreBase + 1_000)),
+            accounts: [
+              {
+                id: "acct-a.json",
+                models: ["gpt-6.3-astra"],
+                windows: [{ id: "secondary", usedPercent: 100, resetsAt: twoHoursIso }],
+              },
+            ],
+          }),
+        ]);
+        yield* TestClock.adjust("1 second");
+        assert.deepEqual(yield* launches.quotaBlocks, [[PROXIED_CODEX_ID, "gpt-6.3-astra"]]);
+
+        yield* publishHub([
+          makeHubSnapshot({
+            checkedAt: DateTime.formatIso(DateTime.makeUnsafe(restoreBase + 3_000)),
+            accounts: [
+              {
+                id: "acct-a.json",
+                models: ["gpt-6.3-astra"],
+                windows: [{ id: "secondary", usedPercent: 25, resetsAt: twoHoursIso }],
+              },
+            ],
+          }),
+        ]);
+        yield* TestClock.adjust("1 second");
+        assert.deepEqual(yield* launches.quotaBlocks, []);
+      }).pipe(
+        Effect.provide(
+          makeProxiedCodexLayer({ provider, awaitingFirstCheck: false, usageLimitSources }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect("expires model holds past resetAt and exposes unlisted string model blocks", () =>
+  Effect.gen(function* () {
+    const startMs = Date.parse("2026-12-28T02:00:00.000Z");
+    yield* TestClock.setTime(startMs);
+    const startIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+    const resetIso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 600_000));
+    const provider = makeProxiedCodexProvider(startIso);
+
+    yield* Effect.gen(function* () {
+      const launches = yield* DelegateLaunches.DelegateLaunches;
+      const customModel = "gpt-6.3-astra-custom";
+      yield* launches.observe(
+        PROXIED_CODEX_ID,
+        makeUsageLimitFailure({
+          id: "custom-model-limit",
+          resetAt: resetIso,
+          updatedAt: DateTime.makeUnsafe(startMs),
+        }),
+        { timedRetries: new Map(), model: customModel },
+      );
+
+      assert.deepEqual(yield* launches.quotaBlocks, [[PROXIED_CODEX_ID, customModel]]);
+
+      const parked = yield* Deferred.make<void>();
+      const attemptId = RunAttemptId.make("attempt:custom-expiry");
+      const fiber = yield* launches
+        .acquire(
+          PROXIED_CODEX_ID,
+          threadId,
+          attemptId,
+          { capacity: 2, release: Deferred.succeed(parked, undefined) },
+          customModel,
+        )
+        .pipe(
+          Effect.flatMap((admission) => admission.valid),
+          Effect.scoped,
+          Effect.forkScoped,
+        );
+      yield* Deferred.await(parked);
+      assert.equal((yield* launches.activeQuotaHoldForAttempt(attemptId))?.resetAt, resetIso);
+
+      // Advancing past resetAt immediately clears quotaBlocks and unblocks valid/acquire.
+      yield* TestClock.adjust(Duration.millis(600_001));
+      assert.deepEqual(yield* launches.quotaBlocks, []);
+      assert.isNull(yield* launches.activeQuotaHoldForAttempt(attemptId));
+      assert.isTrue(yield* Fiber.join(fiber));
+    }).pipe(Effect.provide(makeProxiedCodexLayer({ provider })), Effect.scoped);
+  }),
 );
 
 const lockedIndexMessage =

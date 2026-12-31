@@ -234,6 +234,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import {
   makeProviderFailure,
+  proxyRecoveryIdFromText,
   makeProviderFailureTurnItem,
   makeProviderRetryTurnItem,
   PROVIDER_RETRY_BUDGET_MS,
@@ -7271,6 +7272,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 failure: withCodexManagedFailure(
                   makeProviderFailure({
                     message: payload.error.additionalDetails?.trim() || payload.error.message,
+                    proxyRecoveryId: proxyRecoveryIdFromText(payload.error.message),
                     code: notificationCode,
                     class: codexTerminalFailureClass(
                       payload.error.codexErrorInfo,
@@ -7295,6 +7297,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const additionalDetails = payload.error.additionalDetails?.trim();
             const failure = withCodexManagedFailure(
               makeProviderFailure({
+                proxyRecoveryId: proxyRecoveryIdFromText(payload.error.message),
                 message:
                   additionalDetails === undefined || additionalDetails.length === 0
                     ? payload.error.message
@@ -8708,6 +8711,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     code: event.failure.code,
                     message: `The provider rate-limited the request and the retry timed out.\n${event.failure.message}`,
                     retryable: false,
+                    ...(event.failure.proxyRecoveryId
+                      ? { proxyRecoveryId: event.failure.proxyRecoveryId }
+                      : {}),
                   }),
             };
           } else if (event.status === "failed" && event.failure.class === "usage_limit") {
@@ -9582,6 +9588,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   code,
                   class: "provider_error",
                   retryable: true,
+                  ...(context.latestProviderFailure?.failure.proxyRecoveryId
+                    ? { proxyRecoveryId: context.latestProviderFailure.failure.proxyRecoveryId }
+                    : {}),
                 }),
                 retry: { attempt, maxAttempts, retryDelayMs },
                 itemOrdinal:

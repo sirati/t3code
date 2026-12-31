@@ -7,8 +7,10 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
+  type OrchestrationV2UsageLimitInfo,
 } from "@t3tools/contracts/orchestrationV2";
 import { copySorted } from "@t3tools/shared/Array";
+import { buildUsageLimitInfo } from "@t3tools/shared/orchestrationV2ThreadError";
 
 import { resolveLinkedThreadOpen } from "../linkedThread.ts";
 import { sideThreadKindOf } from "../sideThread.ts";
@@ -275,6 +277,7 @@ const VALID_SUBAGENT_STATUSES = new Set<string>([
   "pending",
   "running",
   "waiting",
+  "usage_limited",
   "completed",
   "failed",
   "cancelled",
@@ -294,17 +297,26 @@ export function normalizeSubagentStatus(
     : "idle";
 }
 
-function shellSubagentStatus(
-  shell: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">,
-): OrchestrationV2TurnItemStatus {
+type ShellSubagentStatusInput = Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status"> & {
+  readonly lastErrorClass?: OrchestrationV2ThreadShell["lastErrorClass"] | undefined;
+  readonly limitRecovery?: OrchestrationV2ThreadShell["limitRecovery"] | undefined;
+};
+
+function shellSubagentStatus(shell: ShellSubagentStatusInput): OrchestrationV2TurnItemStatus {
+  if (
+    shell.activityRunStatus == null &&
+    shell.status === "failed" &&
+    shell.lastErrorClass === "usage_limit" &&
+    shell.limitRecovery?.autoResume === true
+  ) {
+    return "usage_limited";
+  }
   return normalizeSubagentStatus(
     shell.activityRunStatus ?? (shell.status === "queued" ? "pending" : shell.status),
   );
 }
 
-export function isSubagentShellActive(
-  shell: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">,
-): boolean {
+export function isSubagentShellActive(shell: ShellSubagentStatusInput): boolean {
   return isOrchestrationV2WorkActive(shellSubagentStatus(shell));
 }
 
@@ -320,6 +332,8 @@ export interface SubagentShellTimingSource {
   readonly latestRunStartedAt?: DateTime.Utc | null | undefined;
   readonly latestRunCompletedAt?: DateTime.Utc | null | undefined;
   readonly updatedAt?: DateTime.Utc | null | undefined;
+  readonly lastErrorClass?: OrchestrationV2ThreadShell["lastErrorClass"] | undefined;
+  readonly limitRecovery?: OrchestrationV2ThreadShell["limitRecovery"] | undefined;
 }
 
 export function resolveShellReconciledSubagentTiming(
@@ -343,8 +357,16 @@ export function resolveShellReconciledSubagentTiming(
       ? (childShell.activityRunStartedAt ?? null)
       : (childShell.latestRunStartedAt ?? null);
   const completedAt = liveStatus !== null ? null : (childShell.latestRunCompletedAt ?? null);
+  const status =
+    liveStatus !== null
+      ? normalizeSubagentStatus(liveStatus)
+      : childShell.status === "failed" &&
+          childShell.lastErrorClass === "usage_limit" &&
+          childShell.limitRecovery?.autoResume === true
+        ? "usage_limited"
+        : normalizeSubagentStatus(childShell.status);
   return {
-    status: normalizeSubagentStatus(liveStatus ?? childShell.status),
+    status,
     startedAt,
     completedAt,
     updatedAt: completedAt ?? startedAt ?? childShell.updatedAt ?? null,
@@ -358,7 +380,7 @@ export function reconcileProjectedSubagentWithShell(
   if (
     childShell === null ||
     subagent.workflow !== undefined ||
-    isActiveSubagentStatus(subagent.status)
+    (isActiveSubagentStatus(subagent.status) && subagent.status !== "usage_limited")
   ) {
     return subagent;
   }
@@ -367,7 +389,7 @@ export function reconcileProjectedSubagentWithShell(
     childShell,
   );
   if (timing === null) return subagent;
-  const { progress: _progress, ...rest } = subagent;
+  const { progress: _progress, usageLimit: _usageLimit, ...rest } = subagent;
   return {
     ...rest,
     status: timing.status,
@@ -380,7 +402,7 @@ export function reconcileProjectedSubagentWithShell(
 
 function remoteSubagentRank(status: OrchestrationV2TurnItemStatus): number {
   if (!isOrchestrationV2WorkActive(status)) return 0;
-  return status === "pending" ? 1 : 2;
+  return status === "pending" || status === "usage_limited" ? 1 : 2;
 }
 
 /** Which of two tasks sent to the same linked-environment thread shows that thread's live state. */
@@ -441,6 +463,7 @@ export interface ThreadSubagentOverviewRow {
   readonly workflowGroup: SubagentWorkflowGroup | null;
   readonly stopTarget: OverviewSubagentStopTarget | null;
   readonly status: OrchestrationV2TurnItemStatus;
+  readonly usageLimit: OrchestrationV2UsageLimitInfo | null;
   readonly active: boolean;
   readonly subtreeActive: boolean;
   readonly childCount: number;
@@ -847,6 +870,21 @@ export function deriveThreadSubagentsOverview(input: {
           ? shellSubagentStatus(childShell)
           : "idle";
     const active = isOrchestrationV2WorkActive(status);
+    const usageLimit =
+      status !== "usage_limited"
+        ? null
+        : (reconciled?.usageLimit ??
+          (childShell !== null && childShell.limitRecovery != null
+            ? buildUsageLimitInfo({
+                runId: childShell.limitRecovery.runId,
+                resetAt: childShell.usageLimitResetAt ?? null,
+                recovery: childShell.limitRecovery,
+                reason: childShell.lastError ?? null,
+                providerInstanceId: childShell.providerInstanceId,
+                model: childShell.modelSelection.model,
+                proxyRecoveryId: childShell.proxyRecoveryId ?? null,
+              })
+            : null));
     const startedAt =
       reconciled !== null
         ? reconciled.startedAt
@@ -906,6 +944,7 @@ export function deriveThreadSubagentsOverview(input: {
           active,
         }),
         status,
+        usageLimit,
         active,
         subtreeActive: active || childNodes.some((child) => child.row.subtreeActive),
         childCount: childNodes.length,

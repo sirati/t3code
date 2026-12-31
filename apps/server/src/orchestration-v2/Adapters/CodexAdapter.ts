@@ -182,6 +182,7 @@ import {
   DevShellEnvironment,
   mergeDevShellEnvironment,
 } from "../../provider/DevShellEnvironment.ts";
+import { AGENT_SHELL_HISTORY_ENVIRONMENT } from "../../provider/agentShellHistory.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -2078,6 +2079,14 @@ function codexMcpServerNames(config: {
     defaultCompactLimit,
   };
 }
+/** Per-thread shell variables, which reach every shell Codex starts for the thread. */
+const codexShellEnvironmentConfig = (environment: Readonly<Record<string, string>>) =>
+  Object.fromEntries(
+    Object.entries(environment).map(([name, value]) => [
+      `shell_environment_policy.set.${name}`,
+      value,
+    ]),
+  );
 
 const CODEX_CLIPROXY_HEADER_PREFIX = "x-cliproxy-";
 const CODEX_CLIPROXY_PROVIDER_HEADER_LOWER = CLIPROXY_PROVIDER_HEADER.toLowerCase();
@@ -2378,6 +2387,7 @@ function codexThreadRuntimeParams(input: {
             ),
           }),
       ...input.cliproxyConfig,
+      ...codexShellEnvironmentConfig(AGENT_SHELL_HISTORY_ENVIRONMENT),
       ...mcpServerConfig,
       // A partial entry for a server Codex has no definition of fails the thread, so only the
       // names its config defines are switched off.

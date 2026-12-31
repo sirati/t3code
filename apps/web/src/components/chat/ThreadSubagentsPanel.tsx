@@ -12,7 +12,9 @@ import {
   resolveSubagentMetadata,
   subagentCardDetail,
   subagentDetailPreview,
+  subagentUsageLimitResumeLabel,
   summarizeSubagentStatuses,
+  usageLimitResumeAt,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isTerminalSubagentStatus,
@@ -31,6 +33,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShell,
+  OrchestrationV2UsageLimitInfo,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
@@ -49,7 +52,9 @@ import {
 import { createContext, Fragment, use, useState, type ReactNode } from "react";
 
 import { RelativeTime } from "~/components/RelativeTime";
+import { useClientSettings } from "~/hooks/useSettings";
 import { useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
+import { formatUpcomingTimestamp } from "~/timestampFormat";
 import { openSideThread } from "~/lib/sideChatPane";
 import { cn } from "~/lib/utils";
 import { requestWorkspaceFocus } from "~/lib/workspaceFocus";
@@ -201,24 +206,38 @@ function RowActionButton(props: {
 function SubagentRowTrailing(props: {
   readonly environmentId: EnvironmentId;
   readonly status: ThreadSubagentOverviewRow["status"];
+  readonly usageLimit?: OrchestrationV2UsageLimitInfo | null | undefined;
   readonly active: boolean;
   readonly attention?: string | null;
   readonly timing: ReturnType<typeof toSubagentElapsedInput>;
 }) {
   const m = useMessages();
+  const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const failed = props.status === "failed";
-  const hasElapsed = deriveSubagentElapsedMs(props.timing, 0) !== null;
+  const limited = props.status === "usage_limited";
+  const resumeAt = limited ? usageLimitResumeAt(props.usageLimit) : null;
+  const formattedResumeAt = resumeAt
+    ? formatUpcomingTimestamp(resumeAt, timestampFormat, undefined, undefined, m)
+    : null;
+  const hasElapsed = !limited && deriveSubagentElapsedMs(props.timing, 0) !== null;
   const showLabel =
-    props.active || failed || props.status === "waiting" || Boolean(props.attention) || !hasElapsed;
+    props.active ||
+    failed ||
+    limited ||
+    props.status === "waiting" ||
+    Boolean(props.attention) ||
+    !hasElapsed;
   return (
     <span
       className={cn(
         "flex items-center gap-1",
-        props.attention || props.active
-          ? "text-info"
-          : failed
-            ? "text-destructive"
-            : "text-muted-foreground",
+        limited
+          ? "text-warning-foreground"
+          : props.attention || props.active
+            ? "text-info"
+            : failed
+              ? "text-destructive"
+              : "text-muted-foreground",
       )}
     >
       {showLabel ? (
@@ -226,7 +245,14 @@ function SubagentRowTrailing(props: {
           {props.attention ?? threadRelationshipStatusLabel(props.status, m)}
         </span>
       ) : null}
-      {hasElapsed ? (
+      {limited && formattedResumeAt !== null ? (
+        <>
+          <span aria-hidden>·</span>
+          <span className="text-muted-foreground">
+            {subagentUsageLimitResumeLabel(formattedResumeAt, m)}
+          </span>
+        </>
+      ) : hasElapsed ? (
         <>
           {props.active || failed || props.attention ? <span aria-hidden>·</span> : null}
           <span className="text-muted-foreground">
@@ -414,6 +440,7 @@ function RemoteSubagentRow(props: {
           <SubagentRowTrailing
             environmentId={ctx.threadRef.environmentId}
             status={row.status}
+            usageLimit={row.usageLimit}
             active={row.active}
             timing={toSubagentElapsedInput(row)}
           />
@@ -685,6 +712,7 @@ function SubagentRowItem(props: {
           <SubagentRowTrailing
             environmentId={ctx.threadRef.environmentId}
             status={shownStatus}
+            usageLimit={row.usageLimit}
             active={active}
             attention={attention}
             timing={timing}
@@ -728,11 +756,12 @@ function SubagentRowItem(props: {
                 providers={ctx.providers}
                 driver={driver}
                 elapsed={
-                  hasElapsed ? (
+                  hasElapsed && shownStatus !== "usage_limited" ? (
                     <AgentElapsed environmentId={ctx.threadRef.environmentId} agent={timing} />
                   ) : null
                 }
                 status={shownStatus}
+                usageLimit={row.usageLimit}
                 result={subagent.result}
                 progress={subagent.progress}
                 parentThread={ctx.currentThread ?? undefined}

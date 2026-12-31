@@ -58,6 +58,7 @@ import {
   latestRootProviderFailure,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { hasNewerNonCancelledRun, isQualifyingProviderErrorFailure } from "./providerErrorRetry.ts";
+import { limitRecoveryCommand, recoveryMatchesLatestRun } from "./usageLimitRecovery.ts";
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt"> & {
   readonly key?: string;
@@ -536,6 +537,48 @@ export const make = Effect.gen(function* () {
                   .hasRunInterruptRequest(thread.id, latest.id)
                   .pipe(Effect.orElseSucceed(() => true)));
               if (armedProviderError || pendingProviderErrorArm) {
+                return null;
+              }
+            }
+          }
+          if (isDelegatedAppThread(thread) && thread.status === "failed") {
+            const proxySourcesConfigured = Object.values(settings.usageLimitSources).some(
+              (source) =>
+                source.kind === "cliproxy" &&
+                source.enabled &&
+                (typeof source.managementKey === "string"
+                  ? source.managementKey.trim() !== ""
+                  : Boolean(source.managementKey)),
+            );
+            const decisionNow = yield* DateTime.now;
+            const [recovery] = yield* projections.getLimitRecoveryCandidates({
+              threadId: thread.id,
+              now: decisionNow,
+              autoResume: settings.autoResumeLimitedThreads,
+              snooze: settings.snoozeLimitedThreads,
+              includePendingResumes: true,
+              proxySourcesConfigured,
+            });
+            if (recovery !== undefined) {
+              const armed =
+                recovery.limitRecovery?.autoResume === true && recoveryMatchesLatestRun(recovery);
+              const arm = limitRecoveryCommand(
+                recovery,
+                settings.autoResumeLimitedThreads,
+                DateTime.toEpochMillis(decisionNow),
+                settings.snoozeLimitedThreads,
+              );
+              const proxyPendingArm =
+                proxySourcesConfigured &&
+                settings.autoResumeLimitedThreads &&
+                recovery.usageLimitResetAt == null &&
+                recovery.proxyRecoveryId == null &&
+                recovery.limitRecovery?.runId !== recovery.latestRunId;
+              if (
+                armed ||
+                proxyPendingArm ||
+                (arm?.type === "thread.metadata.update" && arm.limitRecovery?.autoResume === true)
+              ) {
                 return null;
               }
             }

@@ -130,7 +130,11 @@ import {
 import { spawnKeeperBackedProcess } from "../../provider/keeperProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { routineSpan } from "@t3tools/shared/observability";
-import { applyClaudePromptEffortPrefix, SLASH_COMMAND_PATTERN } from "@t3tools/shared/model";
+import {
+  applyClaudePromptEffortPrefix,
+  readCustomModelEntries,
+  SLASH_COMMAND_PATTERN,
+} from "@t3tools/shared/model";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import {
@@ -153,6 +157,7 @@ import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts/chatAttachment";
+import type { CustomModelSetting } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isCompactionCommandMessage,
@@ -193,6 +198,7 @@ import {
   type AgentFeedbackMode,
   ClaudeSettings,
   resolveIdleCompaction,
+  type ServerSettings as ServerSettingsContract,
 } from "@t3tools/contracts/settings";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
@@ -340,7 +346,11 @@ import {
   buildCliproxyPinHeaders,
   sanitizeCliproxyPinAccount,
 } from "../../usage/cliproxyAccountAffinity.ts";
-import { makeCliproxyAffinityLookup } from "../../usage/cliproxyApi.ts";
+import {
+  isConfiguredCliproxyEndpoint,
+  makeCliproxyAffinityLookup,
+} from "../../usage/cliproxyApi.ts";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
 import {
   CLAUDE_DEFAULT_INSTANCE_ID,
   CLAUDE_PROVIDER,
@@ -3098,6 +3108,73 @@ function claudeLiveSelectionFlagSettings(
 
 const CLAUDE_CLIPROXY_HEADER_PREFIX = "x-cliproxy-";
 const MAX_CLAUDE_FORK_PARENT_ENTRIES = 2_048;
+const CLAUDE_NATIVE_MODEL_ALIASES = new Set(["default", "opus", "sonnet", "haiku", "opusplan"]);
+
+function isTruthyClaudeBackendFlag(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+function isClaudeCustomNonNativeModel(
+  model: string | null | undefined,
+  customModels?: ReadonlyArray<CustomModelSetting> | undefined,
+): boolean {
+  const raw = model?.trim();
+  if (!raw) return false;
+  const clean = raw
+    .replace(/\[[^\]]*\]$/, "")
+    .trim()
+    .toLowerCase();
+  if (
+    !clean ||
+    CLAUDE_NATIVE_MODEL_ALIASES.has(clean) ||
+    clean.startsWith("claude-") ||
+    clean.startsWith("anthropic/claude-")
+  ) {
+    return false;
+  }
+  if (clean.includes("/")) return true;
+  const customSlugs = new Set(
+    readCustomModelEntries(customModels ?? []).map((entry) =>
+      entry.slug
+        .replace(/\[[^\]]*\]$/, "")
+        .trim()
+        .toLowerCase(),
+    ),
+  );
+  return customSlugs.has(clean);
+}
+
+/**
+ * Returns `"claude"` for strict CLIProxyAPI provider isolation only when the target base URL
+ * matches a configured CLIProxyAPI source and the selected model is not a custom/local third-party
+ * model or non-Anthropic cloud backend.
+ */
+export function resolveClaudeCliproxyProvider(options: {
+  readonly proxyBaseUrl: string | undefined;
+  readonly usageLimitSources: ServerSettingsContract["usageLimitSources"] | undefined;
+  readonly environment?: NodeJS.ProcessEnv | undefined;
+  readonly model?: string | null | undefined;
+  readonly customModels?: ReadonlyArray<CustomModelSetting> | undefined;
+}): "claude" | undefined {
+  if (options.proxyBaseUrl === undefined) return undefined;
+  if (!isConfiguredCliproxyEndpoint(options.proxyBaseUrl, options.usageLimitSources)) {
+    return undefined;
+  }
+  const env = options.environment;
+  if (
+    env !== undefined &&
+    (isTruthyClaudeBackendFlag(env.CLAUDE_CODE_USE_BEDROCK) ||
+      isTruthyClaudeBackendFlag(env.CLAUDE_CODE_USE_VERTEX) ||
+      isTruthyClaudeBackendFlag(env.CLAUDE_CODE_USE_FOUNDRY))
+  ) {
+    return undefined;
+  }
+  if (isClaudeCustomNonNativeModel(options.model, options.customModels)) {
+    return undefined;
+  }
+  return "claude";
+}
 
 function setBoundedClaudeMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   map.delete(key);
@@ -3154,12 +3231,21 @@ export function mergeAnthropicCustomHeaders(
   return preserved.length === 0 ? undefined : preserved.join("\n");
 }
 
+const CLAUDE_DEFAULT_LOCAL_QUEUE_WAIT_TIMEOUT_MS = 86_400_000;
+
+function resolveClaudeLocalBaseUrl(hubOrigin: string, baseUrlPath: string): string | undefined {
+  const trimmed = baseUrlPath.trim();
+  if (!trimmed) return undefined;
+  return new URL(trimmed, hubOrigin).toString().replace(/\/+$/, "");
+}
+
 function applyClaudeCliproxyHeadersToEnvironment(
   environment: NodeJS.ProcessEnv,
   options: {
     readonly proxyBaseUrl: string | undefined;
     readonly pinAccount?: string | undefined;
     readonly parentSessionId?: string | undefined;
+    readonly provider?: string | undefined;
     readonly settingsCustomHeaders?: string | undefined;
   },
 ): {
@@ -3171,6 +3257,7 @@ function applyClaudeCliproxyHeadersToEnvironment(
   }
   const cliproxyHeaders = buildCliproxyPinHeaders(options.pinAccount, {
     parentSessionId: options.parentSessionId,
+    provider: options.provider,
   });
   const existingHeaders = options.settingsCustomHeaders ?? environment.ANTHROPIC_CUSTOM_HEADERS;
   const mergedCustomHeaders = mergeAnthropicCustomHeaders(existingHeaders, cliproxyHeaders);
@@ -3381,7 +3468,7 @@ export function makeClaudeQueryOptions(input: {
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
   // Flag settings, because a user's settings.json env beats the process env in Claude Code.
-  readonly toolSearchOverride?: "true";
+  readonly toolSearchOverride?: "true" | "false";
   /**
    * The adapter found Claude in Chrome and no explicit choice, so the process starts with
    * CLAUDE_CODE_ENABLE_CFC=1. Claude Code still lets user and managed settings turn it off.
@@ -7571,6 +7658,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   // `onElicitation` shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const cliproxyLocalModels = Option.getOrUndefined(
+    yield* Effect.serviceOption(CliproxyLocalModels.CliproxyLocalModels),
+  );
   const pinStore = yield* CliproxyAccountPinStore;
   const secretResolver = Option.getOrUndefined(
     yield* Effect.serviceOption(SecretResolver.SecretResolver),
@@ -7581,6 +7671,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   });
   const forkParentNativeSessionByNativeThread = new Map<string, string>();
   const forkParentNativeSessionByThreadId = new Map<ThreadId, string>();
+  const readUsageLimitSources = Effect.fn("ClaudeAdapter.readUsageLimitSources")(function* () {
+    if (Option.isNone(serverSettings)) return undefined;
+    return yield* serverSettings.value.getSettings.pipe(
+      Effect.map((settings) => settings.usageLimitSources),
+      Effect.orElseSucceed(() => undefined),
+    );
+  });
   const lookupClaudeSessionAffinity = Effect.fn("ClaudeAdapter.lookupSessionAffinity")(function* (
     claudeSessionId: string,
     proxyBaseUrl: string,
@@ -7747,8 +7844,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
       return undefined;
     };
+    const rawToolSearch = readEnv("ENABLE_TOOL_SEARCH");
     return {
-      toolSearchOverride: claudeToolSearchOverride(readEnv("ENABLE_TOOL_SEARCH")),
+      hasExplicitToolSearch: rawToolSearch !== undefined,
+      toolSearchOverride: claudeToolSearchOverride(rawToolSearch),
       allowMcpRetry: !envSources.some(hasMcpWait),
       settingsBaseUrl: readSettingsOnlyEnv("ANTHROPIC_BASE_URL"),
       settingsCustomHeaders: readSettingsOnlyEnv("ANTHROPIC_CUSTOM_HEADERS"),
@@ -17655,19 +17754,69 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
           });
+          const usageLimitSources = yield* readUsageLimitSources();
           const cliproxyPinHint = pinStore.getPinnedAccount(turnInput.threadId);
           const cliproxyParentHint =
             forkParentNativeSessionByNativeThread.get(nativeThreadId) ??
             (turnInput.providerThread.forkedFrom !== null
               ? forkParentNativeSessionByThreadId.get(turnInput.threadId)
               : undefined);
+          const preliminaryRuntimeEnv = {
+            ...adapterOptions.environment,
+            ...ProviderAdapter.runtimePolicyEnvironment(turnInput.runtimePolicy),
+          };
+          const preliminaryProxyBaseUrl = resolveClaudeProxyBaseUrl(
+            preliminaryRuntimeEnv.ANTHROPIC_BASE_URL,
+          );
+          const hasEnabledCliproxySource = Object.values(usageLimitSources ?? {}).some(
+            (source) => source.enabled && source.kind === "cliproxy",
+          );
+          const preliminaryLocalLaunch =
+            cliproxyLocalModels === undefined
+              ? undefined
+              : preliminaryProxyBaseUrl !== undefined
+                ? yield* cliproxyLocalModels.resolveLaunchSpec(
+                    "claude-code",
+                    turnInput.modelSelection.model,
+                    preliminaryProxyBaseUrl,
+                  )
+                : hasEnabledCliproxySource
+                  ? yield* cliproxyLocalModels.resolveLaunchSpec(
+                      "claude-code",
+                      turnInput.modelSelection.model,
+                    )
+                  : undefined;
+          const preliminaryCliproxyProvider =
+            preliminaryLocalLaunch !== undefined
+              ? `local:${preliminaryLocalLaunch.launch.proxyProvider ?? "local"}:${preliminaryLocalLaunch.launch.disableToolSearch === true ? "no-ts" : ""}:${preliminaryLocalLaunch.launch.disableIdleTimeout === true || preliminaryLocalLaunch.launch.queueWaitTimeoutMs !== undefined ? String(preliminaryLocalLaunch.launch.queueWaitTimeoutMs ?? CLAUDE_DEFAULT_LOCAL_QUEUE_WAIT_TIMEOUT_MS) : ""}:${preliminaryLocalLaunch.launch.baseUrlPath}`
+              : (resolveClaudeCliproxyProvider({
+                  proxyBaseUrl: preliminaryProxyBaseUrl,
+                  usageLimitSources,
+                  environment: preliminaryRuntimeEnv,
+                  model: turnInput.modelSelection.model,
+                  customModels: adapterOptions.settings.customModels,
+                }) ??
+                (hasEnabledCliproxySource && preliminaryProxyBaseUrl === undefined
+                  ? isClaudeCustomNonNativeModel(
+                      turnInput.modelSelection.model,
+                      adapterOptions.settings.customModels,
+                    )
+                    ? "custom"
+                    : "settings-check"
+                  : undefined));
           const baseEnvironmentKey = ProviderAdapter.runtimePolicyEnvironmentKey(
             turnInput.runtimePolicy,
           );
+          const effectivePinHint =
+            preliminaryLocalLaunch !== undefined ? undefined : cliproxyPinHint;
+          const effectiveParentHint =
+            preliminaryLocalLaunch !== undefined ? undefined : cliproxyParentHint;
           const environmentKey =
-            cliproxyPinHint === undefined && cliproxyParentHint === undefined
+            effectivePinHint === undefined &&
+            effectiveParentHint === undefined &&
+            preliminaryCliproxyProvider === undefined
               ? baseEnvironmentKey
-              : `${baseEnvironmentKey}\0cliproxy:${cliproxyPinHint ?? ""}:${cliproxyParentHint ?? ""}`;
+              : `${baseEnvironmentKey}\0cliproxy:${preliminaryCliproxyProvider ?? ""}:${effectivePinHint ?? ""}:${effectiveParentHint ?? ""}`;
           const openedQueryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
             { ...mcpOverrides, environmentKey },
@@ -17898,8 +18047,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ],
               { concurrency: "unbounded" },
             );
-          const { toolSearchOverride, allowMcpRetry, settingsBaseUrl, settingsCustomHeaders } =
-            startupEnvSettings;
+          const {
+            hasExplicitToolSearch,
+            toolSearchOverride,
+            allowMcpRetry,
+            settingsBaseUrl,
+            settingsCustomHeaders,
+          } = startupEnvSettings;
           const closingExisting =
             existing !== null && (yield* Ref.get(queryContext)) === existing ? existing : null;
           const closedExistingNativeThreadId =
@@ -17953,6 +18107,24 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const proxyBaseUrl = resolveClaudeProxyBaseUrl(
             settingsBaseUrl ?? baseQueryEnvironment.ANTHROPIC_BASE_URL,
           );
+          const localLaunch =
+            proxyBaseUrl !== undefined && cliproxyLocalModels !== undefined
+              ? yield* cliproxyLocalModels.resolveLaunchSpec(
+                  "claude-code",
+                  turnInput.modelSelection.model,
+                  proxyBaseUrl,
+                )
+              : undefined;
+          const cliproxyProvider =
+            localLaunch !== undefined
+              ? (localLaunch.launch.proxyProvider ?? "local")
+              : resolveClaudeCliproxyProvider({
+                  proxyBaseUrl,
+                  usageLimitSources,
+                  environment: baseQueryEnvironment,
+                  model: turnInput.modelSelection.model,
+                  customModels: adapterOptions.settings.customModels,
+                });
           const cliproxyEnvironmentResult = applyClaudeCliproxyHeadersToEnvironment(
             claudeQueryEnvironment(
               baseQueryEnvironment,
@@ -17964,33 +18136,80 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ),
             {
               proxyBaseUrl,
-              pinAccount: cliproxyPinHint,
-              parentSessionId: cliproxyParentHint,
+              pinAccount: localLaunch !== undefined ? undefined : cliproxyPinHint,
+              parentSessionId: localLaunch !== undefined ? undefined : cliproxyParentHint,
+              provider: cliproxyProvider,
               settingsCustomHeaders,
             },
           );
-          registerCliproxyAffinityResolver(turnInput.threadId, nativeThreadId, proxyBaseUrl);
+          const localBaseUrl =
+            localLaunch === undefined
+              ? undefined
+              : resolveClaudeLocalBaseUrl(localLaunch.hubOrigin, localLaunch.launch.baseUrlPath);
+          const localApiTimeoutMs =
+            localLaunch !== undefined &&
+            (localLaunch.launch.disableIdleTimeout === true ||
+              localLaunch.launch.queueWaitTimeoutMs !== undefined)
+              ? String(
+                  localLaunch.launch.queueWaitTimeoutMs ??
+                    CLAUDE_DEFAULT_LOCAL_QUEUE_WAIT_TIMEOUT_MS,
+                )
+              : undefined;
+          const userExplicitToolSearch =
+            hasExplicitToolSearch || runtimePolicyEnv.ENABLE_TOOL_SEARCH !== undefined;
+          const effectiveToolSearchOverride: "true" | "false" | undefined =
+            localLaunch?.launch.disableToolSearch === true && !userExplicitToolSearch
+              ? "false"
+              : toolSearchOverride;
+          const queryEnvironment: NodeJS.ProcessEnv =
+            localBaseUrl === undefined &&
+            localApiTimeoutMs === undefined &&
+            effectiveToolSearchOverride !== "false"
+              ? cliproxyEnvironmentResult.environment
+              : {
+                  ...cliproxyEnvironmentResult.environment,
+                  ...(localBaseUrl === undefined ? {} : { ANTHROPIC_BASE_URL: localBaseUrl }),
+                  ...(localApiTimeoutMs === undefined ? {} : { API_TIMEOUT_MS: localApiTimeoutMs }),
+                  ...(effectiveToolSearchOverride === "false"
+                    ? { ENABLE_TOOL_SEARCH: "false" }
+                    : {}),
+                };
+          if (localLaunch === undefined) {
+            registerCliproxyAffinityResolver(turnInput.threadId, nativeThreadId, proxyBaseUrl);
+          }
           const baseSdkSettings = withThreadSkillSettings(
             launchArgSettings === undefined
               ? undefined
               : claudeSdkLaunchArgSettings(launchArgSettings),
             mcpOverrides.sdkSettings,
           );
+          const sdkEnvOverrides: Record<string, string> = {
+            ...(proxyBaseUrl !== undefined && settingsCustomHeaders !== undefined
+              ? { ANTHROPIC_CUSTOM_HEADERS: cliproxyEnvironmentResult.mergedCustomHeaders ?? "" }
+              : {}),
+            ...(localBaseUrl !== undefined && settingsBaseUrl !== undefined
+              ? { ANTHROPIC_BASE_URL: localBaseUrl }
+              : {}),
+            ...(localApiTimeoutMs === undefined ? {} : { API_TIMEOUT_MS: localApiTimeoutMs }),
+          };
           const sdkSettings =
-            proxyBaseUrl === undefined ||
-            settingsCustomHeaders === undefined ||
-            typeof baseSdkSettings === "string"
+            Object.keys(sdkEnvOverrides).length === 0 || typeof baseSdkSettings === "string"
               ? baseSdkSettings
               : ({
                   ...baseSdkSettings,
                   env: {
                     ...baseSdkSettings?.env,
-                    ANTHROPIC_CUSTOM_HEADERS: cliproxyEnvironmentResult.mergedCustomHeaders ?? "",
+                    ...sdkEnvOverrides,
                   },
                 } as ClaudeSdkSettings);
+          const effectiveModelSelection =
+            localLaunch !== undefined &&
+            localLaunch.launch.modelId !== turnInput.modelSelection.model
+              ? { ...turnInput.modelSelection, model: localLaunch.launch.modelId }
+              : turnInput.modelSelection;
           const queryOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
-            modelSelection: turnInput.modelSelection,
+            modelSelection: effectiveModelSelection,
             modelCatalog: catalog,
             nativeThreadId,
             title: turnInput.appThread.title,
@@ -18004,7 +18223,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             settings: adapterOptions.settings,
             promptSuggestions,
             ...(sdkSettings === undefined ? {} : { sdkSettings }),
-            environment: cliproxyEnvironmentResult.environment,
+            environment: queryEnvironment,
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined
               ? {}
@@ -18031,7 +18250,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             onStop,
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
-            ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
+            ...(effectiveToolSearchOverride === undefined
+              ? {}
+              : { toolSearchOverride: effectiveToolSearchOverride }),
             claudeInChrome,
           });
           if (shouldResume) {
@@ -19917,13 +20138,37 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const compactProxyBaseUrl = resolveClaudeProxyBaseUrl(
             sharedEnv?.ANTHROPIC_BASE_URL ?? adapterOptions.environment.ANTHROPIC_BASE_URL,
           );
+          const compactUsageLimitSources = yield* readUsageLimitSources();
+          const compactLocalLaunch =
+            compactProxyBaseUrl !== undefined && cliproxyLocalModels !== undefined
+              ? yield* cliproxyLocalModels.resolveLaunchSpec(
+                  "claude-code",
+                  live.selection.apiModelId,
+                  compactProxyBaseUrl,
+                )
+              : undefined;
+          const compactCliproxyProvider =
+            compactLocalLaunch !== undefined
+              ? (compactLocalLaunch.launch.proxyProvider ?? "local")
+              : resolveClaudeCliproxyProvider({
+                  proxyBaseUrl: compactProxyBaseUrl,
+                  usageLimitSources: compactUsageLimitSources,
+                  environment: sharedEnv ?? adapterOptions.environment,
+                  model: live.selection.apiModelId,
+                  customModels: adapterOptions.settings.customModels,
+                });
           const compactEnv =
             sharedEnv === undefined || compactProxyBaseUrl === undefined
               ? sharedEnv
               : applyClaudeCliproxyHeadersToEnvironment(sharedEnv, {
                   proxyBaseUrl: compactProxyBaseUrl,
-                  pinAccount: pinStore.getPinnedAccount(threadId),
-                  parentSessionId: live.nativeThreadId,
+                  pinAccount:
+                    compactLocalLaunch !== undefined
+                      ? undefined
+                      : pinStore.getPinnedAccount(threadId),
+                  parentSessionId:
+                    compactLocalLaunch !== undefined ? undefined : live.nativeThreadId,
+                  provider: compactCliproxyProvider,
                 }).environment;
           const query = yield* Effect.acquireRelease(
             queryRunner.open({
@@ -20511,7 +20756,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 ProviderAdapter.runtimePolicyEnvironment(threadInput.runtimePolicy)
                   .ANTHROPIC_BASE_URL ?? adapterOptions.environment.ANTHROPIC_BASE_URL,
               );
-              if (ensureProxyBaseUrl !== undefined) {
+              const ensureIsLocal =
+                ensureProxyBaseUrl !== undefined &&
+                cliproxyLocalModels !== undefined &&
+                (yield* cliproxyLocalModels.resolveLaunchSpec(
+                  "claude-code",
+                  threadInput.modelSelection.model,
+                  ensureProxyBaseUrl,
+                )) !== undefined;
+              if (ensureProxyBaseUrl !== undefined && !ensureIsLocal) {
                 registerCliproxyAffinityResolver(
                   threadInput.threadId,
                   nativeThreadId,
@@ -20610,7 +20863,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   ProviderAdapter.runtimePolicyEnvironment(threadInput.runtimePolicy)
                     .ANTHROPIC_BASE_URL ?? adapterOptions.environment.ANTHROPIC_BASE_URL,
                 );
-                if (resumeProxyBaseUrl !== undefined) {
+                const resumeIsLocal =
+                  resumeProxyBaseUrl !== undefined &&
+                  threadInput.modelSelection?.model !== undefined &&
+                  cliproxyLocalModels !== undefined &&
+                  (yield* cliproxyLocalModels.resolveLaunchSpec(
+                    "claude-code",
+                    threadInput.modelSelection.model,
+                    resumeProxyBaseUrl,
+                  )) !== undefined;
+                if (resumeProxyBaseUrl !== undefined && !resumeIsLocal) {
                   registerCliproxyAffinityResolver(
                     resumeAppThreadId,
                     nativeThreadId,
@@ -21501,12 +21763,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const forkProxyBaseUrl = resolveClaudeProxyBaseUrl(
                 adapterOptions.environment.ANTHROPIC_BASE_URL,
               );
+              const forkUsageLimitSources = yield* readUsageLimitSources();
+              const forkCliproxyProvider = resolveClaudeCliproxyProvider({
+                proxyBaseUrl: forkProxyBaseUrl,
+                usageLimitSources: forkUsageLimitSources,
+                environment: adapterOptions.environment,
+                customModels: adapterOptions.settings.customModels,
+              });
               const forkEnvironment = applyClaudeCliproxyHeadersToEnvironment(
                 adapterOptions.environment,
                 {
                   proxyBaseUrl: forkProxyBaseUrl,
                   pinAccount: pinStore.getPinnedAccount(forkInput.targetThreadId),
                   parentSessionId: sourceNativeThreadId,
+                  provider: forkCliproxyProvider,
                 },
               ).environment;
               const fork = {

@@ -52,6 +52,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -130,7 +131,9 @@ import {
 import {
   CLIPROXY_PARENT_SESSION_ID_HEADER,
   CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  CLIPROXY_PROVIDER_HEADER,
 } from "../../usage/cliproxyAccountAffinity.ts";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
 import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
 import {
@@ -15744,6 +15747,298 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
             }),
           );
           assert.deepEqual(h.publishedRoster(), []);
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+
+    it("resolves X-CLIProxy-Provider: claude only for configured CLIProxyAPI native runs", () => {
+      const configuredSources = {
+        local: {
+          kind: "cliproxy" as const,
+          url: "http://127.0.0.1:8317",
+          managementKey: "mgmt-secret",
+          enabled: true,
+        },
+      };
+      assert.equal(
+        ClaudeAdapter.resolveClaudeCliproxyProvider({
+          proxyBaseUrl: "http://127.0.0.1:8317/",
+          usageLimitSources: configuredSources,
+          model: "claude-opus-5-6",
+        }),
+        "claude",
+      );
+      assert.equal(
+        ClaudeAdapter.resolveClaudeCliproxyProvider({
+          proxyBaseUrl: "http://localhost:8317/v1",
+          usageLimitSources: configuredSources,
+          model: "claude-sonnet-4-6[1m]",
+        }),
+        "claude",
+      );
+      // Direct Anthropic or unconfigured local proxy (ninfer-local) must never get X-CLIProxy-Provider.
+      assert.isUndefined(
+        ClaudeAdapter.resolveClaudeCliproxyProvider({
+          proxyBaseUrl: undefined,
+          usageLimitSources: configuredSources,
+          model: "claude-opus-5-6",
+        }),
+      );
+      assert.isUndefined(
+        ClaudeAdapter.resolveClaudeCliproxyProvider({
+          proxyBaseUrl: "http://127.0.0.1:8080/v1",
+          usageLimitSources: configuredSources,
+          model: "claude-opus-5-6",
+        }),
+      );
+      // Custom/local models routed through CLIProxyAPI must not be pinned to claude.
+      assert.isUndefined(
+        ClaudeAdapter.resolveClaudeCliproxyProvider({
+          proxyBaseUrl: "http://127.0.0.1:8317/",
+          usageLimitSources: configuredSources,
+          model: "ninfer-local/qwen3-coder",
+        }),
+      );
+      assert.isUndefined(
+        ClaudeAdapter.resolveClaudeCliproxyProvider({
+          proxyBaseUrl: "http://127.0.0.1:8317/",
+          usageLimitSources: configuredSources,
+          model: "ninfer-local",
+          customModels: ["ninfer-local"],
+        }),
+      );
+      assert.isUndefined(
+        ClaudeAdapter.resolveClaudeCliproxyProvider({
+          proxyBaseUrl: "http://127.0.0.1:8317/",
+          usageLimitSources: configuredSources,
+          environment: { CLAUDE_CODE_USE_BEDROCK: "1" },
+          model: "claude-opus-5-6",
+        }),
+      );
+    });
+
+    it.effect(
+      "injects X-CLIProxy-Provider: claude on CLIProxyAPI-backed native turns and omits it for direct upstream and local custom providers",
+      () =>
+        Effect.gen(function* () {
+          const cliproxySettingsLayer = ServerSettings.layerTest({
+            usageLimitSources: {
+              [UsageLimitSourceId.make("local")]: {
+                kind: "cliproxy",
+                url: "http://127.0.0.1:8317",
+                managementKey: "mgmt-secret",
+                enabled: true,
+              },
+            },
+          });
+
+          // 1. Configured CLIProxyAPI endpoint + native Claude model (no account pin needed).
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId: ThreadId.make("thread-claude-provider-pin-native"),
+                settings: { ...DEFAULT_CLAUDE_SETTINGS, customModels: ["ninfer-local"] },
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+                  ANTHROPIC_CUSTOM_HEADERS: "X-Keep: 1",
+                },
+              });
+              yield* h.startTurn("native claude turn");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok"),
+                F.result({ result: "ok" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+              assert.equal(
+                h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS,
+                `X-Keep: 1\n${CLIPROXY_PROVIDER_HEADER}: claude`,
+              );
+
+              // Switching the same thread to a configured custom/local model omits X-CLIProxy-Provider.
+              yield* h.startTurn("custom local model turn", {
+                modelSelection: {
+                  instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+                  model: "ninfer-local",
+                },
+              });
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok custom"),
+                F.result({ result: "ok custom" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+              assert.equal(h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS, "X-Keep: 1");
+            }).pipe(Effect.provide(cliproxySettingsLayer)),
+          );
+
+          // 2. Non-CLIProxy local endpoint (e.g. direct ninfer-local server) omits X-CLIProxy-Provider.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId: ThreadId.make("thread-claude-provider-pin-local"),
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8080",
+                  ANTHROPIC_CUSTOM_HEADERS: "X-Local: 1",
+                },
+              });
+              yield* h.startTurn("local custom endpoint");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok local"),
+                F.result({ result: "ok local" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+              assert.equal(h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS, "X-Local: 1");
+            }).pipe(Effect.provide(cliproxySettingsLayer)),
+          );
+
+          // 3. Direct Anthropic URL omits X-CLIProxy-Provider.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId: ThreadId.make("thread-claude-provider-pin-direct"),
+                environment: {
+                  ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+                  ANTHROPIC_CUSTOM_HEADERS: "X-Direct: 1",
+                },
+              });
+              yield* h.startTurn("direct anthropic");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok direct"),
+                F.result({ result: "ok direct" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+              assert.equal(h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS, "X-Direct: 1");
+            }).pipe(Effect.provide(cliproxySettingsLayer)),
+          );
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+
+    it.effect(
+      "isolates local models with X-CLIProxy-Provider: local, omits pin headers, disables tool search unless explicitly overridden, sets API_TIMEOUT_MS, and honors base_url_path",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-claude-local-llm");
+          const overrideThreadId = ThreadId.make("thread-claude-local-llm-ts-override");
+          const affinityCalls: Array<unknown> = [];
+          const localModelId = "qwen3.8-27b-quasar";
+          const localLaunch = {
+            baseUrlPath: "/local/claude",
+            modelId: localModelId,
+            proxyProvider: "local",
+            disableToolSearch: true,
+            maxContextTokens: 262_144,
+            disableIdleTimeout: true,
+            queueWaitTimeoutMs: 86_400_000,
+          };
+          const localModelsLayer = Layer.succeed(
+            CliproxyLocalModels.CliproxyLocalModels,
+            CliproxyLocalModels.CliproxyLocalModels.of({
+              getModelsForHarness: () => Effect.succeed([]),
+              resolveLaunchSpec: (harness, modelId, endpointUrl) =>
+                Effect.succeed(
+                  harness === "claude-code" &&
+                    modelId === localModelId &&
+                    (endpointUrl === undefined || endpointUrl.startsWith("http://127.0.0.1:8317"))
+                    ? ({
+                        sourceId: UsageLimitSourceId.make("cliproxy-local"),
+                        hubUrl: "http://127.0.0.1:8317",
+                        hubOrigin: "http://127.0.0.1:8317",
+                        model: {
+                          id: localModelId,
+                          displayName: "Qwen 3.8 27B Quasar",
+                          provider: "ninfer",
+                          isLocal: true,
+                          harnesses: ["claude-code"],
+                          capabilities: { reasoningEfforts: [] },
+                          servingState: "serving",
+                          launch: { "claude-code": localLaunch },
+                        },
+                        launch: localLaunch,
+                      } as never)
+                    : undefined,
+                ),
+              streamChanges: Stream.empty,
+            }),
+          );
+          const testLayer = Layer.mergeAll(
+            Layer.succeed(CliproxyAccountPinStore, pinStore),
+            Layer.succeed(CliproxySessionAffinityLookup, {
+              lookupSessionAffinity: (input) => {
+                affinityCalls.push(input);
+                return Effect.succeed("should-never-be-called");
+              },
+            }),
+            localModelsLayer,
+          );
+
+          pinStore.pinThreadAccount(threadId, "paid-claude-account-1");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId,
+                modelSelection: {
+                  instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+                  model: localModelId,
+                },
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+                  ANTHROPIC_CUSTOM_HEADERS:
+                    "X-Custom: keep-me\nX-CLIProxy-Pin-Account: paid-1\nX-CLIProxy-Preferred-Account: paid-2",
+                },
+              });
+              yield* h.startTurn("hello local claude");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("hi local"),
+                F.result({ result: "hi local" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+
+              const opts = h.claude.latestOptions();
+              assert.equal(
+                opts?.env?.ANTHROPIC_CUSTOM_HEADERS,
+                `X-Custom: keep-me\n${CLIPROXY_PROVIDER_HEADER}: local`,
+              );
+              assert.equal(opts?.env?.ENABLE_TOOL_SEARCH, "false");
+              assert.equal(opts?.env?.API_TIMEOUT_MS, "86400000");
+              assert.equal(opts?.env?.ANTHROPIC_BASE_URL, "http://127.0.0.1:8317/local/claude");
+              const settingsEnv =
+                typeof opts?.settings === "object" && opts.settings !== null
+                  ? (opts.settings as { readonly env?: Record<string, string> }).env
+                  : undefined;
+              assert.equal(settingsEnv?.ENABLE_TOOL_SEARCH, "false");
+              assert.equal(settingsEnv?.API_TIMEOUT_MS, "86400000");
+              assert.equal(affinityCalls.length, 0);
+            }).pipe(Effect.provide(testLayer)),
+          );
+
+          // Explicit user ENABLE_TOOL_SEARCH=true is respected instead of being forced to false.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId: overrideThreadId,
+                modelSelection: {
+                  instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+                  model: localModelId,
+                },
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+                  ENABLE_TOOL_SEARCH: "true",
+                },
+              });
+              yield* h.startTurn("hello explicit tool search");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok"),
+                F.result({ result: "ok" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+              assert.equal(h.claude.latestOptions()?.env?.ENABLE_TOOL_SEARCH, "true");
+            }).pipe(Effect.provide(testLayer)),
+          );
         }).pipe(Effect.provide(layerAdapterTest)),
     );
   });

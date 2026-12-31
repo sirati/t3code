@@ -552,6 +552,17 @@ export const OrchestrationV2UsageLimitSource = Schema.Literals([
 ]);
 export type OrchestrationV2UsageLimitSource = typeof OrchestrationV2UsageLimitSource.Type;
 
+export const OrchestrationV2UsageLimitInfo = Schema.Struct({
+  resumeAt: Schema.NullOr(IsoDateTime),
+  resetsAt: Schema.NullOr(IsoDateTime),
+  source: OrchestrationV2UsageLimitSource,
+  reason: Schema.String,
+  providerInstanceId: ProviderInstanceId,
+  model: Schema.NullOr(Schema.String),
+  budgetBucket: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+});
+export type OrchestrationV2UsageLimitInfo = typeof OrchestrationV2UsageLimitInfo.Type;
+
 export const OrchestrationV2LimitRecovery = Schema.Struct({
   requestId: Schema.optional(CommandId),
   runId: RunId,
@@ -1119,6 +1130,7 @@ export const OrchestrationV2ExecutionNode = Schema.Struct({
     "pending",
     "running",
     "waiting",
+    "usage_limited",
     "completed",
     "interrupted",
     "failed",
@@ -1254,11 +1266,13 @@ export const OrchestrationV2Subagent = Schema.Struct({
     "pending",
     "running",
     "waiting",
+    "usage_limited",
     "completed",
     "failed",
     "cancelled",
     "interrupted",
   ]),
+  usageLimit: Schema.optional(Schema.NullOr(OrchestrationV2UsageLimitInfo)),
   /**
    * An `idle` provider-native child that is still alive and waits to be woken, such as an
    * Antigravity swarm worker on `swarm_wait`. It stays `idle` so it holds neither its run nor its
@@ -1299,7 +1313,12 @@ export const canStopNativeSubagent = (
 export function isOrchestrationV2WorkActive(
   status: OrchestrationV2ExecutionNode["status"],
 ): boolean {
-  return status === "pending" || status === "running" || status === "waiting";
+  return (
+    status === "pending" ||
+    status === "running" ||
+    status === "waiting" ||
+    status === "usage_limited"
+  );
 }
 
 export const OrchestrationV2SubagentReparented = Schema.Struct({
@@ -2082,6 +2101,7 @@ export const OrchestrationV2TurnItemStatus = Schema.Literals([
   "pending",
   "running",
   "waiting",
+  "usage_limited",
   "completed",
   "failed",
   "cancelled",
@@ -2586,6 +2606,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
       prompt: Schema.String,
       progress: Schema.optional(Schema.String),
+      usageLimit: Schema.optional(Schema.NullOr(OrchestrationV2UsageLimitInfo)),
       result: Schema.NullOr(Schema.String),
       /** Omitted on the wire by body deduplication or `compactItemBodies`; restore from subagent `subagentId` or fetch via `getTurnItem`. */
       promptOmitted: DedupedBodyMarker,

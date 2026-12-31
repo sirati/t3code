@@ -6318,7 +6318,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               WHERE thread_id = ${threadId} AND status IN ('pending','waiting')
               UNION
               SELECT parent_node_id FROM orchestration_v2_projection_subagents
-              WHERE thread_id = ${threadId} AND status IN ('pending','starting','running','waiting')
+              WHERE thread_id = ${threadId} AND status IN ('pending','starting','running','waiting','usage_limited')
               UNION
               SELECT node_id FROM orchestration_v2_projection_provider_turns
                 INDEXED BY orchestration_v2_projection_provider_turns_live_idx
@@ -6838,7 +6838,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               -- Covering indexes let us skip the prompts of unrelated tasks.
               SELECT rowid FROM orchestration_v2_projection_subagents
               WHERE thread_id = ${threadId}
-                AND status IN ('pending','starting','running','waiting','idle')
+                AND status IN ('pending','starting','running','waiting','usage_limited','idle')
               UNION ALL
               SELECT rowid FROM orchestration_v2_projection_subagents
               WHERE thread_id = ${threadId}
@@ -14361,6 +14361,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       )
                   )
                 )
+              )
+              AND NOT (
+                r.status IS 'failed'
+                AND json_extract(t.payload_json, '$.limitRecovery.runId') IS r.run_id
+                AND json_extract(t.payload_json, '$.limitRecovery.autoResume') IS 1
               )
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs active

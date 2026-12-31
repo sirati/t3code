@@ -52,6 +52,8 @@ import { useComposerResume } from "./chat/useComposerResume";
 import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
 import { closeThreadFindIn, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
 import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
+import { findActiveLocalModelRun } from "@t3tools/client-runtime/state/local-model-status";
+import { useLocalModelQueueBannerItem } from "./chat/LocalModelQueueBanner";
 import { useUsageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
 import {
   isThreadEnvironmentLocked,
@@ -3296,13 +3298,30 @@ export default function ChatView(props: ChatViewProps) {
     );
     return item ? [item] : [];
   });
+  const activeLocalModelRun = findActiveLocalModelRun(serverProjection?.runs);
+  const localModelQueueBanner = useLocalModelQueueBannerItem(
+    {
+      providers: providerStatuses,
+      modelSelection:
+        activeLocalModelRun?.modelSelection ??
+        (composerModelSelectionApplies ? composerSelectedModelSelection : null) ??
+        composerThreadModelSelection ??
+        composerSelectedModelSelection ??
+        activeProjectDefaultModelSelection ??
+        null,
+      isRunning: isWorking || activeLocalModelRun !== null,
+    },
+    messages,
+  );
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
           runId: limitRecoveryRun.runId,
           errorCode: serverRuntime?.lastErrorCode ?? null,
           resetAt: limitRecoveryResetAt,
-          isRetry: limitRecoveryResetAt !== (activeThreadShell.runtime?.usageLimitResetAt ?? null),
+          isRetry:
+            activeThreadShell.limitRecovery?.source !== "cliproxy" &&
+            limitRecoveryResetAt !== (activeThreadShell.runtime?.usageLimitResetAt ?? null),
           stoppedAt:
             limitRecoveryRun.completedAt ??
             limitRecoveryRun.requestedAt ??
@@ -3390,6 +3409,7 @@ export default function ChatView(props: ChatViewProps) {
             ),
           ]
         : [];
+    const localModelQueueItems = localModelQueueBanner === null ? [] : [localModelQueueBanner];
     const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
     const codexCliItems =
       codexCliNotice === null || limitRecoveryBanner !== null || activePendingApproval !== null
@@ -3430,6 +3450,7 @@ export default function ChatView(props: ChatViewProps) {
         ...feedbackBannerItems,
         ...mailboxWorkingReminderItems,
         ...fallbackItems,
+        ...localModelQueueItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
         ...usageLimitsItems,
@@ -3445,6 +3466,7 @@ export default function ChatView(props: ChatViewProps) {
       ...feedbackBannerItems,
       ...mailboxWorkingReminderItems,
       ...fallbackItems,
+      ...localModelQueueItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
       ...usageLimitsItems,

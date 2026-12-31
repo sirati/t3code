@@ -70,7 +70,12 @@ export function reconcileProjectedSubagent<
   agent: Agent | null | undefined,
   childShell: SubagentShellTimingSource | null | undefined,
 ): Agent | null {
-  if (!agent || !childShell || isOrchestrationV2WorkActive(agent.status)) return agent ?? null;
+  if (
+    !agent ||
+    !childShell ||
+    (isOrchestrationV2WorkActive(agent.status) && agent.status !== "usage_limited")
+  )
+    return agent ?? null;
   const parsed = Date.parse(agent.completedAt ?? agent.updatedAt ?? agent.startedAt ?? "");
   const timing = resolveShellReconciledSubagentTiming(
     Number.isFinite(parsed) ? parsed : 0,
@@ -121,6 +126,8 @@ export function hasActiveFamilySubagents(input: {
     Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status"> & {
       readonly id?: ThreadId | undefined;
       readonly title?: string | undefined;
+      readonly lastErrorClass?: OrchestrationV2ThreadShell["lastErrorClass"] | undefined;
+      readonly limitRecovery?: OrchestrationV2ThreadShell["limitRecovery"] | undefined;
     }
   >;
   readonly reopenedRemoteTaskIds: ReadonlySet<NodeId>;
@@ -164,6 +171,8 @@ export function deriveProactiveSubagentsKey(input: {
   readonly childSubagentShells: ReadonlyArray<
     Pick<OrchestrationV2ThreadShell, "id" | "activityRunStatus" | "status"> & {
       readonly title?: string | undefined;
+      readonly lastErrorClass?: OrchestrationV2ThreadShell["lastErrorClass"] | undefined;
+      readonly limitRecovery?: OrchestrationV2ThreadShell["limitRecovery"] | undefined;
     }
   >;
   readonly reopenedRemoteTaskIds?: ReadonlySet<NodeId> | undefined;

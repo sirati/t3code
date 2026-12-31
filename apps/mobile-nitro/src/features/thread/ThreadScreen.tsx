@@ -230,6 +230,8 @@ import {
   TimelineEntry,
   type TimelineRow,
 } from "./Timeline.tsx";
+import { findActiveLocalModelRun } from "@t3tools/client-runtime/state/local-model-status";
+import { LocalModelQueueCard } from "./LocalModelQueueCard.tsx";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard.tsx";
 import {
   syncWorktreeSetupDetails,
@@ -1390,6 +1392,9 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       userInput,
     ],
   );
+  const activeLocalModelRun = findActiveLocalModelRun(projection?.runs);
+  const localModelSelection = activeLocalModelRun?.modelSelection ?? shell?.modelSelection ?? null;
+  const localModelRunActive = runControls.busy || activeLocalModelRun !== null;
   const composerAccessory = useMemo(
     () => (
       <>
@@ -1402,6 +1407,13 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
             key={shell.latestRun?.runId}
             thread={shell}
             environmentId={environmentId}
+          />
+        ) : null}
+        {shell ? (
+          <LocalModelQueueCard
+            providers={providers}
+            modelSelection={localModelSelection}
+            isRunning={localModelRunActive}
           />
         ) : null}
         <ChildThreadApprovals threadRef={threadRef} />
@@ -1450,8 +1462,11 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       guestShare,
       hasSubagents,
       hideAccessory,
+      localModelRunActive,
+      localModelSelection,
       missingWorkspace,
       openThreadReview,
+      providers,
       runControls.queuedCount,
       shell,
       sideChatsShown,

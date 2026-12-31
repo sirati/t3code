@@ -6,6 +6,7 @@ import { toastReadAloudError } from "./ReadAloudButton";
 import { T, useGT, useMessages, Var } from "gt-react";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
+import { selectTimelinePostboxItems } from "@t3tools/client-runtime/state/postbox";
 import {
   historyGapSeamsByRow,
   INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE,
@@ -25,7 +26,9 @@ import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
 import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
 import { WorkLogBlock, WorkLogRow } from "./WorkLog";
+import { PostboxTimelineOverlayRows } from "./PostboxTimelineRows";
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
+import type { PostboxThreadState } from "@t3tools/contracts/agentCity";
 import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
 import {
   type EnvironmentId,
@@ -394,6 +397,7 @@ interface MessagesTimelineProps {
   activeFindMatch?: ThreadFindMatch | null;
   findNavigationId?: number;
   turnNavigationRef?: Ref<TimelineTurnNavigation>;
+  postboxState?: PostboxThreadState | null | undefined;
 }
 
 export interface TimelineTurnNavigation {
@@ -508,6 +512,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   emptyPlaceholderInset,
   topFadeEnabled = false,
   historyControls,
+  postboxState = null,
 }: MessagesTimelineProps) {
   const m = useMessages();
   const windowsHost = useAtomValue(
@@ -893,9 +898,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
     : -1;
   const restoringAlwaysRender =
     restoringThreadPosition && restoreRowIndex >= 0 ? { indices: [restoreRowIndex] } : undefined;
+  const timelinePostbox = selectTimelinePostboxItems(postboxState);
+  const hasTimelinePostbox =
+    timelinePostbox.processingItems.length > 0 || timelinePostbox.escalatedItems.length > 0;
   const empty =
     rows.length === 0 &&
     unmatchedPendingApprovals.length === 0 &&
+    !hasTimelinePostbox &&
     !isWorking &&
     parentThreadLink === null &&
     historyControls === undefined &&
@@ -1983,6 +1992,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
         <div ref={observeLaneWidth} className="chat-content-lane h-0" />
       </div>
       {gapControls(null)}
+      {hasTimelinePostbox ? (
+        <PostboxTimelineOverlayRows
+          environmentId={activeThreadEnvironmentId}
+          processingItems={timelinePostbox.processingItems}
+          escalatedItems={timelinePostbox.escalatedItems}
+          onOpenThread={onOpenThread}
+        />
+      ) : null}
       {footer}
       {unmatchedPendingApprovals.length > 0 ? (
         <TimelineRowCtx value={sharedState}>

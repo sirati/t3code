@@ -99,6 +99,7 @@ import {
   type ThreadView,
 } from "./threadViews.ts";
 import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
+import { MailboxHarnessConfigMap } from "./agentCity.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -1636,6 +1637,10 @@ export const ServerSettings = Schema.Struct({
   speechPostProcessingModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  // Null auto-selects a lightweight triage model (such as gemini-4-hydrogen) for Agent City postboxes and routing.
+  triageModelSelection: Schema.NullOr(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   projectAgentBrowserAccessOverrides: Schema.Record(ProjectId, Schema.Boolean).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
@@ -1897,6 +1902,10 @@ export const ServerSettings = Schema.Struct({
   /** Run scheduled thread reminders in an isolated cache-preserving fork before notifying main. */
   forkScheduledReminders: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_FORK_SCHEDULED_REMINDERS)),
+  ),
+  /** Per-harness Agent City mailbox model and quota fallback overrides. */
+  mailboxHarnessConfigs: MailboxHarnessConfigMap.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
@@ -2475,6 +2484,7 @@ export const ServerSettingsPatch = Schema.Struct({
   speechModelUnloadTimeout: Schema.optionalKey(SpeechModelUnloadTimeout),
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
   speechPostProcessingModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  triageModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   projectAgentBrowserAccessOverrides: Schema.optionalKey(
     Schema.Record(ProjectId, Schema.NullOr(Schema.Boolean)),
   ),
@@ -2637,6 +2647,7 @@ export const ServerSettingsPatch = Schema.Struct({
   defaultWorkspaceId: Schema.optionalKey(T3WorkspaceProfileId),
   workspacesUpdatedAt: Schema.optionalKey(Schema.String),
   forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
+  mailboxHarnessConfigs: Schema.optionalKey(MailboxHarnessConfigMap),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

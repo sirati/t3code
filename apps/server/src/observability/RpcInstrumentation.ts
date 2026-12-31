@@ -132,6 +132,14 @@ const RPC_AGGREGATES = {
   [WS_METHODS.workflowsGetDefinition]: "workflows",
   [WS_METHODS.workflowsSaveDefinition]: "workflows",
   [WS_METHODS.workflowsDeleteDefinition]: "workflows",
+  [WS_METHODS.agentCityList]: "agentCity",
+  [WS_METHODS.agentCityGet]: "agentCity",
+  [WS_METHODS.agentCityCreate]: "agentCity",
+  [WS_METHODS.agentCityRouteMessage]: "agentCity",
+  [WS_METHODS.agentCityCompactThread]: "agentCity",
+  [WS_METHODS.agentCityForkHandoff]: "agentCity",
+  [WS_METHODS.agentCityMailboxSend]: "agentCity",
+  [WS_METHODS.agentCityMailboxList]: "agentCity",
   [WS_METHODS.scheduledTasksSubscribe]: "scheduledTasks",
   [WS_METHODS.homeWidgetsSubscribe]: "homeWidgets",
   [WS_METHODS.homeWidgetsDelete]: "homeWidgets",
@@ -305,6 +313,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.workspaceProfilesSetDefault]: "workspaceProfiles",
   [WS_METHODS.workspaceProfilesSetThreadVisibility]: "workspaceProfiles",
   [WS_METHODS.workspaceProfilesSubscribeThreadStates]: "workspaceProfiles",
+  [WS_METHODS.agentCityPostboxGetState]: "agentCity",
+  [WS_METHODS.agentCityPostboxSubscribe]: "agentCity",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 /** Every RPC method name. A method tag outside this set is not a name from the code. */

@@ -682,6 +682,13 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("beta workflow durable runs automation steps schedule webhook folder")],
   },
   {
+    id: "triage-model",
+    title: msg("Postbox & router triage model"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    searchTerms: [msg("agent city postbox mailbox router hydrogen lightweight triage model")],
+  },
+  {
     id: "background-compaction-beta",
     title: msg("Background compaction"),
     to: "/settings/labs",

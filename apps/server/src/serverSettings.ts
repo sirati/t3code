@@ -273,8 +273,12 @@ export interface SettingsClient {
   readonly secretReferences: boolean;
   readonly httpUsageLimitSources?: boolean;
   readonly workspaceProfiles?: boolean;
+  /** Client supports native Postbox UI. */
+  readonly postboxUi?: boolean;
   /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
+  /** Client renders transient provider-error auto-retry natively instead of vanilla fallback. */
+  readonly providerErrorRecovery?: boolean;
 }
 
 export function redactServerSettingsForClient(

@@ -3756,11 +3756,70 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
       );
       assert.lengthOf(activeOnlyShell.archivedThreads, 0);
+      const archivedSubagentId = ThreadId.make("thread-archived-subagent");
+      const archivedImplicitForkId = ThreadId.make("fork-send:archived-legacy");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("runtime-layer-lifecycle-create-subagent"),
+        threadId: archivedSubagentId,
+        projectId,
+        title: "Archived Subagent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        subagentParent: { parentThreadId: joinerId, rootThreadId: joinerId },
+        createdBy: "system",
+        creationSource: "server",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("runtime-layer-lifecycle-archive-subagent"),
+        threadId: archivedSubagentId,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("runtime-layer-lifecycle-create-implicit"),
+        threadId: archivedImplicitForkId,
+        projectId,
+        title: "[Fork] Legacy Archived",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "system",
+        creationSource: "server",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("runtime-layer-lifecycle-archive-implicit"),
+        threadId: archivedImplicitForkId,
+      });
+
       const archiveOnlyShell = yield* orchestrator.getShellSnapshot({ location: "archive" });
       assert.lengthOf(archiveOnlyShell.threads, 0);
       assert.include(
         archiveOnlyShell.archivedThreads.map((thread) => thread.id),
         threadId,
+      );
+      assert.notInclude(
+        archiveOnlyShell.archivedThreads.map((thread) => thread.id),
+        archivedSubagentId,
+      );
+      assert.notInclude(
+        archiveOnlyShell.archivedThreads.map((thread) => thread.id),
+        archivedImplicitForkId,
+      );
+      // Explicit threadIds lookups still return the archived rows when specifically requested.
+      const explicitArchived = yield* orchestrator.getShellSnapshot({
+        location: "archive",
+        threadIds: [archivedSubagentId, archivedImplicitForkId],
+      });
+      assert.includeMembers(
+        explicitArchived.archivedThreads.map((thread) => thread.id),
+        [archivedSubagentId, archivedImplicitForkId],
       );
       assert.deepEqual(
         shellStreamItemFromThreadShell({
@@ -6527,6 +6586,14 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "manual-snooze",
     "auto-settle",
     "auto-settle-disabled",
+    "stop-before-arm",
+    "stop-before-arm-mismatched-recovery",
+    "proxy-available",
+    "proxy-no-reset",
+    "proxy-stale-reset",
+    "proxy-stop",
+    "proxy-manual-race",
+    "proxy-timer-race",
   ] as const)("guards a scheduled usage-limit continuation against %s", (scenario) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -6605,7 +6672,13 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
                 message: "Plan limit reached.",
                 code: "usageLimitExceeded",
                 retryable: null,
-                resetAt,
+                resetAt:
+                  scenario === "proxy-no-reset"
+                    ? null
+                    : scenario === "proxy-stale-reset"
+                      ? DateTime.formatIso(now)
+                      : resetAt,
+                ...(scenario.startsWith("proxy-") ? { proxyRecoveryId: "K5wVx3M9Sq1zAx7B" } : {}),
               },
             },
           },
@@ -6667,6 +6740,60 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       const shell = (yield* orchestrator.getShellSnapshot()).threads.find(
         (thread) => thread.id === threadId,
       )!;
+      if (scenario.startsWith("proxy-")) {
+        assert.equal(shell.proxyRecoveryId, "K5wVx3M9Sq1zAx7B");
+        const arm = limitRecoveryCommand(shell, true, DateTime.toEpochMillis(now))!;
+        yield* orchestrator.dispatch(arm);
+        const armed = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        )!;
+        assert.isNull(limitRecoveryCommand(armed, true, DateTime.toEpochMillis(now)));
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const candidates = yield* projections.getLimitRecoveryCandidates({
+          now,
+          autoResume: true,
+          snooze: false,
+        });
+        assert.isTrue(candidates.some((candidate) => candidate.id === threadId));
+        const available = limitRecoveryCommand(
+          armed,
+          true,
+          DateTime.toEpochMillis(now),
+          false,
+          true,
+        )!;
+        assert.equal((yield* orchestrator.getThreadProjection(threadId)).runs.length, 1);
+        if (scenario === "proxy-stop") {
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("proxy:stop"),
+            threadId,
+          });
+        } else if (scenario === "proxy-manual-race") {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("proxy:manual"),
+            messageId: MessageId.make("proxy:manual"),
+            threadId,
+            manualContinuationOfRunId: run.id,
+            text: "Continue",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        } else if (scenario === "proxy-timer-race") {
+          yield* TestClock.adjust("1 minute");
+          const timer = limitRecoveryCommand(armed, true, Date.parse(resetAt))!;
+          assert.equal(timer.commandId, available.commandId);
+          yield* orchestrator.dispatch(timer);
+        }
+        yield* orchestrator.dispatch(available);
+        yield* orchestrator.dispatch(available);
+        const resumed = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(resumed.runs.length, scenario === "proxy-stop" ? 1 : 2);
+        return;
+      }
       const arm = limitRecoveryCommand(shell, true, DateTime.toEpochMillis(now), false);
       assert(arm?.type === "thread.metadata.update" && arm.limitRecovery != null);
       const automaticArm = {
@@ -6674,6 +6801,58 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         threadId,
         limitRecovery: arm.limitRecovery,
       };
+      const stopBeforeArm =
+        scenario === "stop-before-arm" || scenario === "stop-before-arm-mismatched-recovery";
+      if (stopBeforeArm) {
+        if (scenario === "stop-before-arm-mismatched-recovery") {
+          const current = yield* orchestrator.getThreadProjection(threadId);
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`recovery:older-window:${scenario}`),
+                type: "thread.metadata-updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...current.thread,
+                  limitRecovery: {
+                    runId: run.id,
+                    resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 2 })),
+                    autoResume: true,
+                    snooze: false,
+                  },
+                },
+              },
+            ],
+          });
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make(`recovery:stop:${scenario}`),
+          threadId,
+        });
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        assert.isUndefined(
+          (yield* projections.getLimitRecoveryCandidates({
+            now,
+            autoResume: true,
+            snooze: false,
+          })).find((row) => row.id === threadId),
+        );
+        const stoppedShell = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        )!;
+        assert.isNull(limitRecoveryCommand(stoppedShell, true, DateTime.toEpochMillis(now)));
+        yield* orchestrator.autoArmLimitRecovery(automaticArm);
+        assert.deepEqual((yield* orchestrator.getThreadProjection(threadId)).thread.limitRecovery, {
+          runId: run.id,
+          resetAt,
+          autoResume: false,
+          snooze: false,
+          requestId: CommandId.make(`recovery:stop:${scenario}`),
+        });
+        return;
+      }
       yield* orchestrator.autoArmLimitRecovery(automaticArm);
       let armedShell = (yield* orchestrator.getShellSnapshot()).threads.find(
         (thread) => thread.id === threadId,

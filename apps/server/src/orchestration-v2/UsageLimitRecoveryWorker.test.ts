@@ -2,15 +2,22 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProjectId,
   RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -27,14 +34,17 @@ import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
   makeRun,
@@ -45,6 +55,397 @@ import {
 } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { cliproxyRouteModelFor, makeSweep } from "./UsageLimitRecoveryWorker.ts";
+
+const makeCliproxyTestLayer = (overrides: Partial<CliproxyRecovery.CliproxyRecovery["Service"]>) =>
+  Layer.succeed(CliproxyRecovery.CliproxyRecovery, {
+    lookup: () => Effect.succeed("waiting" as const),
+    watch: () => Effect.succeed("expired" as const),
+    wait: () => Effect.succeed("expired" as const),
+    waitForRoute: () => Effect.succeed("available" as const),
+    checkRouteAvailability: () =>
+      Effect.succeed({
+        status: "unknown" as const,
+        retryAt: null,
+        source: "cliproxy" as const,
+      }),
+    watchRouteAvailability: () => Effect.succeed("unsupported" as const),
+    ...overrides,
+  });
+
+const makeProxySweepLayer = (input: {
+  readonly name: string;
+  readonly onDispatch: (
+    command: OrchestrationV2ServerCommand,
+    sink: EventSink.EventSinkV2["Service"],
+    projections: ProjectionStore.ProjectionStoreV2["Service"],
+  ) => Effect.Effect<void>;
+  readonly recovery: Partial<CliproxyRecovery.CliproxyRecovery["Service"]>;
+  readonly providers?: ReadonlyArray<ServerProvider>;
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
+}) => {
+  const settings = {
+    autoResumeLimitedThreads: true,
+    snoozeLimitedThreads: false,
+    usageLimitSources: {
+      [UsageLimitSourceId.make("hub")]: {
+        kind: "cliproxy" as const,
+        url: "https://hub.test",
+        managementKey: "key",
+        enabled: true,
+      },
+    },
+    ...input.settings,
+  };
+  const databaseLayer = SqlitePersistence.layerMemory;
+  const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+    { name: input.name },
+    ProviderAdapterRegistry.layerFromAdapters([]),
+    { databaseLayer, runEffectWorker: false, settings },
+  );
+  const interceptedThreads = Layer.effect(
+    ThreadManagement.ThreadManagementService,
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      return ThreadManagement.ThreadManagementService.of({
+        ...threads,
+        dispatch: (command) =>
+          input
+            .onDispatch(command, sink, projections)
+            .pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+      });
+    }),
+  ).pipe(Layer.provide(baseRuntime));
+  return Layer.mergeAll(
+    baseRuntime,
+    interceptedThreads,
+    makeCliproxyTestLayer(input.recovery),
+    ServerSettings.layerTest(settings),
+    ...(input.providers === undefined ? [] : [ProviderRegistryMock.layer(input.providers)]),
+  );
+};
+
+const seedProxyCandidate = (input: {
+  readonly sink: EventSink.EventSinkV2["Service"];
+  readonly name: string;
+  readonly now: DateTime.Utc;
+  readonly resetAt: string | null;
+  readonly ticket?: string;
+  readonly providerInstanceId?: ProviderInstanceId;
+  readonly model?: string;
+}) => {
+  const threadId = ThreadId.make(`recover:${input.name}`);
+  const runId = RunId.make(`recover:${input.name}:run`);
+  const ticket = input.ticket ?? `ticket${input.name}`.padEnd(16, "x");
+  const instanceId = input.providerInstanceId ?? ProviderInstanceId.make("claudeAgent");
+  const thread = makeThread(threadId, input.now, {
+    providerInstanceId: instanceId,
+    modelSelection: {
+      instanceId,
+      model: input.model ?? "claude-opus-5-5",
+    },
+    limitRecovery: {
+      runId,
+      resetAt: input.resetAt,
+      proxyRecoveryId: ticket,
+      autoResume: true,
+      requestId: CommandId.make(`recover:${input.name}:request`),
+    },
+  });
+  const run = makeRun(threadId, runId, input.now, {
+    status: "failed",
+    completedAt: input.now,
+    providerInstanceId: instanceId,
+  });
+  return input.sink
+    .write({
+      events: [
+        threadCreatedEvent(`event:${input.name}:thread`, thread, input.now),
+        runEvent(`event:${input.name}:run`, "run.created", run, input.now),
+        turnItemUpdatedEvent(
+          `event:${input.name}:error`,
+          {
+            id: TurnItemId.make(`item:${input.name}:error`),
+            threadId,
+            runId,
+            nodeId: run.rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: null,
+            startedAt: input.now,
+            completedAt: input.now,
+            updatedAt: input.now,
+            type: "error",
+            failure: makeProviderFailure({
+              class: "usage_limit",
+              message: "Rate limited",
+              resetAt: input.resetAt,
+              proxyRecoveryId: ticket,
+            }),
+          },
+          input.now,
+        ),
+      ],
+    })
+    .pipe(Effect.as({ thread, run }));
+};
+
+it.effect.each([
+  "available",
+  "cancelled",
+  "expired",
+  "past-reset-available",
+  "past-reset-expired",
+] as const)(
+  "waits without dispatching model work and handles a subscription becoming %s",
+  (ending) =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const released = yield* Deferred.make<void>();
+      const outcome = yield* Deferred.make<"available" | "expired">();
+      const dispatched = yield* Deferred.make<OrchestrationV2ServerCommand>();
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const now = yield* DateTime.now;
+      const resetAt = ending.startsWith("past-reset")
+        ? DateTime.formatIso(DateTime.add(now, { minutes: 1 }))
+        : null;
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const { thread } = yield* seedProxyCandidate({
+          sink,
+          name: "thread",
+          now,
+          resetAt,
+          ticket: "K5wVx3M9Sq1zAx7B",
+          providerInstanceId: ProviderInstanceId.make("opencode"),
+        });
+        const sweep = yield* makeSweep;
+        yield* sweep();
+        yield* Deferred.await(started);
+        yield* sweep();
+        assert.lengthOf(commands, 0);
+        if (resetAt !== null) {
+          yield* TestClock.adjust("1 minute");
+          yield* sweep();
+          assert.lengthOf(commands, 0);
+        }
+        if (ending === "cancelled") {
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("event:thread:disarm"),
+                type: "thread.metadata-updated",
+                threadId: thread.id,
+                providerInstanceId: thread.providerInstanceId,
+                occurredAt: yield* DateTime.now,
+                payload: {
+                  ...thread,
+                  limitRecovery: {
+                    ...thread.limitRecovery!,
+                    autoResume: false,
+                  },
+                },
+              },
+            ],
+          });
+          yield* sweep();
+          yield* Deferred.await(released);
+          yield* Deferred.succeed(outcome, "available");
+          assert.lengthOf(commands, 0);
+        } else {
+          yield* Deferred.succeed(outcome, ending.endsWith("available") ? "available" : "expired");
+          yield* Deferred.await(released);
+          if (ending.endsWith("available")) {
+            // The next sweep resumes it, with the thread as it is by then.
+            yield* Effect.yieldNow;
+            yield* sweep();
+            const command = yield* Deferred.await(dispatched);
+            if (command.type !== "message.dispatch") return assert.fail("Expected a continuation");
+            assert.equal(command.threadId, thread.id);
+            assert.lengthOf(commands, 1);
+          } else {
+            yield* sweep();
+            assert.lengthOf(commands, ending === "past-reset-expired" ? 1 : 0);
+          }
+        }
+      }).pipe(
+        Effect.provide(
+          makeProxySweepLayer({
+            name: `proxy-wait-${ending}`,
+            onDispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+              }).pipe(Effect.andThen(Deferred.succeed(dispatched, command)), Effect.asVoid),
+            recovery: {
+              wait: () =>
+                Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(outcome)),
+                  Effect.ensuring(Deferred.succeed(released, undefined)),
+                ),
+            },
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("resumes every thread a freed route unblocks, one every ten seconds", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const resumed: Array<string> = [];
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      for (const name of ["a", "b", "c"]) {
+        yield* seedProxyCandidate({ sink, name, now, resetAt: null });
+      }
+      const sweep = yield* makeSweep;
+      yield* sweep();
+      yield* Effect.yieldNow;
+      yield* sweep();
+      assert.lengthOf(resumed, 1);
+      yield* TestClock.adjust("5 seconds");
+      yield* sweep();
+      assert.lengthOf(resumed, 1);
+      yield* TestClock.adjust("5 seconds");
+      yield* sweep();
+      assert.lengthOf(resumed, 2);
+      yield* TestClock.adjust("10 seconds");
+      yield* sweep();
+      assert.deepEqual(resumed, ["recover:a", "recover:b", "recover:c"]);
+    }).pipe(
+      Effect.provide(
+        makeProxySweepLayer({
+          name: "proxy-spacing",
+          onDispatch: (command, sink) =>
+            Effect.gen(function* () {
+              if (command.type !== "message.dispatch")
+                return yield* Effect.die("expected a resume");
+              resumed.push(command.threadId);
+              const at = yield* DateTime.now;
+              yield* sink
+                .write({
+                  events: [
+                    runEvent(
+                      `event:resumed:${command.threadId}`,
+                      "run.created",
+                      makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                        ordinal: 2,
+                        status: "running",
+                      }),
+                      at,
+                    ),
+                  ],
+                })
+                .pipe(Effect.orDie);
+            }),
+          recovery: {
+            wait: () => Effect.succeed("available" as const),
+            checkRouteAvailability: () =>
+              Effect.succeed({
+                status: "available" as const,
+                retryAt: null,
+                budgetConfirmed: true,
+                source: "cliproxy" as const,
+              }),
+          },
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("watches account cooldowns for a thread whose ticket the proxy forgot", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const freed = yield* Deferred.make<void>();
+    const routes: Array<CliproxyRecovery.RecoveryRoute> = [];
+    const resumed: Array<string> = [];
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      yield* seedProxyCandidate({
+        sink,
+        name: "lost",
+        now,
+        resetAt: null,
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-5-5",
+      });
+      yield* seedProxyCandidate({
+        sink,
+        name: "lost-ag",
+        now,
+        resetAt: null,
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      });
+      const sweep = yield* makeSweep;
+      yield* sweep();
+      yield* Effect.yieldNow;
+      yield* sweep();
+      assert.lengthOf(resumed, 0);
+      assert.deepEqual(routes, [
+        { provider: "claude", model: "claude-opus-5-5" },
+        { provider: "antigravity", model: "gemini-4-neon" },
+      ]);
+      yield* Deferred.succeed(freed, undefined);
+      yield* Effect.yieldNow;
+      yield* sweep();
+      assert.deepEqual(resumed, ["recover:lost"]);
+      yield* TestClock.adjust("10 seconds");
+      yield* sweep();
+      assert.deepEqual(resumed, ["recover:lost", "recover:lost-ag"]);
+    }).pipe(
+      Effect.provide(
+        makeProxySweepLayer({
+          name: "proxy-fallback",
+          onDispatch: (command, sink) =>
+            Effect.gen(function* () {
+              if (command.type !== "message.dispatch")
+                return yield* Effect.die("expected a resume");
+              resumed.push(command.threadId);
+              const at = yield* DateTime.now;
+              yield* sink
+                .write({
+                  events: [
+                    runEvent(
+                      `event:resumed:${command.threadId}`,
+                      "run.created",
+                      makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                        ordinal: 2,
+                        status: "running",
+                      }),
+                      at,
+                    ),
+                  ],
+                })
+                .pipe(Effect.orDie);
+            }),
+          recovery: {
+            wait: () => Effect.succeed("expired" as const),
+            waitForRoute: (_sources, route) =>
+              Effect.sync(() => routes.push(route)).pipe(
+                Effect.andThen(Deferred.await(freed)),
+                Effect.as("available" as const),
+              ),
+            checkRouteAvailability: () =>
+              Effect.succeed({
+                status: "available" as const,
+                retryAt: null,
+                budgetConfirmed: true,
+                source: "cliproxy" as const,
+              }),
+          },
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
@@ -445,5 +846,838 @@ describe("limitRecoveryCommand arming", () => {
           );
         }).pipe(Effect.provide(layerTest));
       }),
+  );
+});
+
+describe("cliproxyRouteModelFor", () => {
+  it("normalizes Antigravity thought_level suffixes and strips Claude [1m]", () => {
+    assert.equal(
+      cliproxyRouteModelFor("antigravity", "gemini-4-neon", [
+        { id: "thought_level", value: "high" },
+      ]),
+      "gemini-4-neon-high",
+    );
+    assert.equal(
+      cliproxyRouteModelFor("antigravity", "gemini-4-neon-xhigh", [
+        { id: "thought_level", value: "high" },
+      ]),
+      "gemini-4-neon-xhigh",
+    );
+    assert.equal(
+      cliproxyRouteModelFor("antigravity", "claude-opus-5-5", [
+        { id: "thought_level", value: "medium" },
+      ]),
+      "claude-opus-5-5-medium",
+    );
+    assert.equal(cliproxyRouteModelFor("claude", "claude-opus-5-5[1m]"), "claude-opus-5-5");
+    assert.equal(cliproxyRouteModelFor("codex", "gpt-5.4"), "gpt-5.4");
+  });
+});
+
+describe("CLIProxyAPI pre-resume verification, SSE watch, and 15-minute proactive poll", () => {
+  const seedTimedCandidate = (input: {
+    readonly sink: EventSink.EventSinkV2["Service"];
+    readonly name: string;
+    readonly now: DateTime.Utc;
+    readonly resetAt: string | null;
+    readonly providerInstanceId?: ProviderInstanceId;
+    readonly model?: string;
+    readonly autoResume?: boolean;
+    readonly source?: "provider" | "cliproxy" | "backoff";
+  }) => {
+    const threadId = ThreadId.make(`probe:${input.name}`);
+    const runId = RunId.make(`probe:${input.name}:run`);
+    const instanceId = input.providerInstanceId ?? ProviderInstanceId.make("antigravity");
+    const thread = makeThread(threadId, input.now, {
+      providerInstanceId: instanceId,
+      modelSelection: {
+        instanceId,
+        model: input.model ?? "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+      },
+      ...(input.autoResume === false
+        ? {}
+        : {
+            limitRecovery: {
+              runId,
+              resetAt: input.resetAt,
+              ...(input.source ? { source: input.source } : {}),
+              autoResume: true,
+              requestId: CommandId.make(`probe:${input.name}:req`),
+            },
+          }),
+    });
+    const run = makeRun(threadId, runId, input.now, {
+      status: "failed",
+      completedAt: input.now,
+      providerInstanceId: instanceId,
+      modelSelection: thread.modelSelection,
+    });
+    return input.sink
+      .write({
+        events: [
+          threadCreatedEvent(`event:probe:${input.name}:thread`, thread, input.now),
+          runEvent(`event:probe:${input.name}:run`, "run.created", run, input.now),
+          turnItemUpdatedEvent(
+            `event:probe:${input.name}:error`,
+            {
+              id: TurnItemId.make(`item:probe:${input.name}:error`),
+              threadId,
+              runId,
+              nodeId: run.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "failed",
+              title: null,
+              startedAt: input.now,
+              completedAt: input.now,
+              updatedAt: input.now,
+              type: "error",
+              failure: makeProviderFailure({
+                class: "usage_limit",
+                message: "You have reached your Antigravity quota for this period.",
+                resetAt: input.resetAt,
+              }),
+            },
+            input.now,
+          ),
+        ],
+      })
+      .pipe(Effect.as({ thread, run }));
+  };
+
+  it.effect(
+    "postpones silently without dispatching a harness turn when pre-resume probe says still unavailable, resumes on confirmed available, and fails closed on unknown for proxied threads",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const initialReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 60_000));
+        const extendedReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 4 * 60 * 60_000));
+        const dispatches: Array<OrchestrationV2ServerCommand> = [];
+        let probeResult: CliproxyRecovery.RouteAvailabilityResult = {
+          status: "unavailable",
+          retryAt: extendedReset,
+          budgetConfirmed: false,
+          budgetBucket: "gemini-weekly",
+          reason: "pool_exhausted",
+          source: "cliproxy",
+        };
+        const probedModels: Array<string | undefined> = [];
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const { thread } = yield* seedTimedCandidate({
+            sink,
+            name: "verify",
+            now: startAt,
+            resetAt: initialReset,
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+          // Advance past the optimistic 1-minute reset: pre-resume probe says unavailable until +4h.
+          yield* TestClock.adjust("1 minute");
+          yield* sweep();
+          assert.deepEqual(probedModels, ["gemini-4-neon-high"]);
+          // Zero harness turns dispatched!
+          assert.lengthOf(dispatches, 0);
+          // limitRecovery.resetAt & budgetBucket silently updated on the thread.
+          const afterPostpone = yield* projections.getThreadProjection(thread.id);
+          assert.equal(afterPostpone?.thread.limitRecovery?.resetAt, extendedReset);
+          assert.equal(afterPostpone?.thread.limitRecovery?.source, "cliproxy");
+          assert.equal(afterPostpone?.thread.limitRecovery?.budgetBucket, "gemini-weekly");
+
+          // Advance to +4h with CLIProxyAPI reporting budget-confirmed available -> dispatches resume!
+          probeResult = {
+            status: "available",
+            retryAt: null,
+            budgetConfirmed: true,
+            budgetBucket: "gemini-weekly",
+            source: "cliproxy",
+          };
+          yield* TestClock.adjust("4 hours");
+          yield* sweep();
+          assert.lengthOf(dispatches, 1);
+          assert.equal(dispatches[0]?.type, "message.dispatch");
+
+          // Seed a second proxied thread whose probe returns unknown (proxy unreachable) -> MUST NOT blind-resume!
+          const now2 = yield* DateTime.now;
+          const reset2 = DateTime.formatIso(DateTime.add(now2, { minutes: 1 }));
+          yield* seedTimedCandidate({
+            sink,
+            name: "fallback",
+            now: now2,
+            resetAt: reset2,
+            source: "provider",
+          });
+          probeResult = { status: "unknown", retryAt: null, source: "cliproxy" };
+          yield* TestClock.adjust("1 minute");
+          yield* sweep();
+          assert.lengthOf(dispatches, 1);
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "pre-resume-verify",
+              onDispatch: (command, sink) =>
+                Effect.gen(function* () {
+                  dispatches.push(command);
+                  if (command.type === "message.dispatch") {
+                    const at = yield* DateTime.now;
+                    yield* sink
+                      .write({
+                        events: [
+                          runEvent(
+                            `event:resumed:${command.threadId}:${dispatches.length}`,
+                            "run.created",
+                            makeRun(
+                              command.threadId,
+                              RunId.make(`resumed:${command.threadId}:${dispatches.length}`),
+                              at,
+                              { ordinal: 2, status: "running" },
+                            ),
+                            at,
+                          ),
+                        ],
+                      })
+                      .pipe(Effect.orDie);
+                  }
+                }),
+              recovery: {
+                checkRouteAvailability: (_sources, route) =>
+                  Effect.sync(() => {
+                    probedModels.push(route.model);
+                    return probeResult;
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "streams direct SSE availability updates to refresh ETA silently and resumes early on available",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const optimisticReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 3 * 60 * 60_000));
+        const accurateReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 5 * 60 * 60_000));
+        const watchStarted = yield* Deferred.make<void>();
+        const releaseAvailable = yield* Deferred.make<void>();
+        let pushUpdate!: (update: CliproxyRecovery.RouteAvailabilityResult) => Effect.Effect<void>;
+        const resumed: Array<string> = [];
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const { thread } = yield* seedTimedCandidate({
+            sink,
+            name: "sse-direct",
+            now: startAt,
+            resetAt: optimisticReset,
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+          yield* sweep();
+          yield* Deferred.await(watchStarted);
+          assert.lengthOf(resumed, 0);
+
+          // SSE emits a waiting event with accurate ETA -> silently updates limitRecovery without harness turn.
+          yield* pushUpdate({
+            status: "unavailable",
+            retryAt: accurateReset,
+            budgetBucket: "gemini-weekly",
+            source: "cliproxy",
+          });
+          const afterEta = yield* projections.getThreadProjection(thread.id);
+          assert.equal(afterEta?.thread.limitRecovery?.resetAt, accurateReset);
+          assert.equal(afterEta?.thread.limitRecovery?.budgetBucket, "gemini-weekly");
+          assert.lengthOf(resumed, 0);
+
+          // SSE emits available early (well before 5h) -> resumes immediately on next sweep!
+          yield* Deferred.succeed(releaseAvailable, undefined);
+          yield* Effect.yieldNow;
+          yield* sweep();
+          assert.deepEqual(resumed, [thread.id]);
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "direct-sse-watch",
+              onDispatch: (command, sink) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch") return;
+                  resumed.push(command.threadId);
+                  const at = yield* DateTime.now;
+                  yield* sink
+                    .write({
+                      events: [
+                        runEvent(
+                          `event:resumed:${command.threadId}`,
+                          "run.created",
+                          makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                            ordinal: 2,
+                            status: "running",
+                          }),
+                          at,
+                        ),
+                      ],
+                    })
+                    .pipe(Effect.orDie);
+                }),
+              recovery: {
+                checkRouteAvailability: () =>
+                  Effect.succeed({
+                    status: "available" as const,
+                    retryAt: null,
+                    budgetConfirmed: true,
+                    budgetBucket: "gemini-weekly",
+                    source: "cliproxy" as const,
+                  }),
+                watchRouteAvailability: (_sources, _route, onUpdate) =>
+                  Effect.gen(function* () {
+                    pushUpdate = onUpdate ?? (() => Effect.void);
+                    yield* Deferred.succeed(watchStarted, undefined);
+                    yield* Deferred.await(releaseAvailable);
+                    return "available" as const;
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "proactively polls CLIProxyAPI every 15 minutes deduplicated per route and wakes sibling threads without stranding",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const farReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 6 * 60 * 60_000));
+        const updatedReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 4 * 60 * 60_000));
+        const probeCalls: Array<string> = [];
+        const resumed: Array<string> = [];
+        let pollState: "unavailable" | "available" = "unavailable";
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          // Two sibling threads on the same route (one with far reset, one with stripped agy resetAt: null).
+          const a = yield* seedTimedCandidate({
+            sink,
+            name: "poll-a",
+            now: startAt,
+            resetAt: farReset,
+            source: "provider",
+          });
+          const b = yield* seedTimedCandidate({
+            sink,
+            name: "poll-b",
+            now: startAt,
+            resetAt: null,
+            autoResume: false,
+          });
+          // Different Antigravity budget bucket (3P Claude).
+          const c = yield* seedTimedCandidate({
+            sink,
+            name: "poll-claude",
+            now: startAt,
+            resetAt: farReset,
+            model: "claude-opus-5-5",
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+
+          // Sweep 1: probes poll-b to arm the no-reset agy thread and schedules the 15-minute poll.
+          yield* sweep();
+          const bAfterArm = yield* projections.getThreadProjection(b.thread.id);
+          assert.equal(bAfterArm?.thread.limitRecovery?.autoResume, true);
+          assert.equal(bAfterArm?.thread.limitRecovery?.resetAt, updatedReset);
+          assert.deepEqual(probeCalls, ["antigravity:gemini-4-neon-high"]);
+          assert.lengthOf(resumed, 0);
+
+          // 5 minutes later: within 15-minute poll interval -> zero extra probes.
+          yield* TestClock.adjust("5 minutes");
+          yield* sweep();
+          assert.lengthOf(probeCalls, 1);
+
+          // At 15 minutes: Gemini quota recovers while 3P Claude remains unavailable with updated ETA!
+          // Both Gemini threads share one deduplicated proactive poll, 3P Claude gets its own poll,
+          // and dispatching poll-a performs one fresh unmemoized live probe right before dispatch.
+          pollState = "available";
+          yield* TestClock.adjust("10 minutes");
+          yield* sweep();
+          assert.deepEqual(probeCalls.slice(1), [
+            "antigravity:gemini-4-neon-high",
+            "antigravity:claude-opus-5-5-high",
+            "antigravity:gemini-4-neon-high",
+          ]);
+          // First Gemini sibling resumes immediately; second waits 10s spacing without being stranded.
+          assert.deepEqual(resumed, [a.thread.id]);
+          const cAfterPoll = yield* projections.getThreadProjection(c.thread.id);
+          assert.equal(cAfterPoll?.thread.limitRecovery?.resetAt, updatedReset);
+          assert.equal(cAfterPoll?.thread.limitRecovery?.source, "cliproxy");
+          yield* TestClock.adjust("10 seconds");
+          yield* sweep();
+          assert.deepEqual(resumed, [a.thread.id, b.thread.id]);
+          // 3P Claude thread stays waiting on its separate budget!
+          assert.notInclude(resumed, c.thread.id);
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "proactive-poll-15m",
+              onDispatch: (command, sink, projections) =>
+                Effect.gen(function* () {
+                  if (command.type === "thread.metadata.update" && command.limitRecovery) {
+                    const existing = (yield* projections
+                      .getThreadProjection(command.threadId)
+                      .pipe(Effect.orDie))!;
+                    yield* sink
+                      .write({
+                        events: [
+                          {
+                            id: EventId.make(`event:arm:${command.threadId}:${command.commandId}`),
+                            type: "thread.metadata-updated",
+                            threadId: command.threadId,
+                            providerInstanceId: existing.thread.providerInstanceId,
+                            occurredAt: yield* DateTime.now,
+                            payload: {
+                              ...existing.thread,
+                              limitRecovery: {
+                                runId: command.limitRecovery.runId,
+                                resetAt: command.limitRecovery.resetAt,
+                                ...(command.limitRecovery.source
+                                  ? { source: command.limitRecovery.source }
+                                  : {}),
+                                ...(command.limitRecovery.budgetBucket !== undefined
+                                  ? { budgetBucket: command.limitRecovery.budgetBucket }
+                                  : {}),
+                                autoResume: command.limitRecovery.autoResume ?? true,
+                                requestId: command.commandId,
+                              },
+                            },
+                          },
+                        ],
+                      })
+                      .pipe(Effect.orDie);
+                    return;
+                  }
+                  if (command.type !== "message.dispatch") return;
+                  resumed.push(command.threadId);
+                  const at = yield* DateTime.now;
+                  yield* sink
+                    .write({
+                      events: [
+                        runEvent(
+                          `event:resumed:${command.threadId}`,
+                          "run.created",
+                          makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                            ordinal: 2,
+                            status: "running",
+                          }),
+                          at,
+                        ),
+                      ],
+                    })
+                    .pipe(Effect.orDie);
+                }),
+              recovery: {
+                checkRouteAvailability: (_sources, route) =>
+                  Effect.sync(() => {
+                    probeCalls.push(`${route.provider}:${route.model}`);
+                    if (route.model === "gemini-4-neon-high" && pollState === "available") {
+                      return {
+                        status: "available" as const,
+                        retryAt: null,
+                        budgetConfirmed: true,
+                        budgetBucket: "gemini-weekly",
+                        source: "cliproxy" as const,
+                      };
+                    }
+                    return {
+                      status: "unavailable" as const,
+                      retryAt: updatedReset,
+                      budgetConfirmed: false,
+                      budgetBucket:
+                        route.model === "claude-opus-5-5-high" ? "claude" : "gemini-weekly",
+                      source: "cliproxy" as const,
+                    };
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "never resumes when incompatible or unprobed accounts report unverified/plan-ineligible/unconfirmed status and clears stale resetAt to null",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const initialReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 60_000));
+        const resumed: Array<string> = [];
+        let probeResult: CliproxyRecovery.RouteAvailabilityResult = {
+          status: "unavailable",
+          retryAt: null,
+          budgetConfirmed: false,
+          reason: "model_not_supported_by_plan",
+          eligibleCredentials: 0,
+          source: "cliproxy",
+        };
+        let pushWatchUpdate:
+          | ((update: CliproxyRecovery.RouteAvailabilityResult) => Effect.Effect<void>)
+          | undefined;
+        const watchStarted = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const { thread } = yield* seedTimedCandidate({
+            sink,
+            name: "incompatible-account",
+            now: startAt,
+            resetAt: initialReset,
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+
+          // Sweep 1 opens SSE watch while resetAt is still in the future.
+          yield* sweep();
+          yield* Deferred.await(watchStarted);
+          assert.lengthOf(resumed, 0);
+
+          // Direct SSE waiting update with model_not_supported_by_plan clears resetAt to null instead of faking +15m.
+          yield* pushWatchUpdate!({
+            status: "unavailable",
+            retryAt: null,
+            budgetConfirmed: false,
+            reason: "model_not_supported_by_plan",
+            eligibleCredentials: 0,
+            source: "cliproxy",
+          });
+          const afterSse = yield* projections.getThreadProjection(thread.id);
+          assert.isNull(afterSse?.thread.limitRecovery?.resetAt);
+          assert.equal(afterSse?.thread.limitRecovery?.source, "cliproxy");
+
+          // Advance well past original resetAt across unverified_credentials, no_eligible_credentials,
+          // and legacy available-with-budgetConfirmed:false -> NEVER resumes!
+          for (const nextProbe of [
+            {
+              status: "unavailable" as const,
+              retryAt: null,
+              budgetConfirmed: false,
+              reason: "unverified_credentials",
+              source: "cliproxy" as const,
+            },
+            {
+              status: "unavailable" as const,
+              retryAt: null,
+              budgetConfirmed: false,
+              reason: "no_eligible_credentials",
+              eligibleCredentials: 0,
+              source: "cliproxy" as const,
+            },
+            {
+              status: "available" as const,
+              retryAt: null,
+              budgetConfirmed: false,
+              source: "cliproxy" as const,
+            },
+          ]) {
+            probeResult = nextProbe;
+            yield* TestClock.adjust("20 minutes");
+            yield* sweep();
+            assert.lengthOf(resumed, 0);
+            const current = yield* projections.getThreadProjection(thread.id);
+            assert.isNull(current?.thread.limitRecovery?.resetAt);
+          }
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "incompatible-unprobed-account",
+              onDispatch: (command) =>
+                Effect.sync(() => {
+                  if (command.type === "message.dispatch") resumed.push(command.threadId);
+                }),
+              recovery: {
+                checkRouteAvailability: () => Effect.sync(() => probeResult),
+                watchRouteAvailability: (_sources, _route, onUpdate) =>
+                  Effect.gen(function* () {
+                    pushWatchUpdate = onUpdate;
+                    yield* Deferred.succeed(watchStarted, undefined);
+                    return yield* Effect.never;
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "live-verifies every sibling before dispatch and invalidates/re-arms stale SSE available watch when quota exhausts after thread #1 resumes",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const farReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 6 * 60 * 60_000));
+        const exhaustedReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 4 * 60 * 60_000));
+        const firstWatchStarted = yield* Deferred.make<void>();
+        const releaseFirstWatch = yield* Deferred.make<void>();
+        const secondWatchStarted = yield* Deferred.make<void>();
+        let watchCount = 0;
+        let liveProbeCount = 0;
+        const resumed: Array<string> = [];
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const first = yield* seedTimedCandidate({
+            sink,
+            name: "sibling-1",
+            now: startAt,
+            resetAt: farReset,
+            source: "provider",
+          });
+          const second = yield* seedTimedCandidate({
+            sink,
+            name: "sibling-2",
+            now: startAt,
+            resetAt: farReset,
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+
+          // Sweep 1 opens the direct SSE watch for both siblings.
+          yield* sweep();
+          yield* Deferred.await(firstWatchStarted);
+          assert.equal(watchCount, 1);
+
+          // SSE watch fires `available` once -> sweep 2 live-probes and resumes sibling-1 ONLY.
+          yield* Deferred.succeed(releaseFirstWatch, undefined);
+          yield* Effect.yieldNow;
+          yield* sweep();
+          assert.deepEqual(resumed, [first.thread.id]);
+          assert.equal(liveProbeCount, 1);
+
+          // 10s spacing passes -> sweep 3 live-probes before sibling-2, sees quota_exhausted (budget_confirmed:false).
+          // Sibling-2 MUST NOT resume, ETA updates to exhaustedReset, and a fresh SSE watch is re-armed!
+          yield* TestClock.adjust("10 seconds");
+          yield* sweep();
+          assert.deepEqual(resumed, [first.thread.id]);
+          assert.equal(liveProbeCount, 2);
+          yield* Deferred.await(secondWatchStarted);
+          assert.equal(watchCount, 2);
+          const secondAfter = yield* projections.getThreadProjection(second.thread.id);
+          assert.equal(secondAfter?.thread.limitRecovery?.resetAt, exhaustedReset);
+          assert.equal(secondAfter?.thread.limitRecovery?.source, "cliproxy");
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "live-verify-rearm-watch",
+              onDispatch: (command, sink) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch") return;
+                  resumed.push(command.threadId);
+                  const at = yield* DateTime.now;
+                  yield* sink
+                    .write({
+                      events: [
+                        runEvent(
+                          `event:resumed:${command.threadId}`,
+                          "run.created",
+                          makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                            ordinal: 2,
+                            status: "running",
+                          }),
+                          at,
+                        ),
+                      ],
+                    })
+                    .pipe(Effect.orDie);
+                }),
+              recovery: {
+                checkRouteAvailability: () =>
+                  Effect.sync(() => {
+                    liveProbeCount += 1;
+                    if (liveProbeCount === 1) {
+                      return {
+                        status: "available" as const,
+                        retryAt: null,
+                        budgetConfirmed: true,
+                        confirmedAvailableCredentials: 1,
+                        budgetBucket: "gemini-weekly",
+                        source: "cliproxy" as const,
+                      };
+                    }
+                    return {
+                      status: "unavailable" as const,
+                      retryAt: exhaustedReset,
+                      budgetConfirmed: false,
+                      confirmedAvailableCredentials: 0,
+                      reason: "quota_exhausted",
+                      budgetBucket: "gemini-weekly",
+                      source: "cliproxy" as const,
+                    };
+                  }),
+                watchRouteAvailability: () =>
+                  Effect.gen(function* () {
+                    watchCount += 1;
+                    if (watchCount === 1) {
+                      yield* Deferred.succeed(firstWatchStarted, undefined);
+                      yield* Deferred.await(releaseFirstWatch);
+                      return "available" as const;
+                    }
+                    yield* Deferred.succeed(secondWatchStarted, undefined);
+                    return yield* Effect.never;
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "scopes hubs per provider endpoint, never blind-resumes proxied threads on unknown, and preserves timer resume for direct native instances",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const startIso = DateTime.formatIso(startAt);
+        const resetAt = DateTime.formatIso(DateTime.makeUnsafe(startMs + 60_000));
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const proxiedId = ProviderInstanceId.make("claude-proxied");
+        const nativeId = ProviderInstanceId.make("claude-native");
+        const probedUrlsByCall: Array<ReadonlyArray<string>> = [];
+        const resumed: Array<string> = [];
+
+        const makeProvider = (
+          instanceId: ProviderInstanceId,
+          endpoint?: string,
+        ): ServerProvider => ({
+          instanceId,
+          driver: claudeDriver,
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: {
+            status: "authenticated",
+            ...(endpoint === undefined ? {} : { type: "customEndpoint", endpoint }),
+          },
+          checkedAt: startIso,
+          models: [
+            { slug: "claude-opus-5-5", name: "Claude Opus", isCustom: false, capabilities: null },
+          ],
+          slashCommands: [],
+          skills: [],
+        });
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const proxied = yield* seedTimedCandidate({
+            sink,
+            name: "proxied-claude",
+            now: startAt,
+            resetAt,
+            providerInstanceId: proxiedId,
+            model: "claude-opus-5-5",
+            source: "provider",
+          });
+          const native = yield* seedTimedCandidate({
+            sink,
+            name: "native-claude",
+            now: startAt,
+            resetAt,
+            providerInstanceId: nativeId,
+            model: "claude-opus-5-5",
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+
+          // Advance past resetAt while CLIProxyAPI hub-a returns `unknown` (temporarily offline).
+          yield* TestClock.adjust("1 minute");
+          yield* sweep();
+
+          // Direct native instance MUST resume on timer; proxied instance MUST NOT blind-resume!
+          assert.deepEqual(resumed, [native.thread.id]);
+          assert.notInclude(resumed, proxied.thread.id);
+          // Proxied instance probed ONLY its matching hub-a endpoint, never hub-b!
+          assert.deepEqual(probedUrlsByCall, [["https://hub-a.test"]]);
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "endpoint-scope-and-native-timer",
+              providers: [makeProvider(proxiedId, "https://hub-a.test"), makeProvider(nativeId)],
+              settings: {
+                providerInstances: {
+                  [proxiedId]: { driver: claudeDriver },
+                  [nativeId]: { driver: claudeDriver },
+                },
+                usageLimitSources: {
+                  [UsageLimitSourceId.make("hub-a")]: {
+                    kind: "cliproxy" as const,
+                    url: "https://hub-a.test",
+                    managementKey: "key-a",
+                    enabled: true,
+                  },
+                  [UsageLimitSourceId.make("hub-b")]: {
+                    kind: "cliproxy" as const,
+                    url: "https://hub-b.test",
+                    managementKey: "key-b",
+                    enabled: true,
+                  },
+                },
+              },
+              onDispatch: (command, sink) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch") return;
+                  resumed.push(command.threadId);
+                  const at = yield* DateTime.now;
+                  yield* sink
+                    .write({
+                      events: [
+                        runEvent(
+                          `event:resumed:${command.threadId}`,
+                          "run.created",
+                          makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                            ordinal: 2,
+                            status: "running",
+                          }),
+                          at,
+                        ),
+                      ],
+                    })
+                    .pipe(Effect.orDie);
+                }),
+              recovery: {
+                checkRouteAvailability: (sources) =>
+                  Effect.sync(() => {
+                    probedUrlsByCall.push(sources.map((source) => source.url));
+                    return {
+                      status: "unknown" as const,
+                      retryAt: null,
+                      source: "cliproxy" as const,
+                    };
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
   );
 });

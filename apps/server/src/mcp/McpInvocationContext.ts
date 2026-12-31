@@ -1,3 +1,4 @@
+import type { MailboxMessageId } from "@t3tools/contracts/agentCity";
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
@@ -196,6 +197,14 @@ export interface McpInvocationScope {
         readonly taskId: ScheduledTaskId;
       }
     | undefined;
+  /** Set when the calling thread is an active forked postbox triage subthread. */
+  readonly postboxTriage?:
+    | {
+        readonly forkThreadId: ThreadId;
+        readonly messageId?: MailboxMessageId | undefined;
+        readonly ownerThreadId?: ThreadId | undefined;
+      }
+    | undefined;
 }
 
 /** The thread whose agent is calling: one here, or a linked environment's calling through its link. */
@@ -264,6 +273,13 @@ export const scheduledReminderForkOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread !== undefined && scope.scheduledReminderFork !== undefined;
+};
+
+/** `McpSchema.EnabledWhen` for tools only an active forked postbox triage subthread sees. */
+export const postboxTriageOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.postboxTriage !== undefined;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

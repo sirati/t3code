@@ -71,10 +71,19 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
+import { POSTBOX_TRIAGE_THREAD_ID_PREFIX } from "../agentCity/PostboxVanillaProjection.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import { makeKeptSessionMcpRebinder } from "./KeptSessionMcpRebind.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as AgentCityHandlers from "./toolkits/agentCity/handlers.ts";
+import {
+  AgentCityMailboxToolkit,
+  AgentCityToolkit,
+  POSTBOX_TRIAGE_TOOL_NAME_SET,
+  PostboxTriageToolkit,
+} from "./toolkits/agentCity/tools.ts";
 import * as McpRequestDrain from "./McpRequestDrain.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -407,6 +416,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const agentCity = yield* Effect.serviceOption(AgentCityService.AgentCityService);
   // The descriptor reads files, and every forwarded call passes here.
   const environmentLabel = yield* Effect.cachedWithTTL(
     Option.isNone(environment)
@@ -574,6 +584,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined || Option.isNone(scheduledReminderFork)
         ? undefined
         : yield* scheduledReminderFork.value.getForkSession(limited.thread.threadId);
+    const postboxTriage =
+      limited.thread === undefined
+        ? undefined
+        : Option.isSome(agentCity)
+          ? yield* agentCity.value.getActiveTriageSession(limited.thread.threadId)
+          : limited.thread.threadId.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX)
+            ? { forkThreadId: limited.thread.threadId }
+            : undefined;
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -595,6 +613,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
               taskId: reminderForkSession.taskId,
             },
           }),
+      ...(postboxTriage === undefined ? {} : { postboxTriage }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1884,6 +1903,15 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 ).pipe(Layer.provide(PullRequestWatchService.layer));
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
+const layerAgentCityToolkit = servedToolkitRegistration(AgentCityToolkit, AgentCityHandlers.layer);
+const layerAgentCityMailboxToolkit = servedToolkitRegistration(
+  AgentCityMailboxToolkit,
+  AgentCityHandlers.layerMailboxTools,
+);
+const layerPostboxTriageToolkit = servedToolkitRegistration(
+  PostboxTriageToolkit,
+  AgentCityHandlers.layerPostboxTriage,
+);
 
 /** Forked scheduled-reminder tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
 export const layerScheduledReminderToolkit = servedToolkitRegistration(
@@ -1941,6 +1969,8 @@ export const layerTools = Layer.mergeAll(
   layerOrchestratorToolkit,
   layerThreadToolkit,
   layerWorkflowToolkit,
+  layerAgentCityToolkit,
+  layerAgentCityMailboxToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,
@@ -2168,10 +2198,11 @@ const layerDeferredListing = McpServer.visibility(
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
       const scopeValue = Option.getOrUndefined(scope);
       const providerSessionId = scopeValue?.thread?.providerSessionId;
-      // Forked scheduled reminder threads must always see their reminder tools eagerly, even under deferred modes.
+      // Forked scheduled reminder and postbox triage threads must always see their scoped tools eagerly, even under deferred modes.
       if (
-        scopeValue?.scheduledReminderFork !== undefined &&
-        SCHEDULED_REMINDER_TOOL_NAME_SET.has(target)
+        (scopeValue?.scheduledReminderFork !== undefined &&
+          SCHEDULED_REMINDER_TOOL_NAME_SET.has(target)) ||
+        (scopeValue?.postboxTriage !== undefined && POSTBOX_TRIAGE_TOOL_NAME_SET.has(target))
       ) {
         return true;
       }
@@ -2264,6 +2295,7 @@ export const layer = layerMcpTransport(
   Layer.mergeAll(
     layerTools,
     layerScheduledReminderToolkit,
+    layerPostboxTriageToolkit,
     layerToolSearch,
     layerMilestoneEvents,
   ).pipe(Layer.provide(ToolFailures.layer)),

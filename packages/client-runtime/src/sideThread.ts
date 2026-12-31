@@ -1,4 +1,5 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import { isImplicitJobForkThreadId } from "@t3tools/contracts/orchestratorMcp";
 import type { SideThreadOpenTarget } from "@t3tools/contracts/settings";
 
 /**
@@ -14,15 +15,20 @@ export type SideThreadKind = "side-chat" | "subagent" | "provider-subagent" | "l
 export function sideThreadKindOf(
   thread:
     | (Pick<OrchestrationV2AppThread, "lineage"> &
-        Partial<Pick<OrchestrationV2AppThread, "creationSource">>)
+        Partial<Pick<OrchestrationV2AppThread, "id" | "creationSource">>)
     | null
     | undefined,
 ): Exclude<SideThreadKind, "linked"> | null {
   if (!thread) return null;
-  if (thread.lineage.sideChat === true && thread.lineage.parentThreadId !== null) {
+  const isImplicitJobFork = thread.id !== undefined && isImplicitJobForkThreadId(thread.id);
+  if (
+    !isImplicitJobFork &&
+    thread.lineage.sideChat === true &&
+    thread.lineage.parentThreadId !== null
+  ) {
     return "side-chat";
   }
-  if (thread.lineage.relationshipToParent !== "subagent") return null;
+  if (thread.lineage.relationshipToParent !== "subagent" && !isImplicitJobFork) return null;
   return thread.creationSource === "provider" ? "provider-subagent" : "subagent";
 }
 

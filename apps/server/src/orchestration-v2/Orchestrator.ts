@@ -1,9 +1,11 @@
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
 
+import { isForkLoopThreadId, isForkSendThreadId } from "@t3tools/contracts/orchestratorMcp";
 import {
   type GuestShareId,
   type ProjectId,
   type GuestMessageId,
+  type IsoDateTime,
   type NodeId,
   type ProviderSessionId,
   type ProviderThreadId,
@@ -59,6 +61,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2UsageLimitSource,
   isListedThreadLineage,
   sameThreadGroup,
   ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
@@ -326,7 +329,13 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { isEnabledCliproxySource } from "../usage/cliproxyApi.ts";
+import { limitRecoveryCommand, recoveryMatchesLatestRun } from "./usageLimitRecovery.ts";
+import {
+  hasNewerNonCancelledRun,
+  isQualifyingProviderErrorFailure,
+  PROVIDER_ERROR_RETRY_DETACH_REASON,
+} from "./providerErrorRetry.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -668,6 +677,14 @@ export interface OrchestratorV2Shape {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly limitRecovery: OrchestrationV2LimitRecoveryUpdate;
+  }) => Effect.Effect<void, OrchestratorV2Error>;
+  readonly updateLimitRecoveryEta: (input: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly resetAt: IsoDateTime | null;
+    readonly source: OrchestrationV2UsageLimitSource;
+    readonly budgetBucket?: string | null | undefined;
   }) => Effect.Effect<void, OrchestratorV2Error>;
   /** Recheck explicit unsettle and new PR watches under the thread lock before settling or archiving. */
   readonly closeThreadIfUnchanged: (input: {
@@ -1184,7 +1201,8 @@ function mayStartSubagentFollowup(
   return (
     command.createdBy === "user" ||
     command.creationSource === "mcp" ||
-    command.usageLimitContinuationOfRunId !== undefined
+    command.usageLimitContinuationOfRunId !== undefined ||
+    command.providerErrorRetryOfRunId !== undefined
   );
 }
 
@@ -5502,12 +5520,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { launchedFrom: command.launchedFrom }),
       ...(command.spawnedBy === undefined ? {} : { spawnedBy: command.spawnedBy }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: command.threadId,
-        ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
-      },
+      lineage:
+        command.subagentParent !== undefined
+          ? {
+              parentThreadId: command.subagentParent.parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: command.subagentParent.rootThreadId,
+              ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
+            }
+          : {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: command.threadId,
+              ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
+            },
       forkedFrom: null,
       createdAt: now,
       updatedAt: now,
@@ -6549,10 +6575,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ["runs", "runtimeRequests", "turnItems"],
         { turnItemTypes: ["error"] },
       );
-      const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
-      const resetAt = usageLimitRecoveryResetAt(run, projection.runs, projection.turnItems);
-      const resetMs = Date.parse(command.limitRecovery.resetAt);
-      if (command.limitRecovery.snooze === true && resetMs <= DateTime.toEpochMillis(now)) {
+      const resetMs =
+        command.limitRecovery.resetAt === null
+          ? Number.POSITIVE_INFINITY
+          : Date.parse(command.limitRecovery.resetAt);
+      if (
+        command.limitRecovery.snooze === true &&
+        (command.limitRecovery.resetAt === null || resetMs <= DateTime.toEpochMillis(now))
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -6566,18 +6596,58 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "The thread is settled. Un-settle it to resume at the reset.",
         });
       }
-      if (
-        !Number.isFinite(resetMs) ||
-        thread.archivedAt !== null ||
-        run?.id !== command.limitRecovery.runId ||
-        resetAt !== command.limitRecovery.resetAt ||
-        projection.runtimeRequests.some((request) => request.status === "pending")
-      ) {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: "The provider limit changed before recovery could be configured.",
-        });
+      const isProviderErrorUpdate =
+        command.limitRecovery.source === "provider_error" ||
+        (thread.limitRecovery?.source === "provider_error" &&
+          command.limitRecovery.runId === thread.limitRecovery.runId);
+      if (isProviderErrorUpdate) {
+        const run = latestExecutedRun(projection.runs);
+        const failure = latestRootProviderFailure(run, projection.turnItems);
+        if (
+          command.limitRecovery.resetAt === null ||
+          !Number.isFinite(resetMs) ||
+          thread.archivedAt !== null ||
+          thread.deletedAt !== null ||
+          run?.status !== "failed" ||
+          run.id !== command.limitRecovery.runId ||
+          run.providerErrorRetryOfRunId !== undefined ||
+          hasNewerNonCancelledRun(projection.runs, run) ||
+          !isQualifyingProviderErrorFailure(failure) ||
+          projection.runtimeRequests.some((request) => request.status === "pending")
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "The provider failure changed before recovery could be configured.",
+          });
+        }
+      } else {
+        const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
+        const failure = latestRootProviderFailure(run, projection.turnItems);
+        const resetAt = usageLimitRecoveryResetAt(run, projection.runs, projection.turnItems);
+        const isCliproxyUpdate = command.limitRecovery.source === "cliproxy";
+        const expectedResetAt = failure?.proxyRecoveryId ? (failure.resetAt ?? null) : resetAt;
+        if (
+          (command.limitRecovery.resetAt !== null && !Number.isFinite(resetMs)) ||
+          (command.limitRecovery.resetAt === null &&
+            !command.limitRecovery.proxyRecoveryId &&
+            !isCliproxyUpdate) ||
+          thread.archivedAt !== null ||
+          run?.id !== command.limitRecovery.runId ||
+          failure?.class !== "usage_limit" ||
+          (!isCliproxyUpdate && expectedResetAt !== command.limitRecovery.resetAt) ||
+          failure.proxyRecoveryId !== command.limitRecovery.proxyRecoveryId ||
+          (!failure.proxyRecoveryId &&
+            !isCliproxyUpdate &&
+            resetMs <= DateTime.toEpochMillis(run.completedAt ?? run.requestedAt)) ||
+          projection.runtimeRequests.some((request) => request.status === "pending")
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "The provider limit changed before recovery could be configured.",
+          });
+        }
       }
     }
     let restoredUnsettledAt: DateTime.Utc | null | undefined;
@@ -6842,11 +6912,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(workspaceChanged ? { branch: null, branchPullRequest: null, updatedAt: now } : {}),
           };
         case "thread.metadata.update": {
+          const isProviderErrorRecoveryUpdate =
+            command.limitRecovery?.source === "provider_error" ||
+            (thread.limitRecovery?.source === "provider_error" &&
+              command.limitRecovery != null &&
+              command.limitRecovery.runId === thread.limitRecovery.runId);
           const previousRecovery =
             thread.limitRecovery?.runId === command.limitRecovery?.runId &&
-            thread.limitRecovery?.resetAt === command.limitRecovery?.resetAt
+            thread.limitRecovery?.proxyRecoveryId === command.limitRecovery?.proxyRecoveryId &&
+            (command.limitRecovery?.source === "cliproxy" ||
+              isProviderErrorRecoveryUpdate ||
+              thread.limitRecovery?.resetAt === command.limitRecovery?.resetAt)
               ? thread.limitRecovery
               : null;
+          const resolvedSource = isProviderErrorRecoveryUpdate
+            ? ("provider_error" as const)
+            : (command.limitRecovery?.source ?? previousRecovery?.source);
           const limitRecovery =
             command.limitRecovery === undefined
               ? thread.limitRecovery
@@ -6854,6 +6935,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? null
                 : {
                     ...command.limitRecovery,
+                    ...(resolvedSource === undefined ? {} : { source: resolvedSource }),
+                    ...(command.limitRecovery.budgetBucket === undefined &&
+                    previousRecovery?.budgetBucket !== undefined
+                      ? { budgetBucket: previousRecovery.budgetBucket }
+                      : {}),
                     autoResume:
                       command.limitRecovery.autoResume ?? previousRecovery?.autoResume ?? false,
                     snooze: command.limitRecovery.snooze ?? previousRecovery?.snooze ?? false,
@@ -6865,9 +6951,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.limitRecovery === undefined ? {} : { limitRecovery }),
             ...(command.limitRecovery !== undefined &&
             limitRecovery?.snooze === true &&
-            Date.parse(limitRecovery.resetAt) > DateTime.toEpochMillis(now)
+            Date.parse(limitRecovery.resetAt ?? "") > DateTime.toEpochMillis(now)
               ? {
-                  snoozedUntil: DateTime.makeUnsafe(limitRecovery.resetAt),
+                  snoozedUntil: DateTime.makeUnsafe(limitRecovery.resetAt!),
                   // Recovery updates acknowledge the same stopped run; their timestamps must not trigger fresh failure wakes.
                   snoozedAt: now,
                 }
@@ -6875,7 +6961,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   thread.limitRecovery?.snooze &&
                   thread.snoozedUntil != null &&
                   DateTime.toEpochMillis(thread.snoozedUntil) ===
-                    Date.parse(thread.limitRecovery.resetAt)
+                    Date.parse(thread.limitRecovery.resetAt ?? "")
                 ? { snoozedUntil: null, snoozedAt: null, lastSnoozeWakeAt: now }
                 : {}),
             ...(command.branch === undefined ? {} : { branch: command.branch }),
@@ -9475,24 +9561,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (command.usageLimitContinuationOfRunId !== undefined) {
       const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
+      const failure = latestRootProviderFailure(run, projection.turnItems);
       const recovery = projection.thread.limitRecovery;
       const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const expectedResetAt = failure?.proxyRecoveryId
+        ? (failure.resetAt ?? null)
+        : usageLimitRecoveryResetAt(run, projection.runs, projection.turnItems);
+      const isCliproxyRecovery = recovery?.source === "cliproxy";
+      const proxyCleared =
+        command.proxyRouteAvailable === true ||
+        (command.proxyRecoveryAvailableId !== undefined &&
+          command.proxyRecoveryAvailableId === recovery?.proxyRecoveryId);
+      const snoozedUntilMs =
+        projection.thread.snoozedUntil != null
+          ? DateTime.toEpochMillis(projection.thread.snoozedUntil)
+          : null;
+      const recoveryOwnsSnooze =
+        recovery?.snooze === true &&
+        snoozedUntilMs !== null &&
+        recovery.resetAt !== null &&
+        snoozedUntilMs === Date.parse(recovery.resetAt);
+      const blockedBySnooze =
+        snoozedUntilMs !== null && snoozedUntilMs > nowMs && !(proxyCleared && recoveryOwnsSnooze);
       if (
         run?.id !== command.usageLimitContinuationOfRunId ||
         threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
         !recovery?.autoResume ||
         recovery.requestId !== command.usageLimitRecoveryRequestId ||
         recovery.runId !== run.id ||
-        recovery.resetAt !==
-          usageLimitRecoveryResetAt(run, projection.runs, projection.turnItems) ||
-        Date.parse(recovery.resetAt) > DateTime.toEpochMillis(now) ||
+        (!isCliproxyRecovery && recovery.resetAt !== expectedResetAt) ||
+        recovery.proxyRecoveryId !== failure?.proxyRecoveryId ||
+        (command.proxyRecoveryAvailableId !== undefined
+          ? command.proxyRecoveryAvailableId !== recovery.proxyRecoveryId
+          : command.proxyRouteAvailable === true
+            ? false
+            : recovery.resetAt === null ||
+              Date.parse(recovery.resetAt) <=
+                DateTime.toEpochMillis(run.completedAt ?? run.requestedAt) ||
+              Date.parse(recovery.resetAt) > nowMs) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         projection.thread.settledOverride === "settled" ||
         projection.thread.providerInstanceId !== run.providerInstanceId ||
         projection.runtimeRequests.some((request) => request.status === "pending") ||
-        (projection.thread.snoozedUntil != null &&
-          DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
+        blockedBySnooze
       ) {
         yield* emit(
           events,
@@ -9509,12 +9622,46 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (projection.thread.archivedAt !== null ||
               projection.thread.providerInstanceId !== run?.providerInstanceId ||
               projection.runtimeRequests.some((request) => request.status === "pending") ||
-              (projection.thread.snoozedUntil != null &&
-                DateTime.toEpochMillis(projection.thread.snoozedUntil) >
-                  DateTime.toEpochMillis(now)))
+              blockedBySnooze)
               ? { limitRecovery: { ...recovery, requestId: command.commandId } }
               : {}),
           },
+        });
+        return;
+      }
+    }
+    if (command.providerErrorRetryOfRunId !== undefined) {
+      const run = latestExecutedRun(projection.runs);
+      const failure = latestRootProviderFailure(run, projection.turnItems);
+      const recovery = projection.thread.limitRecovery;
+      const now = yield* DateTime.now;
+      const stopped =
+        run === null ? false : yield* stopReachedRun(command, command.threadId, run.id);
+      if (
+        run?.status !== "failed" ||
+        run.id !== command.providerErrorRetryOfRunId ||
+        run.providerErrorRetryOfRunId !== undefined ||
+        hasNewerNonCancelledRun(projection.runs, run) ||
+        stopped ||
+        !isQualifyingProviderErrorFailure(failure) ||
+        recovery?.source !== "provider_error" ||
+        !recovery.autoResume ||
+        recovery.runId !== run.id ||
+        recovery.requestId !== command.providerErrorRecoveryRequestId ||
+        projection.thread.archivedAt !== null ||
+        projection.thread.deletedAt !== null ||
+        projection.thread.settledOverride === "settled" ||
+        projection.thread.providerInstanceId !== run.providerInstanceId ||
+        projection.runtimeRequests.some((request) => request.status === "pending")
+      ) {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          occurredAt: now,
+          payload: projection.thread,
         });
         return;
       }
@@ -9653,10 +9800,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
 
+    if (projection.thread.limitRecovery?.source === "provider_error") {
+      const now = yield* DateTime.now;
+      const clearedThread: OrchestrationV2AppThread = {
+        ...projection.thread,
+        limitRecovery: null,
+        updatedAt: now,
+      };
+      const event = yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: command.threadId,
+        providerInstanceId: clearedThread.providerInstanceId,
+        occurredAt: now,
+        payload: clearedThread,
+      });
+      projection = applyToProjection(projection, event);
+    }
+
     // Ordinary steers follow their target. A delegated wake belongs to the task that
     // spawned the work, which delegatedTaskRuns traces through its delivery message.
     const taskSourceRunId =
       command.restartContinuationOfRunId ??
+      command.providerErrorRetryOfRunId ??
       (command.delegatedCompletion === undefined ? command.steerFollowUpOfRunId : undefined);
     const taskSourceRun = projection.runs.find((run) =>
       taskSourceRunId === undefined
@@ -9822,8 +9990,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         target !== undefined &&
         (target.status === "completed" ||
+          target.status === "waiting" ||
           (dispatchMode.type === "restart_active" && !isActiveRun(target)) ||
-          ((target.status === "running" || target.status === "waiting") &&
+          (target.status === "running" &&
             turn !== undefined &&
             (turn.status === "completed" ||
               (dispatchMode.type === "restart_active" &&
@@ -9950,6 +10119,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !(yield* cutRunIsCarriedOn(projection.runs, answeredRun).pipe(mapDispatchError(command)));
     const continuedRunId =
       command.usageLimitContinuationOfRunId ??
+      command.providerErrorRetryOfRunId ??
       command.manualContinuationOfRunId ??
       (answersCutRun ? answeredRun.id : undefined);
     const continuedRun =
@@ -10271,17 +10441,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             .get(target.providerInstanceId)
             .pipe(mapDispatchError(command));
           const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
-          yield* commandPolicy
-            .decideSteeringExecution({
-              commandId: command.commandId,
-              threadId: command.threadId,
-              providerInstanceId: target.providerInstanceId,
-              capabilities,
-            })
-            .pipe(mapDispatchError(command));
-          yield* ensureSteeringMessage(command, command);
-          steerWhenReadyRunId = target.id;
-          dispatchMode = { type: "queue_after_active" };
+          if (
+            !capabilities.turns.supportsActiveSteering &&
+            providerSwitchWaitsForTurn(capabilities.turns)
+          ) {
+            dispatchMode = { type: "queue_after_active" };
+          } else {
+            yield* commandPolicy
+              .decideSteeringExecution({
+                commandId: command.commandId,
+                threadId: command.threadId,
+                providerInstanceId: target.providerInstanceId,
+                capabilities,
+              })
+              .pipe(mapDispatchError(command));
+            yield* ensureSteeringMessage(command, command);
+            steerWhenReadyRunId = target.id;
+            dispatchMode = { type: "queue_after_active" };
+          }
         }
       }
     }
@@ -10622,6 +10799,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(command.providerErrorRetryOfRunId === undefined
+          ? {}
+          : { providerErrorRetryOfRunId: command.providerErrorRetryOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
@@ -10915,6 +11095,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       isProviderSwitch &&
       activeProviderThread.nativeThreadRef !== null &&
       providerSwitchPlan?.transition.type === "restart_and_resume";
+    const isProviderErrorRetry = command.providerErrorRetryOfRunId !== undefined;
     const releasableSessions = uniqueSessions([
       ...projection.providerSessions.filter(
         (session) =>
@@ -10943,6 +11124,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       sessionsToDetach.push(detaching);
     }
+    if (isProviderErrorRetry) {
+      const seenSessionIds = new Set(sessionsToDetach.map((session) => session.id));
+      for (const session of uniqueSessions(projection.providerSessions)) {
+        if (seenSessionIds.has(session.id)) continue;
+        seenSessionIds.add(session.id);
+        sessionsToDetach.push(session);
+      }
+    }
 
     if (
       pendingForkTransfer === undefined &&
@@ -10961,7 +11150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
       const providerSessionId =
-        reusableProviderThread?.providerSessionId ??
+        (isProviderErrorRetry ? undefined : reusableProviderThread?.providerSessionId) ??
         (yield* mapDispatchError(command)(
           providerSessionIdFor({
             adapter,
@@ -11066,6 +11255,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(command.providerErrorRetryOfRunId === undefined
+          ? {}
+          : { providerErrorRetryOfRunId: command.providerErrorRetryOfRunId }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
@@ -11289,8 +11481,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: preparationTurnItem,
         });
       }
+      const detachReason = isProviderErrorRetry
+        ? PROVIDER_ERROR_RETRY_DETACH_REASON
+        : FRESH_CONTEXT_DETACH_REASON;
       for (const session of sessionsToDetach) {
-        if (session.id === providerSessionId) continue;
+        if (!isProviderErrorRetry && session.id === providerSessionId) continue;
         yield* emitEvent({
           type: "provider-session.detached",
           threadId: command.threadId,
@@ -11300,7 +11495,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: {
             providerSessionId: session.id,
             detachedAt: now,
-            reason: FRESH_CONTEXT_DETACH_REASON,
+            reason: detachReason,
           },
         });
         yield* Ref.update(effects, (existing) => [
@@ -11312,7 +11507,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             request: {
               type: "provider-session.detach",
               providerSessionId: session.id,
-              detail: FRESH_CONTEXT_DETACH_REASON,
+              detail: detachReason,
             },
           } satisfies PendingOrchestrationEffectV2,
         ]);
@@ -11418,7 +11613,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )[0]
         : activeProviderThread;
     const providerSessionId =
-      (canResumeAcrossInstances ? undefined : targetProviderThread?.providerSessionId) ??
+      (canResumeAcrossInstances || isProviderErrorRetry
+        ? undefined
+        : targetProviderThread?.providerSessionId) ??
       (yield* mapDispatchError(command)(
         providerSessionIdFor({
           adapter,
@@ -11628,12 +11825,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     // The framing note goes in even when the parent has no activity after the fork point.
-    // Scheduled-reminder forks supply their own prompts and must not get side-chat Q&A framing.
+    // Scheduled-reminder, fork-loop, and fork-send forks supply their own prompts and skip side-chat Q&A framing.
     const sideChatContextHandoff =
       !sideChatFork ||
       pendingForkTransfer === undefined ||
       sourceProjection === null ||
-      isScheduledReminderForkThreadId(command.threadId)
+      isScheduledReminderForkThreadId(command.threadId) ||
+      isForkLoopThreadId(command.threadId) ||
+      isForkSendThreadId(command.threadId)
         ? null
         : yield* contextHandoffService
             .prepareSideChatContext({
@@ -11966,6 +12165,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.usageLimitContinuationOfRunId === undefined
         ? {}
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+      ...(command.providerErrorRetryOfRunId === undefined
+        ? {}
+        : { providerErrorRetryOfRunId: command.providerErrorRetryOfRunId }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...output,
@@ -12414,9 +12616,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
-    const detachDetail = canResumeAcrossInstances
-      ? "Provider account changed; continuing the native thread."
-      : "Provider or model selection changed.";
+    const detachDetail = isProviderErrorRetry
+      ? PROVIDER_ERROR_RETRY_DETACH_REASON
+      : canResumeAcrossInstances
+        ? "Provider account changed; continuing the native thread."
+        : "Provider or model selection changed.";
     for (const session of sessionsToDetach) {
       yield* emitEvent({
         type: "provider-session.detached",
@@ -12771,6 +12975,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (command.notification === undefined &&
         command.createdBy !== "user" &&
         command.usageLimitContinuationOfRunId === undefined &&
+        command.providerErrorRetryOfRunId === undefined &&
         command.senderThreadId === child.id)
     )
       return;
@@ -16898,16 +17103,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .pipe(mapDispatchError(input.command));
       const failure = latestRootProviderFailure(latest, turnItems);
       const resetAt =
-        usageLimitRecoveryResetAt(latest, runs, turnItems) ??
-        (failure?.class === "usage_limit" ? failure.resetAt : null);
+        failure?.proxyRecoveryId !== undefined
+          ? (failure.resetAt ?? null)
+          : (usageLimitRecoveryResetAt(latest, runs, turnItems) ??
+            (failure?.class === "usage_limit" ? (failure.resetAt ?? null) : null));
       if (
-        resetAt != null &&
-        Number.isFinite(Date.parse(resetAt)) &&
-        (recovery?.runId !== latest.id || recovery.resetAt !== resetAt)
+        failure?.class === "usage_limit" &&
+        !(recovery?.runId === latest.id && recovery.source === "cliproxy") &&
+        (failure.proxyRecoveryId !== undefined ||
+          (resetAt != null && Number.isFinite(Date.parse(resetAt))) ||
+          resetAt === null) &&
+        (recovery?.runId !== latest.id ||
+          recovery.resetAt !== resetAt ||
+          recovery.proxyRecoveryId !== failure.proxyRecoveryId)
       ) {
         recovery = {
           runId: latest.id,
           resetAt,
+          ...(failure.proxyRecoveryId ? { proxyRecoveryId: failure.proxyRecoveryId } : {}),
+          ...(resetAt === null && !failure.proxyRecoveryId ? { source: "cliproxy" as const } : {}),
           autoResume: false,
           snooze: false,
         };
@@ -19078,8 +19292,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       let outcome = runOutcome(childRun);
       let terminalStatus = delegatedTaskTerminalStatus(outcome);
       if (terminalStatus === null) {
-        if (childRun.delegatedTaskId === undefined || childRun.id !== options.syncRunId) return;
         const task = options.task;
+        const canSync =
+          childRun.id === options.syncRunId &&
+          (childRun.delegatedTaskId !== undefined ||
+            childRun.providerErrorRetryOfRunId !== undefined);
+        if (!canSync) return;
         // A held answer continues started work, so the task stays active for Stop and cancel to reach.
         if (childRun.queueHeld === true && taskRuns.some((run) => run.startedAt !== null)) return;
         const status: OrchestrationV2Subagent["status"] =
@@ -19090,7 +19308,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : childRun.status === "waiting"
               ? "waiting"
               : "running";
-        if (task.result !== null || task.status === status) return;
+        const resumingProviderErrorRetry = childRun.providerErrorRetryOfRunId !== undefined;
+        if (task.result !== null && !resumingProviderErrorRetry) return;
+        if (task.status === status && task.result === null) return;
         const parent = yield* projectionStore.getThreadRecords(
           childControls.thread.lineage.parentThreadId,
           ["nodes", "turnItems"],
@@ -19453,11 +19673,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         transfer.sourceThreadId === childThreadId &&
         transfer.targetThreadId === parentThreadId,
     );
+    const syncedRun =
+      options?.syncRunId === undefined
+        ? undefined
+        : yield* projectionStore.getRun(childThreadId, options.syncRunId);
+    const syncedProviderErrorRetry =
+      syncedRun?.providerErrorRetryOfRunId !== undefined &&
+      delegatedTaskTerminalStatus(runOutcome(syncedRun)) === null;
     const openTasks = parent.subagents.filter(
       (task) =>
         task.origin === "app_owned" &&
         task.childThreadId === childThreadId &&
-        !(task.result !== null && resultSent),
+        (!(task.result !== null && resultSent) ||
+          (syncedProviderErrorRetry &&
+            task.status === "failed" &&
+            (syncedRun.delegatedTaskId !== undefined
+              ? task.id === syncedRun.delegatedTaskId
+              : task.id === forkedFrom.nodeId))),
     );
     const { controls: childControls, progress } = yield* readDelegatedChildControls(
       childThreadId,
@@ -20128,6 +20360,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         if (
+          latest?.status === "failed" &&
+          thread.limitRecovery?.source === "provider_error" &&
+          thread.limitRecovery.autoResume &&
+          thread.limitRecovery.runId === latest.id
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "The thread is waiting for automatic provider-error retry.",
+          });
+        }
+        if (
           isDelegatedAppThread(thread) &&
           latest?.status === "failed" &&
           latest.providerInstanceId === thread.providerInstanceId
@@ -20137,7 +20381,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             turnItemStatuses: ["failed"],
             turnItemRunId: latest.id,
           });
-          if (latestRootProviderFailure(latest, turnItems)?.class === "usage_limit") {
+          const latestFailure = latestRootProviderFailure(latest, turnItems);
+          if (
+            latest.providerErrorRetryOfRunId === undefined &&
+            isQualifyingProviderErrorFailure(latestFailure) &&
+            !(thread.limitRecovery?.runId === latest.id && !thread.limitRecovery.autoResume) &&
+            !(yield* stopReachedRun(command, thread.id, latest.id))
+          ) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "The delegated thread is waiting for automatic provider-error retry.",
+            });
+          }
+          if (latestFailure?.class === "usage_limit") {
             // Arming and settlement share this lock, including commits at the snapshot's timestamp.
             const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
             const now = yield* DateTime.now;
@@ -20148,6 +20405,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 autoResume: settings.autoResumeLimitedThreads,
                 snooze: settings.snoozeLimitedThreads,
                 includePendingResumes: true,
+                proxySourcesConfigured: Object.values(settings.usageLimitSources).some(
+                  isEnabledCliproxySource,
+                ),
               })
               .pipe(mapDispatchError(command));
             const recovery = recoveries[0];
@@ -20160,9 +20420,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 settings.snoozeLimitedThreads,
               );
             const armed =
-              recovery?.limitRecovery?.autoResume &&
-              recovery.limitRecovery.runId === recovery.latestRunId &&
-              recovery.limitRecovery.resetAt === recovery.usageLimitResetAt;
+              recovery !== undefined &&
+              recovery.limitRecovery?.autoResume === true &&
+              recoveryMatchesLatestRun(recovery);
             if (
               armed ||
               (arm?.type === "thread.metadata.update" &&
@@ -20763,6 +21023,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           limitRecovery: {
             runId: recovery.runId,
             resetAt: recovery.resetAt,
+            ...(recovery.proxyRecoveryId ? { proxyRecoveryId: recovery.proxyRecoveryId } : {}),
+            ...(recovery.source ? { source: recovery.source } : {}),
+            ...(recovery.budgetBucket !== undefined ? { budgetBucket: recovery.budgetBucket } : {}),
             autoResume: true,
             snooze: false,
           },
@@ -21771,6 +22034,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           held ||
           (run.delegatedTaskId !== undefined &&
             (run.status === "queued" || run.status === "starting" || run.status === "waiting")) ||
+          (run.providerErrorRetryOfRunId !== undefined &&
+            (run.status === "queued" ||
+              run.status === "starting" ||
+              run.status === "running" ||
+              run.status === "waiting")) ||
           run.status === "completed" ||
           run.status === "interrupted" ||
           run.status === "failed" ||
@@ -22377,12 +22645,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // Stop or an explicit recovery choice can commit after the sweep reads its candidate.
           if (
             thread.limitRecovery?.runId === input.limitRecovery.runId &&
-            thread.limitRecovery.resetAt === input.limitRecovery.resetAt
+            thread.limitRecovery.proxyRecoveryId === input.limitRecovery.proxyRecoveryId &&
+            (thread.limitRecovery.resetAt === input.limitRecovery.resetAt ||
+              thread.limitRecovery.source === "cliproxy" ||
+              thread.limitRecovery.source === "provider_error")
           )
             return;
           // An automatic arm never shortens a snooze the user chose.
           const keepsSnooze =
             thread.snoozedUntil != null &&
+            input.limitRecovery.resetAt !== null &&
             DateTime.toEpochMillis(thread.snoozedUntil) > Date.parse(input.limitRecovery.resetAt);
           let command = {
             type: "thread.metadata.update",
@@ -22405,6 +22677,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           // A Stop that reached the run before its limit failure landed had nothing to disarm.
           const stopped = yield* stopReachedRun(command, input.threadId, input.limitRecovery.runId);
+          if (stopped && input.limitRecovery.source === "provider_error") return;
           yield* dispatchWithReceiptEffect(
             stopped
               ? {
@@ -22413,6 +22686,76 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 }
               : command,
           );
+        }),
+      );
+    }),
+    updateLimitRecoveryEta: Effect.fn("OrchestratorV2.updateLimitRecoveryEta")(function (input) {
+      return threadDispatch.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const thread = yield* projectionStore
+            .getThread(input.threadId)
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+              ),
+            );
+          const existing = thread.limitRecovery;
+          if (existing?.runId !== input.runId || !existing.autoResume) return;
+          if (
+            existing.resetAt === input.resetAt &&
+            existing.source === input.source &&
+            (input.budgetBucket === undefined ||
+              (existing.budgetBucket ?? null) === input.budgetBucket)
+          ) {
+            return;
+          }
+          const now = yield* DateTime.now;
+          const nowMs = DateTime.toEpochMillis(now);
+          const keepsManualSnooze =
+            thread.snoozedUntil != null &&
+            input.resetAt !== null &&
+            DateTime.toEpochMillis(thread.snoozedUntil) > Date.parse(input.resetAt) &&
+            !(
+              existing.snooze === true &&
+              existing.resetAt !== null &&
+              DateTime.toEpochMillis(thread.snoozedUntil) === Date.parse(existing.resetAt)
+            );
+          const snooze =
+            !keepsManualSnooze &&
+            existing.snooze === true &&
+            input.resetAt !== null &&
+            Date.parse(input.resetAt) > nowMs;
+          let command: Extract<OrchestrationV2ServerCommand, { type: "thread.metadata.update" }> = {
+            type: "thread.metadata.update",
+            commandId: input.commandId,
+            threadId: input.threadId,
+            limitRecovery: {
+              runId: input.runId,
+              resetAt: input.resetAt,
+              source: input.source,
+              ...(existing.proxyRecoveryId ? { proxyRecoveryId: existing.proxyRecoveryId } : {}),
+              ...(input.budgetBucket !== undefined
+                ? { budgetBucket: input.budgetBucket }
+                : existing.budgetBucket !== undefined
+                  ? { budgetBucket: existing.budgetBucket }
+                  : {}),
+              autoResume: true,
+              snooze,
+            },
+          };
+          const receipt = yield* commandReceipts
+            .getByCommandId(command.commandId)
+            .pipe(mapDispatchError(command));
+          if (Option.isSome(receipt)) {
+            command = {
+              ...command,
+              commandId: yield* idAllocator.allocate
+                .command({ fixtureName: "usage-limit-recovery", commandName: "eta-update" })
+                .pipe(mapDispatchError(command)),
+            };
+          }
+          yield* dispatchWithReceiptEffect(command);
         }),
       );
     }),

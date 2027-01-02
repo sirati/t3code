@@ -9,8 +9,12 @@ import {
   ProviderInstanceId,
 } from "./providerInstance.ts";
 import {
+  clampAntigravityMemoryRecycleLimitMb,
   ClientSettingsSchema,
   ClaudeSettings,
+  DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB,
+  decodeSparseServerSettings,
+  encodeSparseServerSettings,
   DEFAULT_SERVER_SETTINGS,
   requiredScopesForProjectMutation,
   resolveIdleCompaction,
@@ -405,7 +409,6 @@ it.each(["chatgpt", "openai"])(
     expect(settings.speechCorrectionWord).toBe("correct");
   },
 );
-
 describe("ServerSettings forkScheduledReminders", () => {
   it("defaults forkScheduledReminders to true and decodes patches", () => {
     const decoded = decodeServerSettingsTyped({});
@@ -434,5 +437,32 @@ describe("ServerSettings turnCompletionVerifier", () => {
     expect(patch).toEqual({
       turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
     });
+  });
+});
+
+describe("antigravityMemoryRecycleLimitMb setting", () => {
+  it("defaults to 1536 MB, allows 0 to disable, validates non-negative ints, and round-trips sparsely", () => {
+    expect(DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB).toBe(1536);
+    expect(decodeServerSettings({}).antigravityMemoryRecycleLimitMb).toBe(1536);
+    expect(
+      decodeServerSettings({ antigravityMemoryRecycleLimitMb: 0 }).antigravityMemoryRecycleLimitMb,
+    ).toBe(0);
+    expect(decodeServerSettingsPatch({ antigravityMemoryRecycleLimitMb: 2048 })).toEqual({
+      antigravityMemoryRecycleLimitMb: 2048,
+    });
+    expect(() => decodeServerSettingsPatch({ antigravityMemoryRecycleLimitMb: -1 })).toThrow();
+    expect(() => decodeServerSettingsPatch({ antigravityMemoryRecycleLimitMb: 12.5 })).toThrow();
+
+    const sparse = encodeSparseServerSettings({
+      ...DEFAULT_SERVER_SETTINGS,
+      antigravityMemoryRecycleLimitMb: 2048,
+    });
+    expect(sparse).toEqual({ antigravityMemoryRecycleLimitMb: 2048 });
+    expect(decodeSparseServerSettings(sparse).antigravityMemoryRecycleLimitMb).toBe(2048);
+    expect(encodeSparseServerSettings(DEFAULT_SERVER_SETTINGS)).toEqual({});
+
+    expect(clampAntigravityMemoryRecycleLimitMb(-50)).toBe(0);
+    expect(clampAntigravityMemoryRecycleLimitMb(1024.4)).toBe(1024);
+    expect(clampAntigravityMemoryRecycleLimitMb(Number.NaN)).toBe(1536);
   });
 });

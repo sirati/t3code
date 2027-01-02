@@ -17,6 +17,8 @@ import type { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrati
 import { isThreadMoveMessage } from "@t3tools/contracts/orchestratorMcp";
 import { messageSenderReference, threadReferenceRef } from "@t3tools/client-runtime/thread-origin";
 import {
+  type ForkDisruptionReason,
+  forkDisruptionTimelineLabelKey,
   resolveUserMessageDelivery,
   resolveUserMessagePresentation,
   splitUserMessageFileQuotes,
@@ -49,16 +51,20 @@ import {
   ChevronDownIcon,
   DownloadIcon,
   EyeIcon,
+  GitForkIcon,
   type LucideIcon,
   MessagesSquareIcon,
   MonitorUpIcon,
   Redo2Icon,
+  RefreshCwIcon,
   PencilIcon,
   LinkIcon,
 } from "lucide-react";
 import { Button } from "../ui/button";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
+import { WorkLogButton, WorkLogRow } from "./WorkLog";
 import { FreshSessionRow, useModelSwitchNote } from "./V2LifecycleRow";
+import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
@@ -100,6 +106,7 @@ import { WorkflowOpeningBlock } from "./WorkflowOpeningBlock";
 import { useTallEnoughToFold } from "./useTallEnoughToFold";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import {
+  ActivityShimmerOverlay,
   CaptainTimelineContext,
   MESSAGE_HEADING_LEVEL,
   MessageAuthorHeading,
@@ -451,6 +458,7 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
         onOpenThread={ctx.onOpenThread}
       />
     ) : null;
+  const presentation = resolveUserMessagePresentation(row.message);
   return (
     <>
       {item?.type === "user_message" && item.freshContext ? <FreshSessionRow /> : null}
@@ -459,8 +467,17 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
           {specialRow}
           {note ? <div className="flex justify-end pe-1 pt-1">{note}</div> : null}
         </>
-      ) : resolveUserMessagePresentation(row.message).attribution === "automation" ? (
+      ) : presentation.attribution === "automation" ? (
         <AutomationMessageRow row={row} note={note} />
+      ) : presentation.attribution === "fork-disruption" ? (
+        <>
+          <ForkDisruptionTimelineRow
+            row={row}
+            kind={presentation.forkDisruption?.kind ?? "yield"}
+            reason={presentation.forkDisruption?.reason}
+          />
+          {note ? <div className="flex justify-end pe-1 pt-1">{note}</div> : null}
+        </>
       ) : (
         <UserTimelineRow row={row} note={note} />
       )}
@@ -519,6 +536,128 @@ function ThreadMovedRow(props: {
           }
         : {})}
     />
+  );
+}
+
+/** Compact system divider for cache-preserving fork and harness memory-recycle yield/continue events. */
+function ForkDisruptionTimelineRow({
+  row,
+  kind,
+  reason,
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+  kind: "yield" | "continue";
+  reason?: ForkDisruptionReason | undefined;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const m = useMessages();
+  const [expanded, setExpanded] = useState(false);
+  const state = row.forkDisruption ?? {
+    kind,
+    ...(reason === undefined ? {} : { reason }),
+    continued: false,
+    active: false,
+  };
+  const label = m(forkDisruptionTimelineLabelKey(state));
+  const yieldTimestamp = formatDayAwareTimestamp(
+    row.message.createdAt,
+    ctx.timestampFormat,
+    undefined,
+    undefined,
+    m,
+  );
+  const continueTimestamp = state.continueCreatedAt
+    ? formatDayAwareTimestamp(state.continueCreatedAt, ctx.timestampFormat, undefined, undefined, m)
+    : null;
+  const Icon = state.reason === "memory-recycle" ? RefreshCwIcon : GitForkIcon;
+
+  const icon = (highlighted: boolean) => (
+    <Icon
+      aria-hidden="true"
+      className={cn(
+        "block size-4 shrink-0 stroke-2",
+        highlighted ? "text-foreground" : "text-icon-muted",
+      )}
+    />
+  );
+  const content = (highlighted: boolean) => (
+    <span
+      className={cn("inline-flex min-w-0 items-center gap-1.5", highlighted && "text-foreground")}
+    >
+      <span className="min-w-0">{label}</span>
+      <ChevronDownIcon
+        aria-hidden="true"
+        className={cn(
+          "size-3.5 shrink-0 text-icon-muted transition-transform",
+          expanded && "rotate-180",
+        )}
+      />
+    </span>
+  );
+
+  return (
+    <div
+      data-fork-disruption-row={state.kind}
+      data-fork-disruption-continued={state.continued ? "true" : "false"}
+      data-user-message-attribution="fork-disruption"
+      className="py-1"
+    >
+      <div
+        ref={state.active ? observeVisibleAnimation : undefined}
+        className="relative w-fit max-w-full overflow-hidden"
+      >
+        <WorkLogButton
+          aria-expanded={expanded}
+          data-scroll-anchor-ignore
+          onClick={() => setExpanded((value) => !value)}
+          icon={icon(false)}
+          label={content(false)}
+          wrapLabel
+        />
+        {state.active ? (
+          <ActivityShimmerOverlay>
+            <WorkLogRow icon={icon(true)} label={content(true)} wrapLabel />
+          </ActivityShimmerOverlay>
+        ) : null}
+      </div>
+      {expanded ? (
+        <div className="ms-7 mt-1 flex flex-col gap-0.5 text-xs text-muted-foreground tabular-nums">
+          {state.kind === "yield" ? (
+            <>
+              <div className="flex flex-wrap items-baseline gap-1.5">
+                <span>
+                  <T>
+                    Yielded at <Var>{yieldTimestamp}</Var>
+                  </T>
+                </span>
+                <span className="font-mono text-2xs opacity-70">{row.message.id}</span>
+              </div>
+              {state.continued && continueTimestamp ? (
+                <div className="flex flex-wrap items-baseline gap-1.5">
+                  <span>
+                    <T>
+                      Continued at <Var>{continueTimestamp}</Var>
+                    </T>
+                  </span>
+                  {state.continueMessageId ? (
+                    <span className="font-mono text-2xs opacity-70">{state.continueMessageId}</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <div className="flex flex-wrap items-baseline gap-1.5">
+              <span>
+                <T>
+                  Continued at <Var>{yieldTimestamp}</Var>
+                </T>
+              </span>
+              <span className="font-mono text-2xs opacity-70">{row.message.id}</span>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
   );
 }
 

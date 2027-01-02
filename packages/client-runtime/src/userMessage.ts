@@ -6,6 +6,10 @@ import type {
   OrchestrationMessageContext,
   ReviewCommentContextRecord,
 } from "@t3tools/contracts/composerContext";
+import {
+  RESUME_AFTER_FORK_PROMPT,
+  YIELD_TO_FORK_PROMPT,
+} from "@t3tools/contracts/forkCacheMonitor";
 import type {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
@@ -41,6 +45,182 @@ const LEGACY_AUTOMATION_PREFIX = /^\[Triggered by schedule task: [^\r\n]+\]\r?\n
 /** A message that moved here with its thread; see `importedMessageEvents` on the server. */
 const MOVED_MESSAGE_ID = /^thread:import:[0-9a-f]+:\d+$/;
 const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:(.+):\d+:(?:scheduled|manual)$/;
+
+const FORK_YIELD_MESSAGE_ID_PREFIXES = [
+  "cache-fork:yield-msg:",
+  "side-chat-fork:yield-msg:",
+] as const;
+
+const FORK_CONTINUE_MESSAGE_ID_PREFIXES = [
+  "cache-fork:continue-msg:",
+  "side-chat-fork:continue-msg:",
+] as const;
+
+const MEMORY_RECYCLE_YIELD_MESSAGE_ID_PREFIX = "memory-recycle:yield-msg:";
+const MEMORY_RECYCLE_CONTINUE_MESSAGE_ID_PREFIX = "memory-recycle:continue-msg:";
+
+const FORK_DISRUPTION_LABELS = {
+  yieldActive: msg("Disrupting thread to fork…"),
+  yieldSettled: msg("Disrupted thread to fork"),
+  yieldContinued: msg("Disrupted thread to fork · Continued"),
+  orphanContinue: msg("Continued after fork"),
+  queuedYield: msg("Disrupting thread to fork"),
+  queuedContinue: msg("Continuing after fork"),
+} as const;
+
+const MEMORY_RECYCLE_DISRUPTION_LABELS = {
+  yieldActive: msg("Recycling harness (memory limit)…"),
+  yieldSettled: msg("Recycled harness"),
+  yieldContinued: msg("Recycled harness · Continued"),
+  orphanContinue: msg("Continued after harness recycle"),
+  queuedYield: msg("Recycling harness (memory limit)"),
+  queuedContinue: msg("Continuing after harness recycle"),
+} as const;
+
+export type ForkDisruptionReason = "fork" | "memory-recycle";
+
+export interface ForkDisruptionMessageLike {
+  readonly id?: string | undefined;
+  readonly role: string;
+  readonly text: string;
+  readonly createdBy?: OrchestrationV2Actor | undefined;
+  readonly creationSource?: OrchestrationV2CreationSource | undefined;
+}
+
+export interface ForkDisruptionAttribution {
+  readonly kind: "yield" | "continue";
+  readonly reason?: ForkDisruptionReason | undefined;
+}
+
+export interface ForkDisruptionTimelineMessage extends ForkDisruptionMessageLike {
+  readonly id: string;
+  readonly createdAt?: string | undefined;
+}
+
+export interface ForkDisruptionYieldState {
+  readonly continued: boolean;
+  readonly continueMessageId?: string | undefined;
+  readonly continueCreatedAt?: string | undefined;
+}
+
+export interface ForkDisruptionTimelineState {
+  readonly byYieldMessageId: ReadonlyMap<string, ForkDisruptionYieldState>;
+  readonly absorbedContinueMessageIds: ReadonlySet<string>;
+  readonly openYieldMessageId: string | null;
+}
+
+export function isForkYieldMessage(message: ForkDisruptionMessageLike): boolean {
+  if (message.role !== "user") return false;
+  if (FORK_YIELD_MESSAGE_ID_PREFIXES.some((prefix) => message.id?.startsWith(prefix) === true)) {
+    return true;
+  }
+  return message.text.trim() === YIELD_TO_FORK_PROMPT;
+}
+
+export function isForkContinueMessage(message: ForkDisruptionMessageLike): boolean {
+  if (message.role !== "user") return false;
+  if (isMemoryRecycleContinueMessage(message)) return false;
+  if (FORK_CONTINUE_MESSAGE_ID_PREFIXES.some((prefix) => message.id?.startsWith(prefix) === true)) {
+    return true;
+  }
+  return (
+    message.createdBy === "system" &&
+    message.creationSource === "server" &&
+    message.text.trim() === RESUME_AFTER_FORK_PROMPT
+  );
+}
+
+export function isMemoryRecycleYieldMessage(message: ForkDisruptionMessageLike): boolean {
+  return (
+    message.role === "user" &&
+    message.id?.startsWith(MEMORY_RECYCLE_YIELD_MESSAGE_ID_PREFIX) === true
+  );
+}
+
+export function isMemoryRecycleContinueMessage(message: ForkDisruptionMessageLike): boolean {
+  return (
+    message.role === "user" &&
+    message.id?.startsWith(MEMORY_RECYCLE_CONTINUE_MESSAGE_ID_PREFIX) === true
+  );
+}
+
+export function forkDisruptionTimelineLabelKey(state: {
+  readonly kind: "yield" | "continue";
+  readonly reason?: ForkDisruptionReason | undefined;
+  readonly continued: boolean;
+  readonly active: boolean;
+}): string {
+  const labels =
+    state.reason === "memory-recycle" ? MEMORY_RECYCLE_DISRUPTION_LABELS : FORK_DISRUPTION_LABELS;
+  if (state.kind === "continue") return labels.orphanContinue;
+  if (state.continued) return labels.yieldContinued;
+  return state.active ? labels.yieldActive : labels.yieldSettled;
+}
+
+export function forkDisruptionQueuedLabelKey(
+  kind: "yield" | "continue",
+  reason?: ForkDisruptionReason,
+): string {
+  const labels =
+    reason === "memory-recycle" ? MEMORY_RECYCLE_DISRUPTION_LABELS : FORK_DISRUPTION_LABELS;
+  return kind === "continue" ? labels.queuedContinue : labels.queuedYield;
+}
+
+export function deriveForkDisruptionTimelineState(
+  messages: ReadonlyArray<ForkDisruptionTimelineMessage>,
+): ForkDisruptionTimelineState {
+  const byYieldMessageId = new Map<string, ForkDisruptionYieldState>();
+  const absorbedContinueMessageIds = new Set<string>();
+  let openForkYieldId: string | null = null;
+  let openRecycleYieldId: string | null = null;
+  let openYieldMessageId: string | null = null;
+
+  for (const message of messages) {
+    if (isForkYieldMessage(message)) {
+      byYieldMessageId.set(message.id, { continued: false });
+      openForkYieldId = message.id;
+      openYieldMessageId = message.id;
+      continue;
+    }
+    if (isMemoryRecycleYieldMessage(message)) {
+      byYieldMessageId.set(message.id, { continued: false });
+      openRecycleYieldId = message.id;
+      openYieldMessageId = message.id;
+      continue;
+    }
+    if (isForkContinueMessage(message) && openForkYieldId !== null) {
+      byYieldMessageId.set(openForkYieldId, {
+        continued: true,
+        continueMessageId: message.id,
+        ...(message.createdAt === undefined ? {} : { continueCreatedAt: message.createdAt }),
+      });
+      absorbedContinueMessageIds.add(message.id);
+      if (openYieldMessageId === openForkYieldId) {
+        openYieldMessageId = openRecycleYieldId;
+      }
+      openForkYieldId = null;
+      continue;
+    }
+    if (isMemoryRecycleContinueMessage(message) && openRecycleYieldId !== null) {
+      byYieldMessageId.set(openRecycleYieldId, {
+        continued: true,
+        continueMessageId: message.id,
+        ...(message.createdAt === undefined ? {} : { continueCreatedAt: message.createdAt }),
+      });
+      absorbedContinueMessageIds.add(message.id);
+      if (openYieldMessageId === openRecycleYieldId) {
+        openYieldMessageId = openForkYieldId;
+      }
+      openRecycleYieldId = null;
+    }
+  }
+
+  return {
+    byYieldMessageId,
+    absorbedContinueMessageIds,
+    openYieldMessageId,
+  };
+}
 
 /** A recording shown as a player already has a visible attachment. Hide its inline file reference. */
 export function withoutVoiceReferences(
@@ -157,10 +337,12 @@ export function resolveUserMessagePresentation(message: {
   readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
 }): {
   readonly text: string;
-  readonly attribution: "automation" | "agent" | "t3code" | "guest" | null;
+  readonly attribution: "automation" | "agent" | "t3code" | "guest" | "fork-disruption" | null;
   readonly scheduledTaskId: ScheduledTaskId | undefined;
   /** Set when `attribution` is "guest". */
   readonly guestName?: string;
+  /** Set when `attribution` is "fork-disruption". */
+  readonly forkDisruption?: ForkDisruptionAttribution;
 } {
   if (message.role !== "user") {
     return { text: message.text, attribution: null, scheduledTaskId: undefined };
@@ -194,6 +376,38 @@ export function resolveUserMessagePresentation(message: {
       text: message.text.slice(legacyPrefix[0].length),
       attribution: "automation",
       scheduledTaskId: legacyTaskId === undefined ? undefined : ScheduledTaskId.make(legacyTaskId),
+    };
+  }
+  if (isMemoryRecycleYieldMessage(message)) {
+    return {
+      text: message.text,
+      attribution: "fork-disruption",
+      scheduledTaskId: undefined,
+      forkDisruption: { kind: "yield", reason: "memory-recycle" },
+    };
+  }
+  if (isMemoryRecycleContinueMessage(message)) {
+    return {
+      text: message.text,
+      attribution: "fork-disruption",
+      scheduledTaskId: undefined,
+      forkDisruption: { kind: "continue", reason: "memory-recycle" },
+    };
+  }
+  if (isForkYieldMessage(message)) {
+    return {
+      text: message.text,
+      attribution: "fork-disruption",
+      scheduledTaskId: undefined,
+      forkDisruption: { kind: "yield" },
+    };
+  }
+  if (isForkContinueMessage(message)) {
+    return {
+      text: message.text,
+      attribution: "fork-disruption",
+      scheduledTaskId: undefined,
+      forkDisruption: { kind: "continue" },
     };
   }
   return {

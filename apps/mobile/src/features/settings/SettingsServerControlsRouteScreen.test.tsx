@@ -117,6 +117,7 @@ vi.mock("./components/SettingsSelectRow", () => ({ SettingsSelectRow: () => null
 vi.mock("./InstructionsSheet", () => ({ InstructionsSheet: () => null }));
 vi.mock("./components/DatabaseStorageNotice", () => ({ DatabaseStorageNotice: () => null }));
 vi.mock("./components/SettingsSection", () => ({ SettingsSection: Children }));
+vi.mock("../../components/ui/ListActionRow", () => ({ ListActionRow: () => null }));
 vi.mock("../../components/ui/ListChoiceRow", () => ({ ListChoiceRow: () => null }));
 vi.mock("./components/SettingsSwitchRow", () => ({
   SettingsSwitchRow: ({

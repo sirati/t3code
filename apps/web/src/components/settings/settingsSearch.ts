@@ -1120,6 +1120,13 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("caffeinate sleep prevent stay awake power laptop lid inhibit")],
   },
   {
+    id: "antigravity-memory-recycle-limit",
+    title: msg("Antigravity harness memory limit (MB)"),
+    to: "/settings/maintenance",
+    scope: "environment-defaults",
+    searchTerms: [msg("antigravity agy harness memory rss swap recycle restart limit ram mb")],
+  },
+  {
     id: "background-activity",
     title: msg("Background activity"),
     to: "/settings/maintenance",

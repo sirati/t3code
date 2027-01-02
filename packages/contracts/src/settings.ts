@@ -103,6 +103,15 @@ import {
 import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
 import { DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG } from "./turnCompletionVerifier.ts";
 
+export const DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB = 1536;
+export const AntigravityMemoryRecycleLimitMb = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+export type AntigravityMemoryRecycleLimitMb = typeof AntigravityMemoryRecycleLimitMb.Type;
+
+export function clampAntigravityMemoryRecycleLimitMb(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB;
+  return Math.max(0, Math.round(value));
+}
+
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
 const DEFAULT_TIMESTAMP_FORMAT: TimestampFormat = "locale";
@@ -1933,6 +1942,10 @@ export const ServerSettings = Schema.Struct({
   forkScheduledReminders: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_FORK_SCHEDULED_REMINDERS)),
   ),
+  /** Memory limit (VmRSS + VmSwap, in MB) for recycling Antigravity harness processes. 0 disables. */
+  antigravityMemoryRecycleLimitMb: AntigravityMemoryRecycleLimitMb.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2682,6 +2695,7 @@ export const ServerSettingsPatch = Schema.Struct({
   defaultWorkspaceId: Schema.optionalKey(T3WorkspaceProfileId),
   workspacesUpdatedAt: Schema.optionalKey(Schema.String),
   forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
+  antigravityMemoryRecycleLimitMb: Schema.optionalKey(AntigravityMemoryRecycleLimitMb),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

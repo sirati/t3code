@@ -13,6 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
 import {
+  forkDisruptionQueuedLabelKey,
   resolveUserMessagePresentation,
   withoutVoiceReferences,
 } from "@t3tools/client-runtime/user-message";
@@ -164,7 +165,17 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     if (action === "edit") {
       // The row already being edited still leads back to the composer.
       const blocked = editing?.runId === runId ? openQuestionCount > 0 : editBlockedReason !== null;
-      if (blocked || savingEdit || isQueuedRunEditSaving(target)) return;
+      if (
+        blocked ||
+        savingEdit ||
+        isQueuedRunEditSaving(target) ||
+        entry.context?.guest !== undefined ||
+        resolveUserMessagePresentation(
+          entry.message ?? { id: entry.run.userMessageId, role: "user", text: entry.text },
+        ).attribution === "fork-disruption"
+      ) {
+        return;
+      }
       const thread = appAtomRegistry.get(environmentThreadDetails.quietThreadAtom(target));
       const followsThreadSelection = entry.message?.followsThreadSelection === true;
       const originalText = restoreTrailingTokenSpace(
@@ -294,28 +305,40 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           (!startsOwnTurn || workflow?.promoteSkipsCompaction === true);
         const canSend =
           !busy && !workspaceMissing && (canSteer || (workflow?.canSendNow ?? false)) && !isEditing;
+        const presentation = resolveUserMessagePresentation(
+          message ?? { id: run.userMessageId, role: "user", text },
+        );
+        const attribution = presentation.attribution;
+        const isForkDisruption =
+          attribution === "fork-disruption" && presentation.forkDisruption !== undefined;
         const canEdit =
           !busy &&
           !savingEdit &&
           !isEditing &&
           context?.guest === undefined &&
+          !isForkDisruption &&
           editBlockedReason === null;
-        const presentation = message ? resolveUserMessagePresentation(message) : null;
-        const attribution = presentation?.attribution ?? null;
         const displayText = composerModelMentionsToPlainText(
-          queuedDisplayText(
-            withoutVoiceReferences(presentation?.text ?? text, context, attachments),
-          ),
+          queuedDisplayText(withoutVoiceReferences(presentation.text, context, attachments)),
           (source) => mentionedModels.find((model) => model.source === source)?.label,
         );
         const title =
-          displayText ||
-          (attachments.length > 0 ? m(msg("Attachments")) : m(msg("Queued message")));
+          isForkDisruption && presentation.forkDisruption
+            ? m(
+                forkDisruptionQueuedLabelKey(
+                  presentation.forkDisruption.kind,
+                  presentation.forkDisruption.reason,
+                ),
+              )
+            : displayText ||
+              (attachments.length > 0 ? m(msg("Attachments")) : m(msg("Queued message")));
         return (
           <View key={run.id}>
             <View layout={{ flexDirection: "row", alignItems: "center" }}>
               <Pressable
-                onPress={() => void act(run.id, "edit")}
+                onPress={() => {
+                  if (canEdit) void act(run.id, "edit");
+                }}
                 layout={{
                   flex: 1,
                   minHeight: 56,
@@ -326,26 +349,49 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                   paddingBottom: 10,
                 }}
               >
-                <View layout={{ flex: 1, gap: 2 }}>
-                  {attribution === "automation" ? (
-                    <QueuedAutomationSender
-                      environmentId={target.environmentId}
-                      scheduledTaskId={presentation?.scheduledTaskId}
+                {isForkDisruption ? (
+                  <View layout={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Icon
+                      name={
+                        presentation.forkDisruption?.reason === "memory-recycle"
+                          ? "arrow.clockwise"
+                          : "arrow.triangle.branch"
+                      }
+                      size={13}
+                      color={theme.iconSubtle}
                     />
-                  ) : attribution === "t3code" ? (
-                    <Text fontSize={11} fontWeight="medium" color={theme.muted}>
-                      {m(msg("Sent by T3 Code"))}
+                    <Text
+                      fontSize={14}
+                      color={theme.muted}
+                      numberOfLines={1}
+                      iosRenderer="label"
+                      layout={{ flex: 1 }}
+                    >
+                      {title}
                     </Text>
-                  ) : null}
-                  <Text
-                    fontSize={14}
-                    color={isEditing ? theme.muted : theme.foreground}
-                    numberOfLines={1}
-                    iosRenderer="label"
-                  >
-                    {context?.guest === undefined ? title : `${context.guest.name}  ${title}`}
-                  </Text>
-                </View>
+                  </View>
+                ) : (
+                  <View layout={{ flex: 1, gap: 2 }}>
+                    {attribution === "automation" ? (
+                      <QueuedAutomationSender
+                        environmentId={target.environmentId}
+                        scheduledTaskId={presentation.scheduledTaskId}
+                      />
+                    ) : attribution === "t3code" ? (
+                      <Text fontSize={11} fontWeight="medium" color={theme.muted}>
+                        {m(msg("Sent by T3 Code"))}
+                      </Text>
+                    ) : null}
+                    <Text
+                      fontSize={14}
+                      color={isEditing ? theme.muted : theme.foreground}
+                      numberOfLines={1}
+                      iosRenderer="label"
+                    >
+                      {context?.guest === undefined ? title : `${context.guest.name}  ${title}`}
+                    </Text>
+                  </View>
+                )}
                 {isEditing ? (
                   <Text fontSize={11} color={theme.primaryText}>
                     {m(

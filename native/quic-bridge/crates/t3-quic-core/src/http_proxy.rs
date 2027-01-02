@@ -1,4 +1,4 @@
-//! Semantic HTTP/1.1 and direct-to-disk file transfer protocol
+//! Semantic HTTP/1.1 and direct-to-disk file download protocol
 //! over `t3-quic/2` (`quinn-flaky`) + `t3-quic-bulk/1` (`quinn-bulk` + `oxbulk-core`).
 //!
 //! Stream kinds on `t3-quic/2`:
@@ -11,8 +11,8 @@
 //!   `X-T3-Transport-Class` and `X-T3-Bulk-Priority` headers, injecting `X-T3-Quic-Bulk: 1`
 //!   so T3 server skips redundant JS compression, and routing `bulk-snapshot`/`bulk-file`
 //!   transfers immediately onto priority lanes of `quinn-bulk`.
-//! - `STREAM_KIND_DIRECT_FILE (0x04)`: Direct-to-disk `FileBulkReceiver` download
-//!   (zero intermediate loopback HTTP copies).
+//! - `STREAM_KIND_DIRECT_FILE (0x04)`: Direct-to-disk `FileBulkReceiver` download (zero
+//!   intermediate loopback HTTP copies).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,7 +35,7 @@ use tokio::net::TcpStream;
 use crate::server::UpstreamConnector;
 
 use crate::bulk::{
-    BULK_SPOOL_RAM_THRESHOLD, BulkPlane, DEFAULT_BULK_THRESHOLD_BYTES,
+    BULK_SPOOL_RAM_THRESHOLD, BulkPlane, BulkTransferOptions, DEFAULT_BULK_THRESHOLD_BYTES,
     EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES, MAX_BULK_OBJECT_BYTES,
 };
 use crate::preview_video::{
@@ -43,8 +43,8 @@ use crate::preview_video::{
 };
 use crate::semantic::{
     BulkCompressionHint, BulkPriority, DisabledClassesAtomic, HEADER_BULK_COMPRESSION,
-    HEADER_BULK_PRIORITY, HEADER_QUIC_BULK_ACTIVE, HEADER_TRANSPORT_CLASS, SemanticMetricsAtomic,
-    TransportClass,
+    HEADER_BULK_PRIORITY, HEADER_QUIC_BULK_ACTIVE, HEADER_RPC_LANE, HEADER_TRANSPORT_CLASS,
+    RpcLane, SemanticMetricsAtomic, TransportClass,
 };
 
 pub const STREAM_KIND_RAW_TCP: u8 = 0x00;
@@ -54,6 +54,11 @@ pub const STREAM_KIND_DIRECT_FILE: u8 = 0x04;
 pub const STREAM_KIND_PREVIEW_VIDEO: u8 = 0x05;
 /// Safe read-only 0-RTT reconnect prefetch + idempotent bulk session registration.
 pub const STREAM_KIND_RECONNECT_PREFETCH: u8 = 0x06;
+/// Dedicated logical multi-stream QUIC RPC (`POST /api/rpc/quic`, NDJSON) with per-lane priority.
+pub const STREAM_KIND_RPC_STREAM: u8 = 0x07;
+
+const MAX_RPC_META_BYTES: usize = 64 * 1024;
+const MAX_RPC_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 const RECONNECT_PREFETCH_FLAG_BULK: u8 = 0x01;
 const MAX_RECONNECT_PREFETCH_PATHS: usize = 4;
@@ -1067,8 +1072,9 @@ pub async fn client_read_reconnect_prefetch(
         recv.read_exact(&mut path_buf)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-        let path = String::from_utf8(path_buf)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 prefetch path"))?;
+        let path = String::from_utf8(path_buf).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 prefetch path")
+        })?;
         let status = read_u16(&mut recv).await?;
         let raw_headers = read_header_bytes(&mut recv).await?;
         let body_len = read_u32(&mut recv).await? as usize;
@@ -1154,7 +1160,8 @@ pub async fn server_write_reconnect_prefetch_resp(
             continue;
         }
         let upstream_clone = upstream.clone();
-        fetches.spawn(async move { fetch_local_upstream_for_prefetch(&upstream_clone, &path).await });
+        fetches
+            .spawn(async move { fetch_local_upstream_for_prefetch(&upstream_clone, &path).await });
     }
     let mut items = Vec::new();
     while let Some(joined) = fetches.join_next().await {
@@ -1406,8 +1413,7 @@ pub async fn handle_client_tcp_v2(
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
         } else if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
-            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter)
-                .await;
+            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter).await;
         }
         return;
     }
@@ -1422,8 +1428,7 @@ pub async fn handle_client_tcp_v2(
     else {
         if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
-            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter)
-                .await;
+            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter).await;
         }
         return;
     };
@@ -1466,11 +1471,18 @@ pub async fn handle_client_tcp_v2(
             break;
         }
 
-        let keep_alive =
-            match receive_client_http_response(&mut recv, &mut tcp_w, effective_bulk).await {
-                Ok(ka) => ka && !req.connection_close,
-                Err(_) => false,
-            };
+        let keep_alive = match receive_client_http_response(
+            &mut recv,
+            &mut tcp_w,
+            effective_bulk,
+            req_class,
+            &meter,
+        )
+        .await
+        {
+            Ok(ka) => ka && !req.connection_close,
+            Err(_) => false,
+        };
         let _ = tcp_w.flush().await;
         if !keep_alive {
             break;
@@ -1596,9 +1608,17 @@ async fn send_client_http_request<R: AsyncRead + Unpin>(
         send.write_all(&req.raw).await?;
         send.write_all(&transfer_id.to_be_bytes()).await?;
         send.write_all(&body_len.to_be_bytes()).await?;
-        bulk.send_spooled(transfer_id, spooled, body_len, priority)
-            .await
-            .map_err(io::Error::other)?;
+        bulk.send_spooled(
+            transfer_id,
+            spooled,
+            body_len,
+            BulkTransferOptions {
+                priority,
+                is_file: req_class == TransportClass::BulkFile,
+            },
+        )
+        .await
+        .map_err(io::Error::other)?;
         return Ok(());
     }
 
@@ -1616,15 +1636,21 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
     recv: &mut quinn::RecvStream,
     tcp_w: &mut W,
     bulk_plane: Option<&BulkPlane>,
+    req_class: TransportClass,
+    meter: &ByteMeter,
 ) -> io::Result<bool> {
     let mode = read_u8(recv).await?;
     match mode {
         FRAME_INLINE_FIXED => {
             let headers = read_header_bytes(recv).await?;
             let body_len = read_u64(recv).await?;
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             if body_len > 0 {
                 copy_exact_bytes(recv, tcp_w, body_len).await?;
@@ -1633,9 +1659,13 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
         }
         FRAME_INLINE_CHUNKED => {
             let headers = read_header_bytes(recv).await?;
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             forward_framed_chunks_to_async(recv, tcp_w).await?;
             Ok(!close)
@@ -1644,13 +1674,28 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
             let headers = read_header_bytes(recv).await?;
             let transfer_id = read_u32(recv).await?;
             let body_len = read_u64(recv).await?;
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            let resp_priority = parsed
+                .as_ref()
+                .map(|p| p.effective_bulk_priority(resp_class))
+                .unwrap_or_else(|| resp_class.default_bulk_priority());
+            meter.set_class(resp_class);
             let bulk = bulk_plane
                 .ok_or_else(|| io::Error::other("bulk response received without bulk sidecar"))?;
             let (mut file, got_len, _stats) = bulk
-                .receive_spooled(transfer_id, body_len)
+                .receive_spooled(
+                    transfer_id,
+                    body_len,
+                    BulkTransferOptions {
+                        priority: resp_priority,
+                        is_file: resp_class == TransportClass::BulkFile,
+                    },
+                )
                 .await
                 .map_err(io::Error::other)?;
             if got_len != body_len {
@@ -1665,6 +1710,12 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
         }
         FRAME_INLINE_CLOSE_DELIMITED => {
             let headers = read_header_bytes(recv).await?;
+            let parsed = parse_http_head(headers.clone(), false);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             tokio::io::copy(recv, tcp_w).await?;
             Ok(false)
@@ -1720,11 +1771,7 @@ pub async fn handle_server_http_bulk_stream(
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 }
-                if body_len > 0
-                    && copy_exact_bytes(&mut recv, &mut up_w, body_len)
-                        .await
-                        .is_err()
-                {
+                if body_len > 0 && copy_exact_bytes(&mut recv, &mut up_w, body_len).await.is_err() {
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 }
@@ -1766,8 +1813,9 @@ pub async fn handle_server_http_bulk_stream(
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 };
-                let Ok((mut file, got_len, _stats)) =
-                    bulk.receive_spooled(transfer_id, body_len).await
+                let Ok((mut file, got_len, _stats)) = bulk
+                    .receive_spooled(transfer_id, body_len, BulkTransferOptions::default())
+                    .await
                 else {
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
@@ -1867,6 +1915,8 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
 
     let explicit_bulk = resp.transport_class.is_some_and(TransportClass::is_bulk);
     let semantic_bulk = explicit_bulk || req_class.is_bulk();
+    let resp_class = resp.transport_class.unwrap_or(req_class);
+    let is_file = resp_class == TransportClass::BulkFile;
     let priority = resp.effective_bulk_priority(req_class);
     let threshold = if semantic_bulk {
         EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES
@@ -1888,9 +1938,14 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
             send.write_all(&resp.raw).await?;
             send.write_all(&transfer_id.to_be_bytes()).await?;
             send.write_all(&body_len.to_be_bytes()).await?;
-            bulk.send_spooled(transfer_id, spooled, body_len, priority)
-                .await
-                .map_err(io::Error::other)?;
+            bulk.send_spooled(
+                transfer_id,
+                spooled,
+                body_len,
+                BulkTransferOptions { priority, is_file },
+            )
+            .await
+            .map_err(io::Error::other)?;
             return Ok(!resp.connection_close);
         }
 
@@ -1981,9 +2036,14 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
                 send.write_all(&fixed_headers).await?;
                 send.write_all(&transfer_id.to_be_bytes()).await?;
                 send.write_all(&total_len.to_be_bytes()).await?;
-                bulk.send_spooled(transfer_id, spooled, total_len, priority)
-                    .await
-                    .map_err(io::Error::other)?;
+                bulk.send_spooled(
+                    transfer_id,
+                    spooled,
+                    total_len,
+                    BulkTransferOptions { priority, is_file },
+                )
+                .await
+                .map_err(io::Error::other)?;
                 return Ok(!resp.connection_close);
             }
 
@@ -2018,8 +2078,11 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
     Ok(false)
 }
 
-/// Fetch a single local upstream HTTP resource into a [`SpooledTempFile`] (used by direct-file
-/// server handler).
+// ============================================================================
+// STREAM_KIND_DIRECT_FILE (0x04): Direct-to-Disk FileBulkReceiver Download
+// ============================================================================
+
+/// Fetch a single local upstream HTTP resource into a [`SpooledTempFile`] for direct-file download.
 async fn fetch_local_upstream_to_spool(
     upstream: &UpstreamConnector,
     method: &str,
@@ -2137,10 +2200,6 @@ async fn fetch_local_upstream_to_spool(
     Ok((status, content_type, file, total_len))
 }
 
-// ============================================================================
-// STREAM_KIND_DIRECT_FILE (0x04): Direct-to-Disk FileBulkReceiver
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DirectFileDownloadWireReq {
@@ -2223,66 +2282,72 @@ pub async fn handle_server_direct_file_stream(
         return;
     };
 
-    match mode {
-        DIRECT_FILE_MODE_DOWNLOAD => {
-            let Ok(req) = read_json_frame::<DirectFileDownloadWireReq>(&mut recv).await else {
+    if mode != DIRECT_FILE_MODE_DOWNLOAD {
+        let _ = send.finish();
+        return;
+    }
+
+    let Ok(req) = read_json_frame::<DirectFileDownloadWireReq>(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let priority = BulkPriority(req.priority.min(2));
+    match fetch_local_upstream_to_spool(&upstream, "GET", &req.path, &req.headers, true).await {
+        Ok((status, content_type, file, len)) if (200..300).contains(&status) => {
+            let Ok((transfer_id, _permit)) = bulk.acquire_send(priority).await else {
                 let _ = send.finish();
                 return;
             };
-            let priority = BulkPriority(req.priority.min(2));
-            match fetch_local_upstream_to_spool(&upstream, "GET", &req.path, &req.headers, true)
-                .await
-            {
-                Ok((status, content_type, file, len)) if (200..300).contains(&status) => {
-                    let Ok((transfer_id, _permit)) = bulk.acquire_send(priority).await else {
-                        let _ = send.finish();
-                        return;
-                    };
-                    let _ = write_json_frame(
-                        &mut send,
-                        &DirectFileDownloadWireResp {
-                            status,
-                            content_type,
-                            body_len: len,
-                            transfer_id: Some(transfer_id),
-                            error: None,
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    let _ = bulk.send_spooled(transfer_id, file, len, priority).await;
-                }
-                Ok((status, content_type, _, _)) => {
-                    let _ = write_json_frame(
-                        &mut send,
-                        &DirectFileDownloadWireResp {
-                            status,
-                            content_type,
-                            body_len: 0,
-                            transfer_id: None,
-                            error: Some(format!("upstream returned HTTP {status}")),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                }
-                Err(err) => {
-                    let _ = write_json_frame(
-                        &mut send,
-                        &DirectFileDownloadWireResp {
-                            status: 502,
-                            content_type: None,
-                            body_len: 0,
-                            transfer_id: None,
-                            error: Some(err),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                }
-            }
+            let _ = write_json_frame(
+                &mut send,
+                &DirectFileDownloadWireResp {
+                    status,
+                    content_type,
+                    body_len: len,
+                    transfer_id: Some(transfer_id),
+                    error: None,
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = bulk
+                .send_spooled(
+                    transfer_id,
+                    file,
+                    len,
+                    BulkTransferOptions {
+                        priority,
+                        is_file: true,
+                    },
+                )
+                .await;
         }
-        _ => {
+        Ok((status, content_type, _, _)) => {
+            let _ = write_json_frame(
+                &mut send,
+                &DirectFileDownloadWireResp {
+                    status,
+                    content_type,
+                    body_len: 0,
+                    transfer_id: None,
+                    error: Some(format!("upstream returned HTTP {status}")),
+                },
+            )
+            .await;
+            let _ = send.finish();
+        }
+        Err(err) => {
+            let _ = write_json_frame(
+                &mut send,
+                &DirectFileDownloadWireResp {
+                    status: 502,
+                    content_type: None,
+                    body_len: 0,
+                    transfer_id: None,
+                    error: Some(err),
+                },
+            )
+            .await;
             let _ = send.finish();
         }
     }
@@ -2349,9 +2414,10 @@ pub async fn client_download_file_to_path_with_progress(
     }
 
     let (stats, blake3_hash) = bulk
-        .receive_file_path_with_progress(
+        .receive_file_path(
             transfer_id,
             dest_path,
+            priority,
             progress.as_ref().map(|p| Arc::clone(&p.bytes_downloaded)),
         )
         .await?;
@@ -2370,6 +2436,461 @@ pub async fn client_download_file_to_path_with_progress(
         goodput_mbps: stats.goodput_bps / 1_000_000.0,
         dest_path: dest_path.display().to_string(),
     })
+}
+
+// ============================================================================
+// STREAM_KIND_RPC_STREAM (0x07): Logical multi-stream QUIC NDJSON RPC
+// ============================================================================
+
+pub(crate) const HEADER_QUIC_PROXY_MARKER: &str = "x-t3-quic-proxy";
+pub(crate) const HEADER_QUIC_SERVER_PROFILE_PREFIX: &str = "x-t3-quic-server-profile";
+const BLOCKED_SERVER_PROFILE_PATH: &str = "/api/mobile/android/update-profile/server";
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_blocked_internal_proxy_path(path: &str) -> bool {
+    let truncated = path.split(['?', '#', ';']).next().unwrap_or(path);
+    let bytes = truncated.as_bytes();
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            )
+            && ((hi << 4) | lo).is_ascii()
+        {
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let raw = bytes[i];
+            i += 1;
+            raw
+        };
+        let lower = b.to_ascii_lowercase();
+        if lower == b'/' && normalized.last() == Some(&b'/') {
+            continue;
+        }
+        normalized.push(lower);
+    }
+    while normalized.last() == Some(&b'/') {
+        normalized.pop();
+    }
+    normalized == BLOCKED_SERVER_PROFILE_PATH.as_bytes()
+}
+
+pub(crate) fn is_stripped_internal_proxy_header(lower_name: &str) -> bool {
+    lower_name == HEADER_QUIC_PROXY_MARKER
+        || lower_name == "x-forwarded-for"
+        || lower_name.starts_with(HEADER_QUIC_SERVER_PROFILE_PREFIX)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcStreamWireMeta {
+    pub path: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcStreamResponseHead {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+fn sanitize_http_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect()
+}
+
+fn parse_http_response_headers(raw_head: &[u8]) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    let Ok(text) = std::str::from_utf8(raw_head) else {
+        return headers;
+    };
+    let mut lines = text.split("\r\n");
+    let _ = lines.next();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            headers.insert(key, val.trim().to_string());
+        }
+    }
+    headers
+}
+
+/// Write a `STREAM_KIND_RPC_STREAM (0x07)` request onto a fresh QUIC bidirectional stream
+/// and half-close the send half. Returns total bytes written onto the QUIC stream.
+pub async fn client_write_rpc_stream_req(
+    send: &mut quinn::SendStream,
+    lane: RpcLane,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Result<u64, String> {
+    let meta = RpcStreamWireMeta {
+        path: path.to_string(),
+        headers: headers.clone(),
+    };
+    let meta_bytes =
+        serde_json::to_vec(&meta).map_err(|e| format!("serialize RPC stream metadata: {e}"))?;
+    if meta_bytes.is_empty() || meta_bytes.len() > MAX_RPC_META_BYTES {
+        return Err("RPC stream metadata exceeds 64 KiB limit".to_string());
+    }
+    if body.len() > MAX_RPC_BODY_BYTES {
+        return Err("RPC stream request body exceeds 16 MiB limit".to_string());
+    }
+    let _ = send.set_priority(lane.quic_stream_priority());
+    send.write_all(&[STREAM_KIND_RPC_STREAM, lane.to_wire_byte()])
+        .await
+        .map_err(|e| format!("write RPC stream header: {e}"))?;
+    send.write_all(&(meta_bytes.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| format!("write RPC stream meta len: {e}"))?;
+    send.write_all(&meta_bytes)
+        .await
+        .map_err(|e| format!("write RPC stream meta: {e}"))?;
+    send.write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| format!("write RPC stream body len: {e}"))?;
+    if !body.is_empty() {
+        send.write_all(body)
+            .await
+            .map_err(|e| format!("write RPC stream body: {e}"))?;
+    }
+    send.finish()
+        .map_err(|e| format!("finish RPC stream send: {e}"))?;
+    Ok(2 + 4 + meta_bytes.len() as u64 + 4 + body.len() as u64)
+}
+
+/// Read the HTTP response status + headers header from a `STREAM_KIND_RPC_STREAM` receive stream.
+pub async fn client_read_rpc_stream_head(
+    recv: &mut quinn::RecvStream,
+) -> io::Result<(RpcStreamResponseHead, u64)> {
+    let mut status_buf = [0u8; 2];
+    recv.read_exact(&mut status_buf)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+    let status = u16::from_be_bytes(status_buf);
+    let headers_len = read_u32(recv).await? as usize;
+    if headers_len > MAX_RPC_META_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RPC response headers exceed limit",
+        ));
+    }
+    let headers = if headers_len == 0 {
+        HashMap::new()
+    } else {
+        let mut buf = vec![0u8; headers_len];
+        recv.read_exact(&mut buf)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+        serde_json::from_slice(&buf).map_err(io::Error::other)?
+    };
+    Ok((
+        RpcStreamResponseHead { status, headers },
+        2 + 4 + headers_len as u64,
+    ))
+}
+
+/// Read one length-prefixed decoded body chunk from a `STREAM_KIND_RPC_STREAM` receive stream.
+/// Returns `Ok(None)` on the `0u32` EOF sentinel.
+pub async fn client_read_rpc_stream_chunk(
+    recv: &mut quinn::RecvStream,
+) -> io::Result<Option<Vec<u8>>> {
+    let len = read_u32(recv).await? as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    if len > MAX_RPC_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RPC response chunk exceeds limit",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+    Ok(Some(buf))
+}
+
+async fn write_rpc_chunk_if_alive(send: &mut quinn::SendStream, data: &[u8]) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let len = u32::try_from(data.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "RPC chunk too large"))?;
+    send.write_all(&len.to_be_bytes()).await?;
+    send.write_all(data).await?;
+    Ok(())
+}
+
+/// Server-side handler for `STREAM_KIND_RPC_STREAM (0x07)`.
+///
+/// Opens one loopback HTTP/1.1 POST to Node's `/api/rpc/quic` endpoint per QUIC bidi stream,
+/// forwards decoded response body chunks immediately (handling `Transfer-Encoding: chunked`,
+/// fixed `Content-Length`, and close-delimited responses), and drops the loopback TCP socket the
+/// instant the client cancels/resets the QUIC stream so Effect interrupts only that RPC fiber.
+pub async fn handle_server_rpc_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    upstream_connector: UpstreamConnector,
+    peer_ip: std::net::IpAddr,
+) {
+    let Ok(lane_byte) = read_u8(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let lane = RpcLane::from_wire_byte(lane_byte);
+    let _ = send.set_priority(lane.quic_stream_priority());
+
+    let Ok(meta_len) = read_u32(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let meta_len = meta_len as usize;
+    if meta_len == 0 || meta_len > MAX_RPC_META_BYTES {
+        let _ = send.reset(1u32.into());
+        return;
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    if recv.read_exact(&mut meta_buf).await.is_err() {
+        let _ = send.finish();
+        return;
+    }
+    let Ok(meta) = serde_json::from_slice::<RpcStreamWireMeta>(&meta_buf) else {
+        let _ = send.reset(1u32.into());
+        return;
+    };
+    let clean_path = sanitize_http_header_value(&meta.path);
+    if !clean_path.starts_with('/')
+        || clean_path.bytes().any(|b| b.is_ascii_whitespace())
+        || is_blocked_internal_proxy_path(&clean_path)
+    {
+        let _ = send.reset(1u32.into());
+        return;
+    }
+
+    let Ok(body_len) = read_u32(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let body_len = body_len as usize;
+    if body_len > MAX_RPC_BODY_BYTES {
+        let _ = send.reset(1u32.into());
+        return;
+    }
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 && recv.read_exact(&mut body).await.is_err() {
+        let _ = send.finish();
+        return;
+    }
+
+    // Connect to Node's loopback HTTP server, aborting immediately if client resets the stream.
+    let (mut tcp, upstream_addr) = tokio::select! {
+        biased;
+        _ = send.stopped() => return,
+        res = upstream_connector.connect() => match res {
+            Ok(pair) => pair,
+            Err(_) => {
+                let _ = send.reset(2u32.into());
+                return;
+            }
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    let mut has_host = false;
+    let mut has_content_type = false;
+    let mut head = format!("POST {clean_path} HTTP/1.1\r\n");
+    for (k, v) in &meta.headers {
+        let key_clean = sanitize_http_header_value(k);
+        let key_trimmed = key_clean.trim();
+        if key_trimmed.is_empty()
+            || key_trimmed
+                .bytes()
+                .any(|b| b == b':' || b.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let lower = key_trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "accept-encoding"
+                | "keep-alive"
+                | "upgrade"
+        ) || lower == HEADER_RPC_LANE
+            || is_stripped_internal_proxy_header(&lower)
+        {
+            continue;
+        }
+        if lower == "host" {
+            has_host = true;
+        } else if lower == "content-type" {
+            has_content_type = true;
+        }
+        let val_clean = sanitize_http_header_value(v);
+        head.push_str(&format!("{key_trimmed}: {val_clean}\r\n"));
+    }
+    if !has_host {
+        head.push_str(&format!("Host: {upstream_addr}\r\n"));
+    }
+    if !has_content_type {
+        head.push_str("Content-Type: application/ndjson\r\n");
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n{}: {}\r\nX-T3-Quic-Proxy: 1\r\nX-Forwarded-For: {peer_ip}\r\n\r\n",
+        body.len(),
+        HEADER_RPC_LANE,
+        lane.as_str()
+    ));
+
+    let write_res = tokio::select! {
+        biased;
+        _ = send.stopped() => return,
+        res = async {
+            tcp.write_all(head.as_bytes()).await?;
+            if !body.is_empty() {
+                tcp.write_all(&body).await?;
+            }
+            tcp.flush().await
+        } => res,
+    };
+    if write_res.is_err() {
+        let _ = send.reset(2u32.into());
+        return;
+    }
+
+    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, tcp);
+    let raw_resp_head = tokio::select! {
+        biased;
+        _ = send.stopped() => return,
+        res = read_http_head(&mut reader) => match res {
+            Ok(Some(h)) => h,
+            _ => {
+                let _ = send.reset(2u32.into());
+                return;
+            }
+        }
+    };
+    let Some(parsed_resp) = parse_http_head(raw_resp_head.clone(), false) else {
+        let _ = send.reset(2u32.into());
+        return;
+    };
+    let status = parsed_resp.status_code.unwrap_or(502);
+    let resp_headers = parse_http_response_headers(&raw_resp_head);
+    let resp_headers_bytes = serde_json::to_vec(&resp_headers).unwrap_or_else(|_| b"{}".to_vec());
+
+    if send.write_all(&status.to_be_bytes()).await.is_err()
+        || send
+            .write_all(&(resp_headers_bytes.len() as u32).to_be_bytes())
+            .await
+            .is_err()
+        || send.write_all(&resp_headers_bytes).await.is_err()
+    {
+        return;
+    }
+
+    if !response_has_no_body(Some("POST"), Some(status)) {
+        if parsed_resp.is_chunked {
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = send.stopped() => return,
+                    res = read_next_http_chunk(&mut reader) => res,
+                };
+                match next_chunk {
+                    Ok(Some(data)) => {
+                        if write_rpc_chunk_if_alive(&mut send, &data).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        let _ = send.reset(2u32.into());
+                        return;
+                    }
+                }
+            }
+        } else if let Some(mut remaining) = parsed_resp.content_length {
+            let mut buf = vec![0u8; IO_CHUNK_BYTES];
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                let read_res = tokio::select! {
+                    biased;
+                    _ = send.stopped() => return,
+                    res = reader.read(&mut buf[..to_read]) => res,
+                };
+                match read_res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        remaining -= n as u64;
+                        if write_rpc_chunk_if_alive(&mut send, &buf[..n])
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = send.reset(2u32.into());
+                        return;
+                    }
+                }
+            }
+        } else {
+            let mut buf = vec![0u8; IO_CHUNK_BYTES];
+            loop {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = send.stopped() => return,
+                    res = reader.read(&mut buf) => res,
+                };
+                match read_res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if write_rpc_chunk_if_alive(&mut send, &buf[..n])
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = send.reset(2u32.into());
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = send.write_all(&0u32.to_be_bytes()).await;
+    let _ = send.finish();
 }
 
 fn hex_32(bytes: &[u8; 32]) -> String {
@@ -2424,5 +2945,307 @@ mod tests {
         let parsed_sse = parse_http_head(sse.to_vec(), false).unwrap();
         assert!(parsed_sse.is_sse);
         assert!(parsed_sse.is_chunked);
+    }
+
+    #[test]
+    fn blocked_internal_proxy_path_normalizes_variants() {
+        for blocked in [
+            "/api/mobile/android/update-profile/server",
+            "/api/mobile/android/update-profile/server/",
+            "/api/mobile/android/update-profile/server?foo=1",
+            "//api/mobile/android/update-profile/server",
+            "/api///mobile//android/update-profile//server///",
+            "/API/mobile/android/update-profile/server",
+            "/api/mobile/android/update-profile/%73erver",
+            "/api/mobile/android/update-profile/%53erver",
+            "/api/mobile/android/update-profile%2f%2fserver/",
+            "/api/mobile/android/update-profile/server;x=1",
+            "/api/mobile/android/update-profile/server#frag",
+        ] {
+            assert!(
+                is_blocked_internal_proxy_path(blocked),
+                "expected path to be blocked: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "/api/mobile/android/update-profiles",
+            "/api/mobile/android/update-profile/server/extra",
+            "/api/rpc/quic",
+            "/api/mobile/android/update-profile/%zzserver",
+        ] {
+            assert!(
+                !is_blocked_internal_proxy_path(allowed),
+                "expected path to be allowed: {allowed}"
+            );
+        }
+    }
+
+    async fn make_loopback_quic_pair(
+        tag: &str,
+    ) -> (
+        quinn::Endpoint,
+        quinn::Endpoint,
+        quinn::Connection,
+        quinn::Connection,
+        std::path::PathBuf,
+    ) {
+        let cert_dir = std::env::temp_dir().join(format!(
+            "t3-http-proxy-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let identity = crate::tls::load_or_create_server_identity(&cert_dir).unwrap();
+        let fp = crate::tls::decode_fingerprint_hex(&identity.fingerprint_sha256).unwrap();
+        let server_cfg =
+            crate::transport::build_interactive_server_config(&identity, crate::transport::DEFAULT_ALPN)
+                .unwrap();
+        let client_tls =
+            crate::transport::build_interactive_client_tls(fp, crate::transport::DEFAULT_ALPN)
+                .unwrap();
+        let client_cfg = crate::transport::build_interactive_client_config(client_tls).unwrap();
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        let accept_task = tokio::spawn({
+            let ep = server_ep.clone();
+            async move { ep.accept().await.unwrap().await.unwrap() }
+        });
+        let client_conn = client_ep
+            .connect(server_addr, "t3-quic.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let server_conn = accept_task.await.unwrap();
+        (server_ep, client_ep, server_conn, client_conn, cert_dir)
+    }
+
+    #[tokio::test]
+    async fn rpc_stream_guards_blocked_paths_strips_internal_headers_and_injects_proxy_markers() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use tokio::net::TcpListener;
+        use tokio::sync::{Mutex, watch};
+
+        let (server_ep, client_ep, server_conn, client_conn, cert_dir) =
+            make_loopback_quic_pair("rpc-guards").await;
+
+        let captured_heads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let captured_clone = Arc::clone(&captured_heads);
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let captured_clone = Arc::clone(&captured_clone);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    if let Ok(Some(raw_head)) = read_http_head(&mut reader).await {
+                        captured_clone
+                            .lock()
+                            .await
+                            .push(String::from_utf8_lossy(&raw_head).to_string());
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let (_up_tx, up_rx) = watch::channel(upstream_addr);
+        let (_det_tx, det_rx) = watch::channel(false);
+        let (_shut_tx, shut_rx) = watch::channel(false);
+        let connector = UpstreamConnector::new(up_rx, det_rx, shut_rx);
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2));
+
+        let server_task = tokio::spawn({
+            let server_conn = server_conn.clone();
+            let connector = connector.clone();
+            async move {
+                for _ in 0..4 {
+                    let (s_send, mut s_recv) = server_conn.accept_bi().await.unwrap();
+                    let kind = read_u8(&mut s_recv).await.unwrap();
+                    assert_eq!(kind, STREAM_KIND_RPC_STREAM);
+                    handle_server_rpc_stream(s_send, s_recv, connector.clone(), peer_ip).await;
+                }
+            }
+        });
+
+        for blocked in [
+            "/api/mobile/android/update-profile/server",
+            "/api/mobile/android/update-profile/server/",
+            "/api/mobile/android/update-profile/server/?x=1",
+        ] {
+            let (mut c_send, mut c_recv) = client_conn.open_bi().await.unwrap();
+            client_write_rpc_stream_req(
+                &mut c_send,
+                RpcLane::RpcActions,
+                blocked,
+                &HashMap::new(),
+                b"{}",
+            )
+            .await
+            .unwrap();
+            assert!(
+                client_read_rpc_stream_head(&mut c_recv).await.is_err(),
+                "expected blocked RPC path {blocked} to be reset"
+            );
+        }
+        assert!(
+            captured_heads.lock().await.is_empty(),
+            "blocked paths must never reach loopback upstream"
+        );
+
+        let mut spoofed_headers = HashMap::new();
+        spoofed_headers.insert("X-T3-Quic-Server-Profile".into(), "1".into());
+        spoofed_headers.insert("X-T3-Quic-Server-Profile-Token".into(), "forged".into());
+        spoofed_headers.insert("X-T3-Quic-Proxy".into(), "0".into());
+        spoofed_headers.insert("X-Forwarded-For".into(), "127.0.0.1".into());
+        spoofed_headers.insert("X-Custom-Ok".into(), "yes".into());
+
+        let (mut c_send, mut c_recv) = client_conn.open_bi().await.unwrap();
+        client_write_rpc_stream_req(
+            &mut c_send,
+            RpcLane::RpcActions,
+            "/api/rpc/quic",
+            &spoofed_headers,
+            b"{\"ok\":true}",
+        )
+        .await
+        .unwrap();
+        let (resp_head, _) = client_read_rpc_stream_head(&mut c_recv).await.unwrap();
+        assert_eq!(resp_head.status, 200);
+        let chunk = client_read_rpc_stream_chunk(&mut c_recv)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunk, b"ok");
+        assert!(client_read_rpc_stream_chunk(&mut c_recv).await.unwrap().is_none());
+
+        server_task.await.unwrap();
+        let heads = captured_heads.lock().await;
+        assert_eq!(heads.len(), 1);
+        let head = &heads[0];
+        let lower = head.to_ascii_lowercase();
+        assert!(!lower.contains("x-t3-quic-server-profile"));
+        assert!(!lower.contains("x-forwarded-for: 127.0.0.1"));
+        assert!(head.contains("X-T3-Quic-Proxy: 1\r\n"));
+        assert!(head.contains("X-Forwarded-For: 100.64.1.2\r\n"));
+        assert!(head.contains("X-Custom-Ok: yes\r\n"));
+
+        upstream_task.abort();
+        client_ep.close(0u32.into(), b"done");
+        server_ep.close(0u32.into(), b"done");
+        let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[tokio::test]
+    async fn forward_server_http_response_sets_is_file_for_bulk_file_responses() {
+        use crate::bulk::BulkMetricsAtomic;
+
+        let (ctrl_s_ep, ctrl_c_ep, ctrl_s_conn, ctrl_c_conn, ctrl_dir) =
+            make_loopback_quic_pair("bulk-file-ctrl").await;
+        let (bulk_s_ep, bulk_c_ep, bulk_s_conn, bulk_c_conn, bulk_dir) =
+            make_loopback_quic_pair("bulk-file-plane").await;
+
+        let server_metrics = Arc::new(BulkMetricsAtomic::default());
+        let client_metrics = Arc::new(BulkMetricsAtomic::default());
+        let server_bulk = Arc::new(BulkPlane::new_server(
+            bulk_s_conn,
+            Duration::from_millis(10),
+            2,
+            Arc::clone(&server_metrics),
+        ));
+        let client_bulk = Arc::new(BulkPlane::new_client(
+            bulk_c_conn,
+            None,
+            Duration::from_millis(10),
+            2,
+            Arc::clone(&client_metrics),
+        ));
+
+        let payload = vec![0x5Au8; 32 * 1024];
+        let fixed_file_resp = [
+            format!(
+                "HTTP/1.1 200 OK\r\nX-T3-Transport-Class: bulk-file\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes(),
+            payload.clone(),
+        ]
+        .concat();
+
+        let chunked_file_resp = [
+            b"HTTP/1.1 200 OK\r\nX-T3-Transport-Class: bulk-file\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            format!("{:x}\r\n", payload.len()).into_bytes(),
+            payload.clone(),
+            b"\r\n0\r\n\r\n".to_vec(),
+        ]
+        .concat();
+
+        let snapshot_resp = [
+            format!(
+                "HTTP/1.1 200 OK\r\nX-T3-Transport-Class: bulk-snapshot\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes(),
+            payload.clone(),
+        ]
+        .concat();
+
+        for (raw_resp, expected_file_transfers) in [
+            (fixed_file_resp, 1u64),
+            (chunked_file_resp, 2u64),
+            (snapshot_resp, 2u64),
+        ] {
+            let (mut s_send, _s_recv) = ctrl_s_conn.open_bi().await.unwrap();
+            let server_bulk_ref = Arc::clone(&server_bulk);
+            let send_task = tokio::spawn(async move {
+                let mut reader = BufReader::new(std::io::Cursor::new(raw_resp));
+                let res = forward_server_http_response(
+                    &mut reader,
+                    &mut s_send,
+                    Some("GET"),
+                    TransportClass::Control,
+                    Some(server_bulk_ref.as_ref()),
+                )
+                .await
+                .unwrap();
+                let _ = s_send.finish();
+                res
+            });
+
+            let (_c_send, mut c_recv) = ctrl_c_conn.accept_bi().await.unwrap();
+            let mut out = Vec::new();
+            let meter = ByteMeter::new(Arc::new(SemanticMetricsAtomic::default()));
+            receive_client_http_response(
+                &mut c_recv,
+                &mut out,
+                Some(client_bulk.as_ref()),
+                TransportClass::Control,
+                &meter,
+            )
+            .await
+            .unwrap();
+            send_task.await.unwrap();
+            assert_eq!(
+                server_bulk.metrics().bulk_file_transfers,
+                expected_file_transfers
+            );
+        }
+
+        ctrl_c_ep.close(0u32.into(), b"done");
+        ctrl_s_ep.close(0u32.into(), b"done");
+        bulk_c_ep.close(0u32.into(), b"done");
+        bulk_s_ep.close(0u32.into(), b"done");
+        let _ = std::fs::remove_dir_all(&ctrl_dir);
+        let _ = std::fs::remove_dir_all(&bulk_dir);
     }
 }

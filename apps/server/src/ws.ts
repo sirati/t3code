@@ -198,6 +198,7 @@ import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
+import { makeQuicRpcPostRoute } from "./quic/quicRpcRoute.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -5271,7 +5272,7 @@ export const makeWsRoute = <E, R>(
     return { connection, linkState, isRemoteClient };
   };
 
-  return HttpRouter.add(
+  const wsGetRoute = HttpRouter.add(
     "GET",
     "/ws",
     Effect.gen(function* () {
@@ -5380,6 +5381,21 @@ export const makeWsRoute = <E, R>(
       }),
     ),
   );
+
+  const quicRpcPostRoute = makeQuicRpcPostRoute({
+    startRpcServer,
+    buildConnectionContext,
+    hasCompatibleOrchestrationProtocol,
+    requestUrl,
+    readSettingsClient,
+    readRpcWireCacheKey,
+    decorateRpcProtocol,
+    readClientOwners,
+    isDirectRouteRequest,
+    isTailscalePeerRequest,
+  });
+
+  return Layer.merge(wsGetRoute, quicRpcPostRoute);
 };
 
 export const layer = Layer.unwrap(

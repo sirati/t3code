@@ -26,9 +26,12 @@ import {
   setTailscaleServeEnabled,
 } from "./methods/serverExposure.ts";
 import {
+  closeQuicRpcStream,
   ensureQuicTunnel,
   getQuicTunnelStatuses,
+  installQuicEventForwarding,
   migrateQuicTunnels,
+  openQuicRpcStream,
   setQuicDisabledClasses,
   setQuicRedundancyMode,
 } from "./methods/quicTunnel.ts";
@@ -120,6 +123,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(ThreadNotificationsIpc.close);
   yield* ipc.handle(ThreadNotificationsIpc.setReady);
   yield* PreviewIpc.installPreviewEventForwarding();
+  yield* installQuicEventForwarding();
 
   yield* ipc.handle(AppActivationIpc.setReady);
   yield* ipc.handle(AppActivationIpc.complete);
@@ -179,6 +183,8 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(migrateQuicTunnels);
   yield* ipc.handle(setQuicRedundancyMode);
   yield* ipc.handle(setQuicDisabledClasses);
+  yield* ipc.handle(openQuicRpcStream);
+  yield* ipc.handle(closeQuicRpcStream);
 
   yield* ipc.handle(getServerExposureState);
   yield* ipc.handle(setServerExposureMode);

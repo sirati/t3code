@@ -8,6 +8,7 @@ import type {
   DesktopPreviewTabState,
   DesktopSnapShotEvent,
 } from "@t3tools/contracts/ipc";
+import type { QuicRpcStreamEvent } from "@t3tools/contracts/quicTransport";
 import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
@@ -640,5 +641,18 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.invoke(IpcChannels.QUIC_SET_REDUNDANCY_MODE_CHANNEL, mode),
     setDisabledClasses: (classes) =>
       ipcRenderer.invoke(IpcChannels.QUIC_SET_DISABLED_CLASSES_CHANNEL, classes),
+    openRpcStream: (input) => ipcRenderer.invoke(IpcChannels.QUIC_OPEN_RPC_STREAM_CHANNEL, input),
+    closeRpcStream: (streamId) =>
+      ipcRenderer.invoke(IpcChannels.QUIC_CLOSE_RPC_STREAM_CHANNEL, streamId),
+    onRpcStreamEvent: (listener) => {
+      const wrappedListener = (_event: Electron.IpcRendererEvent, event: unknown) => {
+        if (typeof event !== "object" || event === null) return;
+        listener(event as QuicRpcStreamEvent);
+      };
+      ipcRenderer.on(IpcChannels.QUIC_RPC_STREAM_EVENT_CHANNEL, wrappedListener);
+      return () => {
+        ipcRenderer.removeListener(IpcChannels.QUIC_RPC_STREAM_EVENT_CHANNEL, wrappedListener);
+      };
+    },
   },
 } satisfies DesktopBridge);

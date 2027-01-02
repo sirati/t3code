@@ -265,6 +265,7 @@
     "./state/thread-provider-instance": "./src/state/threadProviderInstance.ts",
     "./state/thread-order": "./src/state/threadOrder.ts",
     "./state/thread-relationships": "./src/state/threadRelationships.ts",
+    "./state/thread-spawner": "./src/state/threadSpawner.ts",
     "./state/thread-checkpoints": "./src/state/threadCheckpoints.ts",
     "./state/thread-repositories": "./src/state/threadRepositories.ts",
     "./state/thread-execution": "./src/state/threadExecution.ts",

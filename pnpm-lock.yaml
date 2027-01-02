@@ -549,6 +549,9 @@ importers:
       '@crowecawcaw/xa11y':
         specifier: 0.15.4
         version: 0.15.4
+      '@dictation-api/client':
+        specifier: github:sirati/dictation-api#b18f1dd16a4077b6b766c62f0243cfcd360f4a93
+        version: https://codeload.github.com/sirati/dictation-api/tar.gz/b18f1dd16a4077b6b766c62f0243cfcd360f4a93
       '@effect/platform-node':
         specifier: 4.2.0
         version: 4.2.0(effect@4.2.2(patch_hash=e1da98d4a21fddb18e560660e7d9cfb450961e1d793f208221c610750111f453))(redis@6.2.1)
@@ -4586,6 +4589,11 @@ packages:
     peerDependenciesMeta:
       '@types/react':
         optional: true
+
+  '@dictation-api/client@https://codeload.github.com/sirati/dictation-api/tar.gz/b18f1dd16a4077b6b766c62f0243cfcd360f4a93':
+    resolution: {gitHosted: true, integrity: sha512-HHjnmpCDH+41INgwwbjiL19fvv8jrLOULme7dUchun4Us1NBissKCXHLrObiOx0UO+LhqsFyLmXW6P7E6zvPOg==, tarball: https://codeload.github.com/sirati/dictation-api/tar.gz/b18f1dd16a4077b6b766c62f0243cfcd360f4a93}
+    version: 0.1.0
+    engines: {node: '>=22'}
 
   '@dimforge/rapier3d-compat@0.12.0':
     resolution: {integrity: sha512-uekIGetywIgopfD97oDL5PfeezkFpNhwlzlaEYNOA0N6ghdsOvh/HYjSMek5Q2O1PYvRSDFcqFVJl4r4ZBwOow==}
@@ -17659,6 +17667,8 @@ snapshots:
       react-day-picker: 10.0.1(@types/react@19.3.0)(react@19.3.0)
     optionalDependencies:
       '@types/react': 19.3.0
+
+  '@dictation-api/client@https://codeload.github.com/sirati/dictation-api/tar.gz/b18f1dd16a4077b6b766c62f0243cfcd360f4a93': {}
 
   '@dimforge/rapier3d-compat@0.12.0': {}
 

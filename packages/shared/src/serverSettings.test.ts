@@ -759,6 +759,14 @@ describe("resolveSpeechPostProcessingModelSelection", () => {
       applyServerSettingsPatch(pinned, { speechPostProcessingModelSelection: null })
         .speechPostProcessingModelSelection,
     ).toBeNull();
+    expect(
+      applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { deleteOldToolCalls: true })
+        .deleteOldToolCalls,
+    ).toBe(false);
+    expect(
+      applyServerSettingsPatch({ ...DEFAULT_SERVER_SETTINGS, deleteOldToolCalls: true }, {})
+        .deleteOldToolCalls,
+    ).toBe(false);
   });
 });
 

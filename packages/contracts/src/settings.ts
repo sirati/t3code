@@ -1559,7 +1559,9 @@ export const ServerSettings = Schema.Struct({
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Prepare new worktrees while typing or, on macOS, clone them from a cached checkout. */
   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  /** Labs: deletes tool calls and reasoning of idle threads, and tool output from before a compaction. */
+  // FORK POLICY: Permanently disabled; keep wire field for compatibility, always forced false.
+  // ON EVERY UPSTREAM MERGE: recheck if upstream promoted deleteOldToolCalls/StepRetention to default,
+  // renamed or bypassed the flag, or added another pruning setting, and undo it.
   deleteOldToolCalls: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
   previousWorktreesDirectories: Schema.Array(TrimmedString).pipe(

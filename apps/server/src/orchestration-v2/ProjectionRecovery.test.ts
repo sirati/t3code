@@ -2602,12 +2602,23 @@ it.effect.each([
           (message) => message.id === `message:restart-continuation:${continuation.id}`,
         )?.text;
       } else {
-        const steps = makeStepRetention(yield* SqlClient.SqlClient);
-        const deleted = yield* steps.deleteIdleSteps(
-          DateTime.add(later, { days: 31 }),
-          Effect.void,
+        const sql = yield* SqlClient.SqlClient;
+        const steps = makeStepRetention(sql);
+        assert.equal(
+          yield* steps.deleteIdleSteps(DateTime.add(later, { days: 31 }), Effect.void),
+          0,
         );
-        assert.equal(deleted, 2);
+        const deletedRows = yield* sql<{ readonly id: string }>`
+          DELETE FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId} AND type = 'command_execution'
+          RETURNING turn_item_id AS id
+        `;
+        assert.equal(deletedRows.length, 2);
+        yield* sql`
+          DELETE FROM orchestration_v2_turn_item_positions
+          WHERE thread_id = ${threadId}
+            AND turn_item_id IN ${sql.in(deletedRows.map((row) => row.id))}
+        `;
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make("send-later"),

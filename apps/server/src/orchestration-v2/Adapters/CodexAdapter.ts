@@ -3161,8 +3161,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         );
         /** Completed by thread/closed after this connection unsubscribes from the native thread. */
         const threadClosings = new Map<string, Deferred.Deferred<void>>();
-        // Codex keeps a loaded thread's config overrides across an in-place thread/resume, and
-        // fails every turn once one names a stdio MCP server the config no longer defines.
+        // Codex keeps a loaded thread's config overrides and cwd across an in-place thread/resume,
+        // and fails every turn once one names a stdio MCP server the config no longer defines.
         const loadedConfig = new Map<
           string,
           {
@@ -3172,6 +3172,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             captain: boolean;
             toolsFingerprint: string;
             loadId: string;
+            cwd: string | undefined;
           }
         >();
         // Codex answers thread/archive for an archived thread with "no rollout found".
@@ -3197,18 +3198,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           backgroundCompaction: boolean,
           mcpSession: McpProviderSession.McpProviderSessionConfig | undefined,
           loadId: string,
+          cwd?: string | undefined,
         ) => {
           beginMcpStartupLoad(id);
           const previous = loadedConfig.get(id);
           loadedConfig.set(id, {
             servers: new Set([...(previous?.servers ?? []), ...names.all]),
-            // An in-place resume cannot change async compaction.
+            // An in-place resume cannot change async compaction or cwd.
             backgroundCompaction: previous?.backgroundCompaction ?? backgroundCompaction,
             hasT3Mcp: previous?.hasT3Mcp ?? mcpSession !== undefined,
             captain: previous?.captain ?? McpProviderSession.isCaptainSession(mcpSession),
             toolsFingerprint: previous?.toolsFingerprint ?? mcpSession?.tools?.fingerprint ?? "",
             // An in-place resume keeps the environment its shells already have.
             loadId: previous?.loadId ?? loadId,
+            cwd: previous?.cwd ?? cwd,
           });
         };
         /** Codex acceptForSession covers only the exact command or patch, not future commands. */
@@ -9685,6 +9688,28 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           );
         });
 
+        /** Completes once the native thread is unloaded; Codex refuses a resume until then. */
+        const unsubscribeNativeThread = Effect.fn("CodexAdapter.unsubscribeNativeThread")(
+          function* (nativeThreadId: string) {
+            // A resume may already wait on the pending entry; replacing it would strand that wait.
+            const pending = threadClosings.get(nativeThreadId);
+            const closing = pending ?? Deferred.makeUnsafe<void>();
+            threadClosings.set(nativeThreadId, closing);
+            const { status } = yield* client.request("thread/unsubscribe", {
+              threadId: nativeThreadId,
+            });
+            if (status === "notLoaded" || (status === "notSubscribed" && pending === undefined)) {
+              if (threadClosings.get(nativeThreadId) === closing) {
+                threadClosings.delete(nativeThreadId);
+                loadedConfig.delete(nativeThreadId);
+                endMcpStartupLoad(nativeThreadId);
+              }
+              yield* Deferred.succeed(closing, undefined);
+            }
+            return closing;
+          },
+        );
+
         // Codex refuses to resume a session archived elsewhere until it is unarchived, and
         // one it is still unloading after thread/unsubscribe until it emits thread/closed.
         const resumeNativeThread = Effect.fn("CodexAdapter.resumeNativeThread")(function* (
@@ -9693,6 +9718,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           mcpSession: McpProviderSession.McpProviderSessionConfig | undefined,
           params: Record<string, unknown> & ReturnType<typeof codexThreadRuntimeParams>,
         ) {
+          const loadedCwd = loadedConfig.get(threadId)?.cwd;
+          if (params.cwd !== undefined && loadedCwd !== undefined && loadedCwd !== params.cwd) {
+            // Codex ignores a changed cwd on an in-place thread/resume; unsubscribe first so
+            // the resumed session binds to the new workspace while keeping its native history.
+            yield* unsubscribeNativeThread(threadId);
+            loadedConfig.delete(threadId);
+          }
           const loadId = loadedConfig.get(threadId)?.loadId ?? String(++loadSequence);
           const ownedParams = withListenerOwner(params, loadId);
           let startedLoad: McpProviderSessions.StartupLoad | undefined;
@@ -9762,6 +9794,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   Object.hasOwn(params.config, "features.async_compaction"),
                   mcpSession,
                   loadId,
+                  params.cwd,
                 );
               }),
             ),
@@ -9787,28 +9820,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ),
           );
         });
-
-        /** Completes once the native thread is unloaded; Codex refuses a resume until then. */
-        const unsubscribeNativeThread = Effect.fn("CodexAdapter.unsubscribeNativeThread")(
-          function* (nativeThreadId: string) {
-            // A resume may already wait on the pending entry; replacing it would strand that wait.
-            const pending = threadClosings.get(nativeThreadId);
-            const closing = pending ?? Deferred.makeUnsafe<void>();
-            threadClosings.set(nativeThreadId, closing);
-            const { status } = yield* client.request("thread/unsubscribe", {
-              threadId: nativeThreadId,
-            });
-            if (status === "notLoaded" || (status === "notSubscribed" && pending === undefined)) {
-              if (threadClosings.get(nativeThreadId) === closing) {
-                threadClosings.delete(nativeThreadId);
-                loadedConfig.delete(nativeThreadId);
-                endMcpStartupLoad(nativeThreadId);
-              }
-              yield* Deferred.succeed(closing, undefined);
-            }
-            return closing;
-          },
-        );
 
         // Once sent, turn/start needs its own RPC deadline so a late answer still has an owner.
         const retryStopped = toProtocolError("Codex retry stopped before turn/start.");
@@ -9878,11 +9889,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               mcpServerNames !== undefined &&
               (pinned.backgroundCompaction !== asyncCompaction ||
                 pinned.captain !== McpProviderSession.isCaptainSession(mcpSession) ||
+                (pinned.cwd !== undefined &&
+                  turnInput.runtimePolicy.cwd != null &&
+                  pinned.cwd !== turnInput.runtimePolicy.cwd) ||
                 [...pinned.servers].some((name) => !mcpServerNames.all.includes(name)) ||
                 reloadTools)
             ) {
-              // Only a fresh load replaces the pinned MCP routes, or changes async compaction and
-              // what a captain goes without.
+              // Only a fresh load replaces the pinned MCP routes, or changes async compaction,
+              // cwd, and what a captain goes without.
               // Like withLoadedThread, resume with the thread's saved model and cwd.
               yield* unsubscribeNativeThread(threadId);
               loadedConfig.delete(threadId);
@@ -9900,6 +9914,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   threadId: turnInput.threadId,
                   mcpSession: reloadedSession,
                   mcpServerNames,
+                  runtimePolicy: turnInput.runtimePolicy,
                   reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
@@ -10605,6 +10620,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                           backgroundCompaction,
                           mcpSession,
                           loadId,
+                          threadInput.runtimePolicy.cwd ?? undefined,
                         );
                       }),
                     ),
@@ -12234,6 +12250,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 forkBackgroundCompaction,
                 mcpSession,
                 loadId,
+                threadInput.runtimePolicy?.cwd ?? undefined,
               );
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {

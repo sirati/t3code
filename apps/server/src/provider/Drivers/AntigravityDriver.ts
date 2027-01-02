@@ -664,6 +664,7 @@ export const AntigravityDriver: ProviderDriver<
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
       profileMcpLogFile?: string,
+      targetModel?: string,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -745,6 +746,7 @@ export const AntigravityDriver: ProviderDriver<
           baseEnv,
           auth,
           logFile,
+          targetModel,
         }),
       };
     });
@@ -848,6 +850,8 @@ export const AntigravityDriver: ProviderDriver<
         processEnvironment: threadEnvironment,
         profileMcpLogFile,
         profileMcpCsrfToken,
+        targetModel,
+        initialModelSelection,
         ...runtimeInput
       } = input;
       const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
@@ -856,6 +860,7 @@ export const AntigravityDriver: ProviderDriver<
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment },
         profileMcpLogFile,
+        targetModel ?? initialModelSelection?.model,
       );
       // Kept out of `spawn`: a token of its own in the shared process key would stop all sharing.
       const csrfEnvironment =
@@ -1417,10 +1422,11 @@ export const AntigravityDriver: ProviderDriver<
             defaultModel,
             models,
             withProcess: authFlow.withProcess,
-            makeRuntime: (cwd) =>
+            makeRuntime: (cwd, targetModel) =>
               makeRuntime({
                 cwd,
                 mcpServers: [],
+                ...(targetModel === undefined ? {} : { targetModel }),
               }),
           }),
         ),

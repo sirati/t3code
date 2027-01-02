@@ -5,6 +5,7 @@ import {
   type ProjectId,
   type GuestMessageId,
   NodeId,
+  type PlanId,
   type ProviderSessionId,
   type ProviderThreadId,
   type RunAttemptId,
@@ -33,6 +34,7 @@ import {
   type OrchestrationV2InternalCommand,
   type OrchestrationV2LimitRecoveryUpdate,
   type OrchestrationV2Notification,
+  type OrchestrationV2PlanStep,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2AppThread,
   type OrchestrationV2ContextHandoff,
@@ -90,6 +92,7 @@ import {
   isRuntimeModeAbove,
   RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
+import { isTurnCompletionVerifierThreadId } from "@t3tools/contracts/turnCompletionVerifier";
 import {
   type ServerSettings as ServerSettingsValue,
   resolveProviderInstanceEnabled,
@@ -302,6 +305,7 @@ import {
   type OrchestratorReparentDelegatedTaskInput,
   type OrchestratorReparentDelegatedTaskResult,
 } from "./OrchestratorSubagentReparent.ts";
+import { makeUpdateThreadTaskList } from "./OrchestratorTaskList.ts";
 import {
   ProviderAdapterRegistryLookupError,
   ProviderAdapterRegistryV2,
@@ -773,6 +777,23 @@ export interface OrchestratorV2Shape {
     readonly requestedAt: DateTime.Utc;
     readonly requestedSequence: number;
   }) => Effect.Effect<"applied" | "superseded", OrchestratorV2Error>;
+  /** Replace or update a thread's active `todo_list` plan artifact on its latest run. */
+  readonly updateThreadTaskList: (input: {
+    readonly threadId: ThreadId;
+    readonly steps: ReadonlyArray<{
+      readonly id?: string | undefined;
+      readonly text: string;
+      readonly status: OrchestrationV2PlanStep["status"];
+    }>;
+    readonly explanation?: string | undefined;
+  }) => Effect.Effect<
+    {
+      readonly planId: PlanId;
+      readonly steps: ReadonlyArray<OrchestrationV2PlanStep>;
+      readonly status: "active" | "completed";
+    },
+    OrchestratorV2Error
+  >;
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
   ) => Stream.Stream<OrchestrationV2SearchThreadResult, OrchestratorV2Error>;
@@ -12267,8 +12288,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     // The framing note goes in even when the parent has no activity after the fork point.
+    // Turn-completion verifier forks supply their own prompts and must not get side-chat Q&A framing.
     const sideChatContextHandoff =
-      !sideChatFork || pendingForkTransfer === undefined || sourceProjection === null
+      !sideChatFork ||
+      pendingForkTransfer === undefined ||
+      sourceProjection === null ||
+      isTurnCompletionVerifierThreadId(command.threadId)
         ? null
         : yield* contextHandoffService
             .prepareSideChatContext({
@@ -24824,6 +24849,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             outcome === "applied" ? endCaptainThreadWatches(input) : Effect.void,
           ),
         );
+    }),
+    updateThreadTaskList: makeUpdateThreadTaskList({
+      threadDispatch,
+      projectionStore,
+      providerAdapters,
+      idAllocator,
+      writeSystemEvents: (events) => writeSystemEvents(events),
     }),
     searchThreadStream: (input) =>
       projectionStore

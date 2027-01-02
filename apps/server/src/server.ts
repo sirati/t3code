@@ -11,6 +11,7 @@ import * as AgentPullRequestEnds from "./orchestration-v2/AgentPullRequestEnds.t
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as CaptainReplyReactor from "./orchestration-v2/CaptainReplyReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import * as TurnCompletionVerifierService from "./orchestration-v2/TurnCompletionVerifierService.ts";
 import * as SelfForkService from "./orchestration-v2/SelfForkService.ts";
 import * as ForkCacheMonitor from "./agentCity/ForkCacheMonitor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
@@ -880,6 +881,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.effectDiscard(
     Effect.gen(function* () {
       const service = yield* SelfForkService.SelfForkService;
+      yield* service.start();
+    }),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const service = yield* TurnCompletionVerifierService.TurnCompletionVerifierService;
       yield* service.start();
     }),
   ),

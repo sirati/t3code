@@ -89,6 +89,7 @@
     "./threadSearch": "./src/threadSearch.ts",
     "./threadTitle": "./src/threadTitle.ts",
     "./threadViews": "./src/threadViews.ts",
+    "./turnCompletionVerifier": "./src/turnCompletionVerifier.ts",
     "./usage": "./src/usage.ts",
     "./usageLimitSourceId": "./src/usageLimitSourceId.ts",
     "./vcs": "./src/vcs.ts",

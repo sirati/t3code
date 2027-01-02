@@ -216,6 +216,22 @@ export function antigravityRelayTargetFromEnv(
   return undefined;
 }
 
+export function isDirectGoogleAntigravityEnv(env: NodeJS.ProcessEnv): boolean {
+  const raw = Object.entries(env).find(([key]) => key.toUpperCase() === "CLOUD_CODE_URL")?.[1];
+  const trimmed = raw?.trim();
+  if (!trimmed) return false;
+  const parsed = URL.parse(trimmed);
+  if (parsed === null || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  return (
+    host === "googleapis.com" ||
+    host.endsWith(".googleapis.com") ||
+    host === "google.com" ||
+    host.endsWith(".google.com")
+  );
+}
 const ANTIGRAVITY_LOG_CLIPROXY_AUTH_ID =
   /(?:x-cliproxy-auth-id\s*[:=]\s*|cliproxy_auth_id\s*=\s*)([A-Za-z0-9._@+:-]{1,256})/i;
 const ANTIGRAVITY_LOG_APPLY_AUTH_EMAIL =
@@ -352,13 +368,15 @@ const readFallbackAgyRelayToken = Effect.fn("antigravityAuthSupport.readFallback
 );
 
 const MAX_REATTACH_LOG_SCAN = 20;
+const MAX_LATEST_RELAY_LOG_SCAN = 5;
 
-const discoverRelayTargetFromProfileLogs = Effect.fn(
+export const discoverAntigravityRelayTargetFromProfileLogs = Effect.fn(
   "antigravityAuthSupport.discoverRelayTargetFromProfileLogs",
 )(function* (input: {
   readonly acpDir: string;
   readonly profileMcpLogFile?: string | undefined;
   readonly acpSessionId?: string | undefined;
+  readonly allowLatestLogFallback?: boolean | undefined;
 }): Effect.fn.Return<AntigravityRelayTarget | undefined, never, FileSystem.FileSystem | Path.Path> {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -373,7 +391,7 @@ const discoverRelayTargetFromProfileLogs = Effect.fn(
     if (target !== undefined) return target;
   }
   const safeSessionId = sanitizeCliproxySessionId(input.acpSessionId);
-  if (safeSessionId === undefined) return undefined;
+  if (safeSessionId === undefined && input.allowLatestLogFallback !== true) return undefined;
   const logDir = path.join(input.acpDir, "log");
   const entries = yield* fs
     .readDirectory(logDir)
@@ -396,15 +414,17 @@ const discoverRelayTargetFromProfileLogs = Effect.fn(
     },
     { concurrency: 8 },
   );
+  const scanLimit = safeSessionId === undefined ? MAX_LATEST_RELAY_LOG_SCAN : MAX_REATTACH_LOG_SCAN;
   const ordered = withMtime
     .toSorted((left, right) => right.mtimeMs - left.mtimeMs)
-    .slice(0, MAX_REATTACH_LOG_SCAN);
+    .slice(0, scanLimit);
   for (const candidate of ordered) {
     if (candidate.filePath === input.profileMcpLogFile) continue;
     const text = yield* fs
       .readFileString(candidate.filePath)
       .pipe(Effect.orElseSucceed((): string | undefined => undefined));
-    if (text === undefined || !text.includes(safeSessionId)) continue;
+    if (text === undefined) continue;
+    if (safeSessionId !== undefined && !text.includes(safeSessionId)) continue;
     const target = parseAntigravityRelayTarget(extractAntigravityRelayUrlFromLog(text));
     if (target !== undefined) return target;
   }
@@ -457,7 +477,7 @@ export const probeAntigravityRelayStatusAccount = Effect.fn(
     parsedToken?.accessToken ??
     (yield* readFallbackAgyRelayToken({ env: input.env, userHome: input.userHome }));
   const relayTarget =
-    (yield* discoverRelayTargetFromProfileLogs({
+    (yield* discoverAntigravityRelayTargetFromProfileLogs({
       acpDir,
       profileMcpLogFile: input.profileMcpLogFile,
       acpSessionId: input.acpSessionId,

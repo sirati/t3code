@@ -50,6 +50,7 @@ import {
 } from "@t3tools/contracts/previewAutomation";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { SCHEDULED_REMINDER_TOOL_NAME_SET } from "@t3tools/contracts/scheduledReminderFork";
+import { TURN_COMPLETION_VERIFIER_TOOL_NAME_SET } from "@t3tools/contracts/turnCompletionVerifier";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
@@ -64,6 +65,7 @@ import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as AgentPullRequestEnds from "../orchestration-v2/AgentPullRequestEnds.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as TurnCompletionVerifierService from "../orchestration-v2/TurnCompletionVerifierService.ts";
 import * as ScheduledReminderForkService from "../scheduledTasks/ScheduledReminderForkService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -122,6 +124,10 @@ import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import { ScheduledReminderToolkit } from "./toolkits/scheduledReminder/tools.ts";
 import * as ScheduledReminderHandlers from "./toolkits/scheduledReminder/handlers.ts";
+import { SelfForkToolkit } from "./toolkits/selfFork/tools.ts";
+import * as SelfForkHandlers from "./toolkits/selfFork/handlers.ts";
+import { TurnCompletionVerifierToolkit } from "./toolkits/turnCompletionVerifier/tools.ts";
+import * as TurnCompletionVerifierHandlers from "./toolkits/turnCompletionVerifier/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -441,6 +447,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const scheduledReminderFork = yield* Effect.serviceOption(
     ScheduledReminderForkService.ScheduledReminderForkService,
   );
+  const turnCompletionVerifier = yield* Effect.serviceOption(
+    TurnCompletionVerifierService.TurnCompletionVerifierService,
+  );
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -585,6 +594,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined || Option.isNone(scheduledReminderFork)
         ? undefined
         : yield* scheduledReminderFork.value.getForkSession(limited.thread.threadId);
+    const verifierSession =
+      limited.thread === undefined || Option.isNone(turnCompletionVerifier)
+        ? undefined
+        : yield* turnCompletionVerifier.value.getVerifierSession(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -608,6 +621,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
             scheduledReminderFork: {
               parentThreadId: reminderForkSession.parentThreadId,
               taskId: reminderForkSession.taskId,
+            },
+          }),
+      ...(verifierSession === undefined
+        ? {}
+        : {
+            turnCompletionVerifier: {
+              parentThreadId: verifierSession.parentThreadId,
+              parentRunId: verifierSession.parentRunId,
             },
           }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
@@ -1946,6 +1967,13 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 );
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
+const layerSelfForkToolkit = servedToolkitRegistration(SelfForkToolkit, SelfForkHandlers.layer);
+
+/** Verifier-only tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
+export const layerTurnCompletionVerifierToolkit = servedToolkitRegistration(
+  TurnCompletionVerifierToolkit,
+  TurnCompletionVerifierHandlers.layer,
+);
 
 /** Forked scheduled-reminder tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
 export const layerScheduledReminderToolkit = servedToolkitRegistration(
@@ -2028,6 +2056,7 @@ export const layerTools = Layer.mergeAll(
   layerOrchestratorToolkit,
   layerThreadToolkit,
   layerWorkflowToolkit,
+  layerSelfForkToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,
@@ -2285,6 +2314,13 @@ const layerDeferredListing = McpServer.visibility(
       ) {
         return true;
       }
+      // Verifier subthreads must always see their completion tools eagerly, even under deferred modes.
+      if (
+        scopeValue?.turnCompletionVerifier !== undefined &&
+        TURN_COMPLETION_VERIFIER_TOOL_NAME_SET.has(target)
+      ) {
+        return true;
+      }
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&
@@ -2378,6 +2414,7 @@ export const layer = layerMcpTransport(
   Layer.mergeAll(
     layerTools,
     layerScheduledReminderToolkit,
+    layerTurnCompletionVerifierToolkit,
     layerToolSearch,
     layerMilestoneEvents,
   ).pipe(Layer.provide(ToolFailures.layer)),

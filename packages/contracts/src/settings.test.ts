@@ -416,3 +416,23 @@ describe("ServerSettings forkScheduledReminders", () => {
     expect(patch).toEqual({ forkScheduledReminders: false });
   });
 });
+
+describe("ServerSettings turnCompletionVerifier", () => {
+  it("defaults turnCompletionVerifier safely", () => {
+    const decoded = decodeServerSettingsTyped({});
+    expect(decoded.turnCompletionVerifier).toEqual({
+      enabled: false,
+      maxFollowUps: 2,
+      maxContinuationsPerUserTurn: 5,
+    });
+  });
+
+  it("decodes partial patches for turnCompletionVerifier", () => {
+    const patch = decodeServerSettingsPatchTyped({
+      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
+    });
+    expect(patch).toEqual({
+      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
+    });
+  });
+});

@@ -432,6 +432,7 @@ export interface AcpAdapterRuntimeInput {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly initialModelSelection?: ModelSelection;
   readonly resumeSessionId?: string;
+  readonly resumeNativeMetadata?: OrchestrationV2ProviderThreadNativeMetadata | null;
   readonly interruptPromptOnCancel?: boolean;
   readonly sessionMeta?: NonNullable<AcpSessionRuntime.AcpSessionRuntimeOptions["sessionMeta"]>;
   readonly clientCapabilities: EffectAcpSchema.InitializeRequest["clientCapabilities"];
@@ -763,6 +764,15 @@ export interface AcpAdapterFlavor {
     EffectAcpErrors.AcpError,
     ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
   >;
+  readonly resolveSessionNativeMetadata?: (input: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly sessionId: string;
+    readonly threadId: ThreadId | null;
+    readonly current: OrchestrationV2ProviderThreadNativeMetadata | null;
+    readonly afterTurn?: true;
+    readonly sourceSessionId?: string;
+    readonly sourceNativeMetadata?: OrchestrationV2ProviderThreadNativeMetadata | null;
+  }) => Effect.Effect<Partial<OrchestrationV2ProviderThreadNativeMetadata> | undefined>;
   readonly customModels?: ReadonlyArray<string>;
   /** The agent may run another model than session/new reports, so the model is always written. */
   readonly alwaysSetModel?: boolean;
@@ -3450,8 +3460,52 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           new Map<string, ThreadTokenUsageSnapshot>(),
         );
         const nativeMetadataBySessionId = yield* Ref.make(
-          new Map<string, OrchestrationV2ProviderThreadNativeMetadata>(),
+          input.initialNativeThreadId !== undefined && input.initialNativeMetadata != null
+            ? new Map<string, OrchestrationV2ProviderThreadNativeMetadata>([
+                [input.initialNativeThreadId, input.initialNativeMetadata],
+              ])
+            : new Map<string, OrchestrationV2ProviderThreadNativeMetadata>(),
         );
+        const mergeSessionNativeMetadata = Effect.fnUntraced(function* (params: {
+          readonly sessionId: string;
+          readonly threadId: ThreadId | null;
+          readonly base: OrchestrationV2ProviderThreadNativeMetadata | null;
+          readonly afterTurn?: true;
+          readonly sourceSessionId?: string;
+          readonly sourceNativeMetadata?: OrchestrationV2ProviderThreadNativeMetadata | null;
+        }): Effect.fn.Return<OrchestrationV2ProviderThreadNativeMetadata | null> {
+          const remembered = (yield* Ref.get(nativeMetadataBySessionId)).get(params.sessionId);
+          const current: OrchestrationV2ProviderThreadNativeMetadata | null =
+            remembered === undefined ? params.base : { ...params.base, ...remembered };
+          const patch =
+            flavor.resolveSessionNativeMetadata === undefined
+              ? undefined
+              : yield* flavor
+                  .resolveSessionNativeMetadata({
+                    providerSessionId: input.providerSessionId,
+                    sessionId: params.sessionId,
+                    threadId: params.threadId,
+                    current,
+                    ...(params.afterTurn === true ? { afterTurn: true as const } : {}),
+                    ...(params.sourceSessionId === undefined
+                      ? {}
+                      : { sourceSessionId: params.sourceSessionId }),
+                    ...(params.sourceNativeMetadata === undefined
+                      ? {}
+                      : { sourceNativeMetadata: params.sourceNativeMetadata }),
+                  })
+                  .pipe(Effect.orElseSucceed(() => undefined));
+          const merged: OrchestrationV2ProviderThreadNativeMetadata | null =
+            patch === undefined || Object.keys(patch).length === 0
+              ? current
+              : { ...current, ...patch };
+          if (merged !== null) {
+            yield* Ref.update(nativeMetadataBySessionId, (map) =>
+              new Map(map).set(params.sessionId, merged),
+            );
+          }
+          return merged;
+        });
         const providerThreadByNativeSessionId = yield* Ref.make(
           new Map<string, OrchestrationV2ProviderThread>(),
         );
@@ -4889,6 +4943,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           resumeSessionId?: string,
           onTermination: AcpAdapterRuntimeInput["onTermination"] = (error) =>
             handleRuntimeTerminationAtGeneration(runtimeGeneration, error),
+          resumeNativeMetadata?: OrchestrationV2ProviderThreadNativeMetadata | null,
         ): AcpAdapterRuntimeInput => {
           return {
             cwd: sessionCwd,
@@ -4909,6 +4964,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 }),
             initialModelSelection: latestModelSelection,
             ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
+            ...(resumeNativeMetadata === undefined ? {} : { resumeNativeMetadata }),
             interruptPromptOnCancel: false,
             clientCapabilities: {
               fs: {
@@ -10939,6 +10995,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const spawnAcpRuntime = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
+          resumeNativeMetadata?: OrchestrationV2ProviderThreadNativeMetadata | null,
         ) {
           if (runtimeScope !== undefined) {
             yield* Scope.close(runtimeScope, Exit.void);
@@ -10952,7 +11009,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           openAgentRequests = new Set();
           runtime = yield* flavor
             .makeRuntime(
-              makeRuntimeInput(runtimeGeneration, openAgentRequests, mcpContext, resumeSessionId),
+              makeRuntimeInput(
+                runtimeGeneration,
+                openAgentRequests,
+                mcpContext,
+                resumeSessionId,
+                undefined,
+                resumeNativeMetadata,
+              ),
             )
             .pipe(
               Effect.provideService(Scope.Scope, runtimeScope),
@@ -10965,10 +11029,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const startAcpRuntime = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
+          resumeNativeMetadata?: OrchestrationV2ProviderThreadNativeMetadata | null,
         ) {
           if (resumeSessionId !== undefined) yield* Ref.set(loadingSessionId, resumeSessionId);
           const startup = Effect.gen(function* () {
-            yield* spawnAcpRuntime(threadId, resumeSessionId);
+            yield* spawnAcpRuntime(threadId, resumeSessionId, resumeNativeMetadata);
             yield* wireAcpRuntimeHandlers(runtime, yield* Ref.get(runtimeCallbackGeneration));
             return yield* runtime.start();
           });
@@ -10977,8 +11042,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           );
         });
 
-        const restartAcpRuntime = Effect.fnUntraced(function* (threadId: ThreadId | null) {
-          yield* spawnAcpRuntime(threadId);
+        const restartAcpRuntime = Effect.fnUntraced(function* (
+          threadId: ThreadId | null,
+          resumeSessionId?: string,
+          resumeNativeMetadata?: OrchestrationV2ProviderThreadNativeMetadata | null,
+        ) {
+          yield* spawnAcpRuntime(threadId, resumeSessionId, resumeNativeMetadata);
           yield* wireAcpRuntimeHandlers(runtime, yield* Ref.get(runtimeCallbackGeneration));
         });
 
@@ -11298,7 +11367,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const unsetOptionDefaults = yield* flavor.unsetOptionDefaults ?? Effect.succeed([]);
         const reattaching = flavor.isReattaching?.(input.providerSessionId) === true;
         const initialStart = yield* Effect.result(
-          startAcpRuntime(input.threadId, input.initialNativeThreadId),
+          startAcpRuntime(input.threadId, input.initialNativeThreadId, input.initialNativeMetadata),
         );
         const reattachedLive = reattaching && Result.isSuccess(initialStart);
         let started;
@@ -12353,6 +12422,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const hadPendingBackgroundTasks =
             (context.input.providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
             (previousProviderThread?.pendingBackgroundTasks?.length ?? 0) > 0;
+          const finalizedNativeMetadata = yield* mergeSessionNativeMetadata({
+            sessionId: context.nativeThreadId,
+            threadId: context.input.threadId,
+            base: context.nativeMetadata,
+            afterTurn: true,
+          });
+          context.nativeMetadata = finalizedNativeMetadata;
           const updatedProviderThread: OrchestrationV2ProviderThread = {
             ...context.input.providerThread,
             providerSessionId: input.providerSessionId,
@@ -12361,7 +12437,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             firstRunOrdinal:
               context.input.providerThread.firstRunOrdinal ?? context.input.runOrdinal,
             contextUsage: context.contextUsage,
-            nativeMetadata: context.nativeMetadata,
+            nativeMetadata: finalizedNativeMetadata,
             ...(pendingBackgroundTasks.length > 0 || hadPendingBackgroundTasks
               ? { pendingBackgroundTasks }
               : {}),
@@ -13812,11 +13888,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
 
         const restartRuntimeAfterTeardownIfRequired = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
+          resumeSessionId?: string,
+          resumeNativeMetadata?: OrchestrationV2ProviderThreadNativeMetadata | null,
         ) {
           const restartRequired = yield* Ref.get(runtimeRestartRequired);
           if (!restartRequired) return false;
           yield* reportStartupPhase("launch");
-          yield* restartAcpRuntime(threadId).pipe(
+          yield* restartAcpRuntime(threadId, resumeSessionId, resumeNativeMetadata).pipe(
             Effect.onError(() => reportStartupPhase(undefined)),
           );
           yield* Ref.set(runtimeRestartRequired, false);
@@ -14339,8 +14417,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(prewarmedSession, null);
               requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
             }
+            const turnResumeMetadata =
+              (yield* Ref.get(nativeMetadataBySessionId)).get(requestedSessionId) ??
+              turnInput.providerThread.nativeMetadata;
             const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
               turnInput.threadId,
+              requestedSessionId,
+              turnResumeMetadata,
             );
             const needsSessionActivation =
               (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
@@ -15613,10 +15696,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   });
                   const contextUsage =
                     (yield* Ref.get(contextUsageBySessionId)).get(sessionId) ?? null;
-                  const providerThread =
+                  const baseProviderThread =
                     threadInput.existingProviderThread !== undefined
                       ? { ...created, contextUsage, id: threadInput.existingProviderThread.id }
                       : { ...created, contextUsage };
+                  const nativeMetadata = yield* mergeSessionNativeMetadata({
+                    sessionId,
+                    threadId: threadInput.threadId,
+                    base: baseProviderThread.nativeMetadata ?? null,
+                  });
+                  const providerThread: OrchestrationV2ProviderThread = {
+                    ...baseProviderThread,
+                    nativeMetadata,
+                  };
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(sessionId, providerThread),
                   );
@@ -15662,8 +15754,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   if (threadInput.modelSelection !== undefined) {
                     latestModelSelection = threadInput.modelSelection;
                   }
+                  const resumeNativeMetadata =
+                    (yield* Ref.get(nativeMetadataBySessionId)).get(sessionId) ??
+                    threadInput.providerThread.nativeMetadata;
                   const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
                     threadInput.providerThread.appThreadId,
+                    sessionId,
+                    resumeNativeMetadata,
                   ).pipe(Effect.tapError(() => restorePreviousItemIdentity));
                   const wasReattaching = flavor.isReattaching?.(input.providerSessionId) === true;
                   if ((yield* Ref.get(activeSessionId)) !== sessionId || restartAfterInterrupt) {
@@ -15689,17 +15786,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     sessionId,
                     threadInput.providerThread,
                   );
+                  const routeThreadId =
+                    threadInput.appThread?.id ?? threadInput.providerThread.appThreadId;
+                  const nativeMetadata = yield* mergeSessionNativeMetadata({
+                    sessionId,
+                    threadId: routeThreadId ?? null,
+                    base: threadInput.providerThread.nativeMetadata ?? null,
+                  });
                   // The load itself can report a compaction, so the record may already be lost.
-                  const resumedThread = withDeliveredInstructions({
+                  const resumedThread: OrchestrationV2ProviderThread = withDeliveredInstructions({
                     ...threadInput.providerThread,
                     ...(pendingBackgroundTasks === undefined ? {} : { pendingBackgroundTasks }),
                     providerSessionId: input.providerSessionId,
                     status: "idle" as const,
+                    nativeMetadata,
                     updatedAt: now,
                   });
                   resumedProviderThread = resumedThread;
-                  const routeThreadId =
-                    threadInput.appThread?.id ?? threadInput.providerThread.appThreadId;
                   if (routeThreadId !== null && routeThreadId !== undefined) {
                     yield* Ref.set(lastTurnRoute, {
                       threadId: routeThreadId,
@@ -16307,8 +16410,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               return yield* runtimeTransitionPermit.withPermit(
                 Effect.gen(function* () {
                   useProviderThreadIdentity(snapshotInput.providerThread);
+                  const snapshotSessionId =
+                    snapshotInput.providerThread.nativeThreadRef?.nativeId ?? undefined;
+                  const snapshotResumeMetadata =
+                    snapshotSessionId === undefined
+                      ? snapshotInput.providerThread.nativeMetadata
+                      : ((yield* Ref.get(nativeMetadataBySessionId)).get(snapshotSessionId) ??
+                        snapshotInput.providerThread.nativeMetadata);
                   yield* restartRuntimeAfterTeardownIfRequired(
                     snapshotInput.providerThread.appThreadId,
+                    snapshotSessionId,
+                    snapshotResumeMetadata,
                   ).pipe(Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))));
                   const sessionId = yield* nativeThreadId(driver, snapshotInput.providerThread);
                   if ((yield* Ref.get(activeSessionId)) !== sessionId) {
@@ -16514,9 +16626,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 Effect.gen(function* () {
                   yield* Ref.set(prewarmedSession, null);
                   useProviderThreadIdentity(forkInput.sourceProviderThread);
-                  yield* restartRuntimeAfterTeardownIfRequired(
-                    forkInput.sourceProviderThread.appThreadId,
-                  ).pipe(Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))));
+                  yield* restartRuntimeAfterTeardownIfRequired(forkInput.targetThreadId).pipe(
+                    Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))),
+                  );
                   if (!capabilities.threads.canForkThread) {
                     return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                       driver,
@@ -16560,7 +16672,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   yield* Ref.set(activeInteractionMode, null);
                   itemIdentityVersion = 2;
                   const now = yield* DateTime.now;
-                  const providerThread = makeProviderThread({
+                  const baseProviderThread = makeProviderThread({
                     driver,
                     providerInstanceId: options.instanceId,
                     idAllocator,
@@ -16579,6 +16691,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     },
                     now,
                   });
+                  const nativeMetadata = yield* mergeSessionNativeMetadata({
+                    sessionId: forked.sessionId,
+                    threadId: forkInput.targetThreadId,
+                    base: baseProviderThread.nativeMetadata ?? null,
+                    sourceSessionId,
+                    sourceNativeMetadata: forkInput.sourceProviderThread.nativeMetadata ?? null,
+                  });
+                  const providerThread: OrchestrationV2ProviderThread = {
+                    ...baseProviderThread,
+                    nativeMetadata,
+                  };
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(forked.sessionId, providerThread),
                   );

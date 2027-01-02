@@ -312,6 +312,7 @@ export interface ProviderSessionManagerV2Shape {
     readonly initialNativeThreadId?: string;
     readonly requireExistingSession?: boolean;
     readonly initialProviderItemIdentityVersion?: 2;
+    readonly initialNativeMetadata?: OrchestrationV2ProviderThread["nativeMetadata"];
   }) => Effect.Effect<
     ProviderAdapter.ProviderAdapterSessionRuntime,
     ProviderSessionManagerV2Error,
@@ -4499,6 +4500,9 @@ export const layerWithOptions = (
                           initialProviderItemIdentityVersion:
                             input.initialProviderItemIdentityVersion,
                         }),
+                    ...(input.initialNativeMetadata === undefined
+                      ? {}
+                      : { initialNativeMetadata: input.initialNativeMetadata }),
                   }),
                   requestIdleRelease && adapter.requiresInstallationWhileRunning
                     ? { scope: sessionScope, requestIdleRelease, closed: sessionClosed }

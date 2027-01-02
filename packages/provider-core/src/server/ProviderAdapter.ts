@@ -668,6 +668,7 @@ export interface ProviderAdapterOpenSessionInput {
    */
   readonly requireExistingSession?: boolean;
   readonly initialProviderItemIdentityVersion?: 2;
+  readonly initialNativeMetadata?: OrchestrationV2ProviderThread["nativeMetadata"];
 }
 
 export interface ProviderAdapterEnsureThreadInput {

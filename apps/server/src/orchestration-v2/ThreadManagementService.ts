@@ -74,6 +74,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
@@ -91,6 +92,7 @@ import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { isDirectUserMessage, providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -834,6 +836,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const pinStore = yield* CliproxyAccountPinStore;
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -1044,10 +1047,44 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const dispatchWithForkAffinity = Effect.fn("ThreadManagementService.dispatchWithForkAffinity")(
+    function* <E, R>(
+      command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.fork" }>,
+      runDispatch: () => Effect.Effect<Orchestrator.OrchestratorV2DispatchResult, E, R>,
+    ) {
+      const alreadyPinned = pinStore.getPinnedAccount(command.targetThreadId) !== undefined;
+      let pinnedByDispatch = false;
+      if (!alreadyPinned) {
+        const sourceAccount =
+          (yield* pinStore
+            .resolveBoundAccount(command.sourceThreadId)
+            .pipe(Effect.orElseSucceed(() => undefined))) ??
+          pinStore.getPinnedAccount(command.sourceThreadId);
+        if (sourceAccount !== undefined) {
+          pinStore.pinThreadAccount(command.targetThreadId, sourceAccount);
+          pinnedByDispatch = true;
+        }
+      }
+      const resultExit = yield* Effect.exit(runDispatch());
+      if (Exit.isFailure(resultExit)) {
+        if (pinnedByDispatch) {
+          pinStore.clearPinnedAccount(command.targetThreadId);
+          pinStore.forgetThread(command.targetThreadId);
+        }
+        return yield* Effect.failCause(resultExit.cause);
+      }
+      return resultExit.value;
+    },
+  );
+
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
-      Effect.andThen(orchestrator.dispatch(command)),
+      Effect.andThen(
+        command.type === "thread.fork"
+          ? dispatchWithForkAffinity(command, () => orchestrator.dispatch(command))
+          : orchestrator.dispatch(command),
+      ),
     );
     if (!observe || command.type !== "thread.visit" || !command.opened) return result;
     return result.pipe(

@@ -74,6 +74,17 @@ import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import {
+  CliproxyAccountPinStore,
+  deriveAntigravityRelayInstanceId,
+  sanitizeAntigravityRelayInstance,
+} from "../provider/antigravityAuthSupport.ts";
+import {
+  sanitizeCliproxyPinAccount,
+  sanitizeCliproxySessionId,
+} from "../usage/cliproxyAccountAffinity.ts";
+import { makeCliproxyAffinityLookup } from "../usage/cliproxyApi.ts";
 import {
   makeFindRemovedWorktree,
   makeRestoreMissingWorktree,
@@ -648,6 +659,82 @@ export const layer: Layer.Layer<
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const readCaptainInstructions = yield* makeReadCaptainInstructions;
+    const pinStore = yield* CliproxyAccountPinStore;
+    const secretResolver = Option.getOrUndefined(
+      yield* Effect.serviceOption(SecretResolver.SecretResolver),
+    );
+    const cliproxyAffinity = yield* makeCliproxyAffinityLookup({
+      getSettings: serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
+      secretResolver,
+    });
+
+    const resolveForkParentCliproxyAccount = Effect.fn(
+      "orchestrationV2.providerTurnStart.resolveForkParentCliproxyAccount",
+    )(function* (params: {
+      readonly sourceThreadId: ThreadId;
+      readonly sourceRunId?: RunId | undefined;
+    }): Effect.fn.Return<string | undefined> {
+      const liveBound = yield* pinStore
+        .resolveBoundAccount(params.sourceThreadId)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (liveBound !== undefined) return liveBound;
+      const sourcePinned = pinStore.getPinnedAccount(params.sourceThreadId);
+      if (sourcePinned !== undefined) return sourcePinned;
+      const sourceProjection = yield* projectionStore
+        .getThreadRecords(params.sourceThreadId, ["runs", "providerThreads"])
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (sourceProjection === undefined) return undefined;
+      const sourceRun =
+        params.sourceRunId === undefined
+          ? undefined
+          : sourceProjection.runs.find((candidate) => candidate.id === params.sourceRunId);
+      const sourceProviderThread =
+        sourceProjection.providerThreads.find(
+          (candidate) => candidate.id === sourceRun?.providerThreadId,
+        ) ??
+        sourceProjection.providerThreads.find(
+          (candidate) => candidate.id === sourceProjection.thread.activeProviderThreadId,
+        ) ??
+        sourceProjection.providerThreads.at(-1);
+      const persistedAccount = sanitizeCliproxyPinAccount(
+        sourceProviderThread?.nativeMetadata?.cliproxyServingAccountId,
+      );
+      if (persistedAccount !== undefined) return persistedAccount;
+      const sourceNativeId = sourceProviderThread?.nativeThreadRef?.nativeId;
+      const cliproxyProvider =
+        sourceProviderThread?.driver === "claudeAgent"
+          ? ("claude" as const)
+          : sourceProviderThread?.driver === "codex"
+            ? ("codex" as const)
+            : sourceProviderThread?.driver === "antigravity"
+              ? ("antigravity" as const)
+              : undefined;
+      if (cliproxyProvider === undefined || sourceNativeId == null) return undefined;
+      const candidateSessionIds =
+        cliproxyProvider === "antigravity"
+          ? [
+              ...new Set(
+                [
+                  sanitizeAntigravityRelayInstance(
+                    sourceProviderThread?.nativeMetadata?.cliproxyRelayInstanceId,
+                  ),
+                  deriveAntigravityRelayInstanceId(sourceNativeId),
+                  sanitizeCliproxySessionId(sourceNativeId),
+                ].filter((candidate): candidate is string => candidate !== undefined),
+              ),
+            ]
+          : [sanitizeCliproxySessionId(sourceNativeId)].filter(
+              (candidate): candidate is string => candidate !== undefined,
+            );
+      if (candidateSessionIds.length === 0) return undefined;
+      for (const sessionId of candidateSessionIds) {
+        const fromHub = yield* cliproxyAffinity
+          .lookup({ sessionId, provider: cliproxyProvider })
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (fromHub !== undefined) return fromHub;
+      }
+      return undefined;
+    });
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -2159,6 +2246,18 @@ export const layer: Layer.Layer<
         !hasDeliveredTurn &&
         // The start window holds only some completed runs, so it can leave out an older delivered turn.
         !(yield* fullTurnRecords).providerTurns.some(deliveredHere);
+      if (
+        nativeForkTransfer !== undefined &&
+        pinStore.getPinnedAccount(projection.thread.id) === undefined
+      ) {
+        const sourceAccount = yield* resolveForkParentCliproxyAccount({
+          sourceThreadId: nativeForkTransfer.sourceThreadId,
+          sourceRunId: nativeForkTransfer.sourcePoint.runId,
+        });
+        if (sourceAccount !== undefined) {
+          pinStore.pinThreadAccount(projection.thread.id, sourceAccount);
+        }
+      }
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
         brokenNativeThread &&
@@ -2188,6 +2287,9 @@ export const layer: Layer.Layer<
                 initialProviderItemIdentityVersion:
                   providerThread.nativeMetadata.itemIdentityVersion,
               }),
+          ...(providerThread.nativeMetadata == null || brokenNativeThread
+            ? {}
+            : { initialNativeMetadata: providerThread.nativeMetadata }),
         }),
       );
       if (sessionResult._tag === "Failure") {
@@ -5411,6 +5513,9 @@ export const layer: Layer.Layer<
                       initialProviderItemIdentityVersion:
                         providerThread.nativeMetadata.itemIdentityVersion,
                     }),
+                ...(providerThread.nativeMetadata == null
+                  ? {}
+                  : { initialNativeMetadata: providerThread.nativeMetadata }),
               });
               if (providerThread.nativeThreadRef !== null) {
                 yield* session.resumeThread({
@@ -5498,6 +5603,9 @@ export const layer: Layer.Layer<
                   initialProviderItemIdentityVersion:
                     providerThread.nativeMetadata.itemIdentityVersion,
                 }),
+            ...(providerThread.nativeMetadata == null
+              ? {}
+              : { initialNativeMetadata: providerThread.nativeMetadata }),
           });
           const loadedProviderThread =
             providerThread.nativeThreadRef === null

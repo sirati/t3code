@@ -4432,15 +4432,33 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             true,
             threadInput.hasDeliveredHistory === true || input.requireExistingSession === true,
           ).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterResumeThreadError({
-                  driver: PI_PROVIDER,
-                  providerSessionId: input.providerSessionId,
-                  providerThreadId: threadInput.providerThread.id,
-                  cause,
-                }),
-            ),
+            Effect.mapError((cause) => {
+              const message = cause instanceof Error ? cause.message : "";
+              const unusable:
+                | ProviderAdapter.ProviderAdapterNativeSessionUnusableReason
+                | undefined =
+                cause._tag === "PiRpcTimeoutError"
+                  ? undefined
+                  : (cause._tag === "PiRpcError" ||
+                        cause._tag === "ProviderAdapterProtocolError") &&
+                      /\b(?:not found|does not exist|enoent|no such file|no longer holds the conversation)\b/iu.test(
+                        message,
+                      )
+                    ? "missing"
+                    : cause._tag === "PiRpcError" &&
+                        /\b(?:corrupt(?:ed)?|malformed|invalid json|invalid session)\b/iu.test(
+                          message,
+                        )
+                      ? "corrupted"
+                      : undefined;
+              return new ProviderAdapter.ProviderAdapterResumeThreadError({
+                driver: PI_PROVIDER,
+                providerSessionId: input.providerSessionId,
+                providerThreadId: threadInput.providerThread.id,
+                ...(unusable === undefined ? {} : { nativeSessionUnusable: unusable }),
+                cause,
+              });
+            }),
           ),
         compactThread: (turnInput) =>
           runtime.startTurn({

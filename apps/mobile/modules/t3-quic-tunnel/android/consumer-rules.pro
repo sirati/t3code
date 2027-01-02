@@ -1,0 +1,4 @@
+-keep class expo.modules.t3quictunnel.T3QuicTunnelModule { *; }
+-keep class expo.modules.t3quictunnel.T3QuicTunnelModule$Companion { *; }
+-keep class expo.modules.t3quictunnel.T3AndroidSelfUpdateModule { *; }
+-keep class expo.modules.t3quictunnel.T3AndroidSelfUpdateModule$Companion { *; }

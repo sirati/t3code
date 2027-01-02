@@ -1,4 +1,8 @@
 import {
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+  type EnvironmentThreadState,
+} from "@t3tools/client-runtime/state/threads";
+import {
   CommandId,
   EnvironmentId,
   MessageId,
@@ -6,25 +10,34 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "./atom-registry";
 import { pendingThreadCreationOutcomesAtom } from "./pending-thread-creation";
 import { threadOutboxManager } from "./thread-outbox";
 import type { QueuedThreadMessage } from "./thread-outbox-model";
-import { startOpeningEnvironmentThread } from "./threads";
+import {
+  environmentThreads,
+  getLoadingThreadCount,
+  observedThreadMountAtom,
+  startOpeningEnvironmentThread,
+} from "./threads";
 
 const loads = vi.hoisted(() => [] as string[]);
+const stateOverrides = vi.hoisted(
+  () => new Map<string, AsyncResult.AsyncResult<EnvironmentThreadState>>(),
+);
 
 vi.mock("../connection/runtime", () => ({ connectionAtomRuntime: {} }));
 vi.mock("../connection/catalog", () => ({ environmentCatalog: {} }));
 vi.mock("./shell", () => ({ environmentShell: {} }));
 vi.mock("@t3tools/client-runtime/state/threads", async (importOriginal) => {
-  const { Atom } = await import("effect/reactivity");
+  const { Atom, AsyncResult: ModAsyncResult } = await import("effect/reactivity");
   const stateAtom = Atom.family((key: string) =>
     Atom.make(() => {
       loads.push(key);
-      return null;
+      return stateOverrides.get(key) ?? ModAsyncResult.initial();
     }),
   );
   return {
@@ -70,6 +83,7 @@ describe("startOpeningEnvironmentThread", () => {
     vi.runAllTimers();
     vi.useRealTimers();
     loads.length = 0;
+    stateOverrides.clear();
     appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {});
     appAtomRegistry.set(pendingThreadCreationOutcomesAtom, {});
   });
@@ -98,5 +112,59 @@ describe("startOpeningEnvironmentThread", () => {
     startOpeningEnvironmentThread(environmentId, threadId);
     startOpeningEnvironmentThread(environmentId, otherThreadId);
     expect(loads).toEqual([threadKey, `${environmentId}:${otherThreadId}`]);
+  });
+
+  it("tracks mounted observed threads past the opening hold window and across history pagination", async () => {
+    const observedEnv = EnvironmentId.make("environment-obs");
+    const observedThread = ThreadId.make("thread-obs");
+    const observedKey = `${observedEnv}:${observedThread}`;
+    const mountAtom = observedThreadMountAtom(`${observedEnv}\0${observedThread}`);
+
+    stateOverrides.set(
+      observedKey,
+      AsyncResult.success({
+        ...EMPTY_ENVIRONMENT_THREAD_STATE,
+        status: "synchronizing",
+      }),
+    );
+
+    const release = appAtomRegistry.mount(mountAtom);
+    try {
+      expect(getLoadingThreadCount()).toBe(1);
+
+      // Still retained past OPENING_THREAD_HOLD_MS (3_000 ms) while mounted.
+      vi.advanceTimersByTime(10_000);
+      expect(getLoadingThreadCount()).toBe(1);
+
+      // Drops to 0 once live and not paginating history.
+      stateOverrides.set(
+        observedKey,
+        AsyncResult.success({
+          ...EMPTY_ENVIRONMENT_THREAD_STATE,
+          status: "live",
+          history: { ...EMPTY_ENVIRONMENT_THREAD_STATE.history, loading: false },
+        }),
+      );
+      appAtomRegistry.refresh(environmentThreads.stateAtom(observedEnv, observedThread));
+      expect(getLoadingThreadCount()).toBe(0);
+
+      // Returns to 1 when loading older history pages while mounted.
+      stateOverrides.set(
+        observedKey,
+        AsyncResult.success({
+          ...EMPTY_ENVIRONMENT_THREAD_STATE,
+          status: "live",
+          history: { ...EMPTY_ENVIRONMENT_THREAD_STATE.history, loading: true },
+        }),
+      );
+      appAtomRegistry.refresh(environmentThreads.stateAtom(observedEnv, observedThread));
+      expect(getLoadingThreadCount()).toBe(1);
+    } finally {
+      release();
+    }
+
+    // Unmounting releases the observed thread immediately (after scheduled finalizer).
+    await vi.runAllTimersAsync();
+    expect(getLoadingThreadCount()).toBe(0);
   });
 });

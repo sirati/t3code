@@ -38,6 +38,7 @@ class T3QuicTunnelModule : Module() {
     @JvmStatic external fun nativeCloseAllTunnels()
     @JvmStatic external fun nativeDownloadFileToPath(requestJson: String): String?
     @JvmStatic external fun nativeGetDownloadProgress(destPath: String): String?
+    @JvmStatic external fun nativeTakeTransferProfile(transferId: String): String?
 
     @JvmStatic
     fun isNativeLoaded(): Boolean = nativeLoaded.get()
@@ -74,6 +75,17 @@ class T3QuicTunnelModule : Module() {
     fun getDownloadProgress(destPath: String): JSONObject? {
       if (!nativeLoaded.get()) return null
       val raw = nativeGetDownloadProgress(destPath) ?: return null
+      return try {
+        JSONObject(raw)
+      } catch (_: Exception) {
+        null
+      }
+    }
+
+    @JvmStatic
+    fun takeTransferProfile(transferId: String): JSONObject? {
+      if (!nativeLoaded.get()) return null
+      val raw = nativeTakeTransferProfile(transferId) ?: return null
       return try {
         JSONObject(raw)
       } catch (_: Exception) {

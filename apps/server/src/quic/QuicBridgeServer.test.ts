@@ -85,6 +85,7 @@ describe("QuicBridgeServer", () => {
         const binDir = NodePath.join(dir, "bin");
         NodeFS.mkdirSync(binDir, { recursive: true });
         const logFile = NodePath.join(dir, "control.log");
+        const tokenFile = NodePath.join(dir, "profile-token.txt");
 
         // Simulate systemd-run failing immediately (e.g. Linux container without systemd user bus).
         writeExecutable(NodePath.join(binDir, "systemd-run"), "#!/bin/sh\nexit 1\n");
@@ -94,6 +95,7 @@ describe("QuicBridgeServer", () => {
           fakeBridge,
           `#!${process.execPath}
 const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(tokenFile)}, process.env.T3CODE_QUIC_SERVER_PROFILE_TOKEN ?? "");
 const ready = {
   type: "serverReady",
   listenAddr: "127.0.0.1:4773",
@@ -145,10 +147,12 @@ setTimeout(() => process.exit(0), 5000);
 
         const ctx = yield* Layer.buildWithScope(layer, scope);
         const service = Context.get(ctx, QuicBridgeServer.QuicBridgeServer);
+        assert.match(service.serverProfileToken, /^[0-9a-f]{64}$/);
         const advertised = yield* service.getAdvertisedTransport;
         assert.isDefined(advertised);
         assert.strictEqual(advertised?.port, 4773);
         assert.strictEqual(advertised?.fingerprintSha256, FAKE_FINGERPRINT);
+        assert.strictEqual(NodeFS.readFileSync(tokenFile, "utf8"), service.serverProfileToken);
 
         yield* Scope.close(scope, Exit.void);
 

@@ -9,6 +9,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ContextMenuSource } from "@t3tools/contracts/ipc";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import { isThreadUrgentInMailbox, type UrgentThreadMap } from "@t3tools/contracts/userMessage";
 import {
   dropThreadContext,
   endThreadContextDrag,
@@ -223,7 +224,7 @@ import {
 import { usePagePanelRef } from "../state/pagePanel";
 import { environmentPresentations } from "../state/presentation";
 import { deriveProviderEntriesByEnvironment } from "../providerInstances";
-import { primaryServerKeybindingsAtom } from "../state/server";
+import { primaryServerKeybindingsAtom, urgentThreadsAtom } from "../state/server";
 import { environmentProjects, projectIconFallbacksByKeyAtom } from "../state/projects";
 import { isLatestPendingTriage, threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
@@ -518,6 +519,7 @@ interface SidebarThreadPartitionInput {
   readonly hiddenThreadKeys: ReadonlySet<string>;
   readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
   readonly mailboxSnoozes: ReadonlyArray<ThreadViewMailboxSnooze>;
+  readonly urgentThreads: UrgentThreadMap;
   readonly pinnedBehavior: ThreadViewPinnedBehavior;
   readonly pinMode: ThreadViewPinMode;
   readonly pinnedThreadKeys: ReadonlySet<string> | null;
@@ -619,6 +621,7 @@ function routeThreadOnly(
 function useSidebarThreads(input: {
   readonly activeView: ThreadView;
   readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
+  readonly urgentThreads: UrgentThreadMap;
   readonly projectScopeKey: string | null;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly serverConfigs: ReadonlySet<EnvironmentId>;
@@ -637,6 +640,7 @@ function useSidebarThreads(input: {
   const {
     activeView,
     mailboxQueueDeferrals,
+    urgentThreads,
     projectScopeKey,
     scopedProjectKeys,
     serverConfigs,
@@ -731,6 +735,7 @@ function useSidebarThreads(input: {
     hiddenThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes: activeView.mailboxSnoozes,
+    urgentThreads,
     pinnedBehavior: activeView.pinnedBehavior,
     pinMode: resolveEffectivePinMode(activeView),
     pinnedThreadKeys: threadViewPinnedKeysSet(activeView),
@@ -932,6 +937,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     hiddenThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes,
+    urgentThreads,
     pinnedBehavior,
     pinMode,
     pinnedThreadKeys,
@@ -959,6 +965,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     hiddenThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes,
+    urgentThreads,
     pinnedBehavior,
     pinMode,
     pinnedThreadKeys,
@@ -1729,6 +1736,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
 
+  const urgentThreads = useAtomValue(urgentThreadsAtom);
+
   const {
     pinnedThreads,
     draggableThreadKeys,
@@ -1779,6 +1788,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   } = useSidebarThreads({
     activeView: activeThreadView,
     mailboxQueueDeferrals,
+    urgentThreads,
     projectScopeKey,
     scopedProjectKeys,
     serverConfigs,
@@ -2296,6 +2306,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       currentThreadKey: currentKey,
       excludeKeys,
       deferrals: mailboxQueueDeferrals,
+      urgentThreads,
     });
     const candidateRefs = candidates.map((thread) =>
       scopeThreadRef(thread.environmentId, thread.id),
@@ -2311,8 +2322,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               const live = readThreadShell(ref);
               return (
                 live !== null &&
-                live.settledOverride !== "settled" &&
-                !effectiveSnoozed(live, { now })
+                (isThreadUrgentInMailbox(live, urgentThreads) ||
+                  (live.settledOverride !== "settled" && !effectiveSnoozed(live, { now })))
               );
             }) ?? null)
           : firstRef;

@@ -302,6 +302,7 @@ import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { openUseInAnotherApp } from "./mcp/useInAnotherAppDialogStore";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
+import { ThreadQuickSearch } from "./ThreadQuickSearch";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { matchesKeybindingShortcut } from "@t3tools/shared/keybindings";
 import { COPY_SHORTCUT, resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
@@ -389,7 +390,9 @@ export function CommandPaletteDialog(props: {
           ? gt`File picker`
           : props.mode === "content"
             ? gt`Search project contents`
-            : gt`Command palette`
+            : props.mode === "threads"
+              ? gt`Search threads`
+              : gt`Command palette`
       }
       className={cn("overflow-hidden", props.mode === "content" && "h-105")}
       data-command-palette="true"
@@ -414,6 +417,8 @@ export function CommandPaletteDialog(props: {
         <ProjectFilePicker setOpen={props.setOpen} />
       ) : props.mode === "content" ? (
         <ProjectContentSearchDialog onOpenChange={props.setOpen} />
+      ) : props.mode === "threads" ? (
+        <ThreadQuickSearch key={props.session} setOpen={props.setOpen} />
       ) : (
         <OpenCommandPaletteDialog
           key={props.session}

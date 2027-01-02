@@ -6,6 +6,12 @@ import {
   linkedThreadFailure,
 } from "@t3tools/client-runtime/linked-thread";
 import {
+  type ForkDisruptionTimelineState,
+  deriveForkDisruptionTimelineState,
+  forkDisruptionTimelineLabelKey,
+  resolveUserMessagePresentation,
+} from "@t3tools/client-runtime/user-message";
+import {
   toolCallLines,
   turnItemDetailRevision,
   turnItemOutputText,
@@ -38,6 +44,7 @@ import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { Markdown } from "../markdown/Markdown.tsx";
+import { ThreadContextDivider } from "./ThreadHandoffRow.tsx";
 import { useFloatingBottom } from "../../ui/bottomInsets.ts";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
@@ -178,6 +185,7 @@ function ActivityRow(props: {
 function LinkedThreadEntry(props: {
   readonly entry: ThreadFeedEntry;
   readonly target: LinkedThreadTarget;
+  readonly forkDisruptionState: ForkDisruptionTimelineState;
 }) {
   const theme = useTheme();
   const m = useMessages();
@@ -195,25 +203,42 @@ function LinkedThreadEntry(props: {
     return <Markdown text={markdownWithCodexArtifactTemplateNames(entry.text, m)} />;
   }
   if (entry.type !== "message" || entry.message.text.trim() === "") return null;
-  return entry.message.role === "user" ? (
-    <View
-      layout={{
-        alignSelf: "flex-end",
-        marginLeft: 40,
-        paddingLeft: 14,
-        paddingRight: 14,
-        paddingTop: 10,
-        paddingBottom: 10,
-      }}
-      style={{ background: theme.userBubble, cornerRadius: 18 }}
-    >
-      <Text fontSize={14} color={theme.userBubbleForeground} numberOfLines={0}>
-        {entry.message.text}
-      </Text>
-    </View>
-  ) : (
-    <Markdown text={markdownWithCodexArtifactTemplateNames(entry.message.text, m)} />
-  );
+  if (entry.message.role === "user") {
+    const presentation = resolveUserMessagePresentation(entry.message);
+    if (
+      presentation.attribution === "fork-disruption" &&
+      presentation.forkDisruption !== undefined
+    ) {
+      const kind = presentation.forkDisruption.kind;
+      const continued =
+        kind === "yield" &&
+        props.forkDisruptionState.byYieldMessageId.get(entry.message.id)?.continued === true;
+      return (
+        <ThreadContextDivider
+          icon="arrow.triangle.branch"
+          label={m(forkDisruptionTimelineLabelKey({ kind, continued, active: false }))}
+        />
+      );
+    }
+    return (
+      <View
+        layout={{
+          alignSelf: "flex-end",
+          marginLeft: 40,
+          paddingLeft: 14,
+          paddingRight: 14,
+          paddingTop: 10,
+          paddingBottom: 10,
+        }}
+        style={{ background: theme.userBubble, cornerRadius: 18 }}
+      >
+        <Text fontSize={14} color={theme.userBubbleForeground} numberOfLines={0}>
+          {presentation.text}
+        </Text>
+      </View>
+    );
+  }
+  return <Markdown text={markdownWithCodexArtifactTemplateNames(entry.message.text, m)} />;
 }
 
 function FailureCard(props: {
@@ -302,6 +327,17 @@ export function LinkedThreadScreen(props?: { readonly inspector?: LinkedThreadIn
           resolve: m,
           locale,
         });
+  const forkDisruptionState = deriveForkDisruptionTimelineState(
+    feed.flatMap((entry) => (entry.type === "message" ? [entry.message] : [])),
+  );
+  const visibleFeed =
+    forkDisruptionState.absorbedContinueMessageIds.size === 0
+      ? feed
+      : feed.filter(
+          (entry) =>
+            entry.type !== "message" ||
+            !forkDisruptionState.absorbedContinueMessageIds.has(entry.message.id),
+        );
   const working = isLinkedThreadWorking(projection, failure);
   const showHistoryError =
     view !== null && view.thread.historyCursor !== null && view.history.failed;
@@ -373,13 +409,18 @@ export function LinkedThreadScreen(props?: { readonly inspector?: LinkedThreadIn
                 ) : null}
               </View>
             ) : null}
-            {feed.length === 0 ? (
+            {visibleFeed.length === 0 ? (
               <Text key="empty" fontSize={14} color={theme.muted}>
                 {m(msg("Nothing in this thread yet."))}
               </Text>
             ) : null}
-            {feed.map((entry) => (
-              <LinkedThreadEntry key={entry.id} entry={entry} target={target} />
+            {visibleFeed.map((entry) => (
+              <LinkedThreadEntry
+                key={entry.id}
+                entry={entry}
+                target={target}
+                forkDisruptionState={forkDisruptionState}
+              />
             ))}
             {failure === null ? null : (
               <FailureCard key="failure" failure={failure} stale onRetry={retry} />

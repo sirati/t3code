@@ -52921,5 +52921,11 @@
       }
     ]
   ],
-  "a60b600ef6284961": "Wyślij wszystkie"
+  "a60b600ef6284961": "Wyślij wszystkie",
+  "9e383abf5d2617a2": "Could not allow request",
+  "6da3ba658cab60dc": "Could not disallow request",
+  "a4620bf76d66be52": "Allow",
+  "3850a6ef2611d486": "Disallow",
+  "077679c488596207": "Project change approval",
+  "28a6f12ccddf0941": "Pending approvals"
 }

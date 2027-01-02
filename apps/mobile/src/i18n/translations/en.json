@@ -1532,7 +1532,6 @@
   "abc04b5094bd38d5": "Show running agents and pending approvals on the Lock Screen and Dynamic Island",
   "1d8d992f311ad550": "Agent activity",
   "4bc673fc6e560b1e": "Device Notifications",
-  "cf478ef4da4e52df": "Approvals, questions and finished work, from every environment on your account",
   "e23d70029f516309": "Turn off Live Activity preference",
   "3282ec1a1be28f04": "Live Update Settings",
   "e9d767f444ae7a87": "Couldn't open Settings",
@@ -4133,20 +4132,6 @@
   "8d962e28492f3fd6": [["minutes"], "m"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
-    ["kind", "select", { "other": [["need", "select", { "approval": "Subagent needs approval", "input": "Subagent needs input", "other": "Subagent needs you" }]], "sideChat": [["need", "select", { "approval": "Side chat needs approval", "input": "Side chat needs input", "other": "Side chat needs you" }]] }]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " threads need approval"], "input": [["count"], " threads need input"], "other": [["count"], " threads need you"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " side chats need approval"], "input": [["count"], " side chats need input"], "other": [["count"], " side chats need you"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " subagents need approval"], "input": [["count"], " subagents need input"], "other": [["count"], " subagents need you"] }]]
-      }
-    ]
-  ],
   "45fefda8ed839d5d": "Could not synchronize the thread.",
   "da591440b6b0d949": "Could not load earlier activity.",
   "716d2957c562c136": "Work history changed. Retry loading it.",
@@ -7040,7 +7025,6 @@
   "308d0f4d21435be5": [["target"], " is not online in T3 Code."],
   "8b02d3cdb4d6ac64": "Start T3 Code there, then reconnect to link without a pairing code.",
   "652e3e4292197762": "Only when a thread needs you",
-  "c484a6192b725afd": "Approvals, questions and failures. Finished turns stay quiet.",
   "733b1f24386eec96": "Couldn't update notifications",
   "4c4d9a8e710982ea": ["Your choice is saved, but this device could not reach ", ["product"], ". It will apply the next time you open the app."],
   "c582e63ceef6b938": "Gate script (optional)",
@@ -8186,5 +8170,35 @@
   "0e664591e303e30b": "Working threads",
   "86994e44d6b6624f": "Pinned threads",
   "a7e2554c47b04d38": "Delete view",
-  "908ee0ad3ef214d4": "Long-press to switch thread views"
+  "908ee0ad3ef214d4": "Long-press to switch thread views",
+  "412d9915cc66759e": "Secret",
+  "24a977787dd3ae37": "Secret",
+  "0b63797c4e206ea0": "Approvals, secrets and finished work, from every environment on your account",
+  "3bb3c3d5825fa17a": "Needs secret",
+  "c48b9620cac2f1b7": "Secret needed",
+  "a6be6438300524a5": "Open secret",
+  "752cc590300999e5": ["Open secret from ", ["title"]],
+  "485f36675aac6af5": ["Open side chat ", ["title"], ", needs secret"],
+  "c9528d65ccbcd973": "Approvals, secrets and failures. Finished turns stay quiet.",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Subagent needs approval", "input": "Subagent needs input", "other": "Subagent needs you", "secret": "Subagent needs secret" }]],
+        "sideChat": [["need", "select", { "approval": "Side chat needs approval", "input": "Side chat needs input", "other": "Side chat needs you", "secret": "Side chat needs secret" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " threads need approval"], "input": [["count"], " threads need input"], "other": [["count"], " threads need you"], "secret": [["count"], " threads need secret"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " side chats need approval"], "input": [["count"], " side chats need input"], "other": [["count"], " side chats need you"], "secret": [["count"], " side chats need secret"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " subagents need approval"], "input": [["count"], " subagents need input"], "other": [["count"], " subagents need you"], "secret": [["count"], " subagents need secret"] }]]
+      }
+    ]
+  ]
 }

@@ -107,7 +107,10 @@ export function ThreadSideChatsRow(props: {
                     <View
                       layout={{ width: 6, height: 6 }}
                       style={{
-                        background: needs === "approval" ? theme.warningForeground : theme.input,
+                        background:
+                          needs === "approval" || needs === "secret"
+                            ? theme.warningForeground
+                            : theme.input,
                         cornerRadius: 3,
                       }}
                     />

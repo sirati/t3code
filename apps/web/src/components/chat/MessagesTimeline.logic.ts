@@ -32,6 +32,7 @@ import {
   IDLE_COMPACTION_TITLES,
 } from "@t3tools/client-runtime/user-message";
 import type { CutOffRun } from "@t3tools/client-runtime/state/thread-history-merge";
+import type { PendingSubagentRequest } from "@t3tools/client-runtime/state/models";
 import type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
 import { renderCodexDirectivesForCopy } from "~/markdown/markdownText";
 import {
@@ -2063,7 +2064,7 @@ export function deriveMessagesTimelineRows(
     cutOffRun?: CutOffRun | undefined;
     runningRunId?: RunId | null;
     expandedRunIds?: ReadonlySet<RunId>;
-    subagentRequests?: ReadonlyMap<ThreadId, "approval" | "user_input"> | undefined;
+    subagentRequests?: ReadonlyMap<ThreadId, PendingSubagentRequest> | undefined;
     workflowAgents?: WorkflowAgentCounts | undefined;
     expandedAttemptIds?: ReadonlySet<RunAttemptId>;
     expandedWorkGroupIds?: ReadonlySet<string>;

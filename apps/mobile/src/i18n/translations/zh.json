@@ -1528,7 +1528,6 @@
   "abc04b5094bd38d5": "在锁屏和灵动岛上显示运行中的智能体和待处理的审批",
   "1d8d992f311ad550": "智能体活动",
   "4bc673fc6e560b1e": "设备通知",
-  "cf478ef4da4e52df": "来自你账户下所有环境的审批、提问和已完成的工作",
   "e23d70029f516309": "关闭实时活动偏好",
   "3282ec1a1be28f04": "实时更新设置",
   "e9d767f444ae7a87": "无法打开设置",
@@ -4046,18 +4045,6 @@
   "8d962e28492f3fd6": [["minutes"], " 分钟"],
   "410d2dafa1c24692": [["hours"], " 小时"],
   "82e06f1c9780e8ed": [["days"], " 天"],
-  "758efd84eae21704": [["kind", "select", { "other": [["need", "select", { "approval": "子智能体需要批准", "input": "子智能体需要输入", "other": "子智能体需要你处理" }]], "sideChat": [["need", "select", { "approval": "侧聊需要批准", "input": "侧聊需要输入", "other": "侧聊需要你处理" }]] }]],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " 个会话需要批准"], "input": [["count"], " 个会话需要输入"], "other": [["count"], " 个会话需要你处理"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " 个侧聊需要批准"], "input": [["count"], " 个侧聊需要输入"], "other": [["count"], " 个侧聊需要你处理"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " 个子智能体需要批准"], "input": [["count"], " 个子智能体需要输入"], "other": [["count"], " 个子智能体需要你处理"] }]]
-      }
-    ]
-  ],
   "45fefda8ed839d5d": "无法同步会话。",
   "da591440b6b0d949": "无法加载更早的活动。",
   "716d2957c562c136": "工作记录已变化。请重新加载。",
@@ -6591,7 +6578,6 @@
   "308d0f4d21435be5": [["target"], " 在 T3 Code 中不在线。"],
   "8b02d3cdb4d6ac64": "请在那里启动 T3 Code，然后重新连接，即可无需配对码直接关联。",
   "652e3e4292197762": "仅在会话需要你时",
-  "c484a6192b725afd": "仅审批、提问和失败。已完成的轮次不再提醒。",
   "733b1f24386eec96": "无法更新通知",
   "4c4d9a8e710982ea": ["你的选择已保存，但此设备无法连接到 ", ["product"], "。下次打开应用时将生效。"],
   "c582e63ceef6b938": "门控脚本（可选）",
@@ -7737,5 +7723,32 @@
   "0e664591e303e30b": "Working threads",
   "86994e44d6b6624f": "Pinned threads",
   "a7e2554c47b04d38": "Delete view",
-  "908ee0ad3ef214d4": "Long-press to switch thread views"
+  "908ee0ad3ef214d4": "Long-press to switch thread views",
+  "412d9915cc66759e": "凭据",
+  "24a977787dd3ae37": "凭据",
+  "0b63797c4e206ea0": "来自你账户下所有环境的审批、凭据和已完成的工作",
+  "3bb3c3d5825fa17a": "需要凭据",
+  "c48b9620cac2f1b7": "需要凭据",
+  "a6be6438300524a5": "打开凭据",
+  "752cc590300999e5": ["打开来自 ", ["title"], " 的凭据"],
+  "485f36675aac6af5": ["打开侧聊 ", ["title"], "，需要凭据"],
+  "c9528d65ccbcd973": "仅审批、凭据和失败。已完成的轮次不再提醒。",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      { "other": [["need", "select", { "approval": "子智能体需要批准", "input": "子智能体需要输入", "other": "子智能体需要你处理", "secret": "子智能体需要凭据" }]], "sideChat": [["need", "select", { "approval": "侧聊需要批准", "input": "侧聊需要输入", "other": "侧聊需要你处理", "secret": "侧聊需要凭据" }]] }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " 个会话需要批准"], "input": [["count"], " 个会话需要输入"], "other": [["count"], " 个会话需要你处理"], "secret": [["count"], " 个会话需要凭据"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " 个侧聊需要批准"], "input": [["count"], " 个侧聊需要输入"], "other": [["count"], " 个侧聊需要你处理"], "secret": [["count"], " 个侧聊需要凭据"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " 个子智能体需要批准"], "input": [["count"], " 个子智能体需要输入"], "other": [["count"], " 个子智能体需要你处理"], "secret": [["count"], " 个子智能体需要凭据"] }]]
+      }
+    ]
+  ]
 }

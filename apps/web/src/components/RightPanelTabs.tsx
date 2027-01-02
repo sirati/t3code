@@ -8,6 +8,7 @@ import {
 } from "./chat/rightPanelSurfacePreload";
 import type { MessageResolver } from "../i18n/messages";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { hasPendingSecretRequest } from "@t3tools/client-runtime/state/thread-status";
 import {
   threadFollowsConnection,
   type EnvironmentThreadShell,
@@ -185,7 +186,7 @@ export interface RightPanelTabsProps {
   pullRequestsAvailable: boolean;
   deviceAvailable: boolean;
   subagentsAvailable?: boolean;
-  subagentsStatus?: "approval" | "user_input" | "running" | null | undefined;
+  subagentsStatus?: "approval" | "secret" | "user_input" | "running" | null | undefined;
   sideChatAvailable?: boolean;
   /** Overrides the default reason while side chats are available but cannot start. */
   sideChatDisabledReason?: string | null;
@@ -759,7 +760,7 @@ function SurfaceIcon({
   theme: "light" | "dark";
   environmentId: EnvironmentId | null;
   pullRequestStatusSeed: PullRequestTabStatusSeed | undefined;
-  subagentsStatus?: "approval" | "user_input" | "running" | null | undefined;
+  subagentsStatus?: "approval" | "secret" | "user_input" | "running" | null | undefined;
 }) {
   switch (surface.kind) {
     case "preview":
@@ -825,6 +826,7 @@ function SurfaceIcon({
 
 const SIDE_CHAT_STATE_LABELS = {
   "needs approval": msg("needs approval"),
+  "needs secret": msg("needs secret"),
   "needs input": msg("needs input"),
   running: msg({ context: "side chat status" })`running`,
 } as const;
@@ -834,6 +836,9 @@ function sideChatTabState(shell: EnvironmentThreadShell | null) {
   if (shell === null) return null;
   if (shell.hasPendingApprovals || shell.pendingSubagentRequest === "approval") {
     return "needs approval";
+  }
+  if (hasPendingSecretRequest(shell)) {
+    return "needs secret";
   }
   if (shell.hasPendingUserInput || shell.pendingSubagentRequest === "user_input") {
     return "needs input";
@@ -1090,7 +1095,7 @@ function RightPanelTab(
     theme: "light" | "dark";
     environmentId: EnvironmentId | null;
     pullRequestStatusSeed: PullRequestTabStatusSeed | undefined;
-    subagentsStatus?: "approval" | "user_input" | "running" | null | undefined;
+    subagentsStatus?: "approval" | "secret" | "user_input" | "running" | null | undefined;
     renaming: boolean;
     canRename: boolean;
     ownsDesktopTitleBar: boolean;
@@ -1145,9 +1150,11 @@ function RightPanelTab(
       ? null
       : props.subagentsStatus === "approval"
         ? "needs approval"
-        : props.subagentsStatus === "user_input"
-          ? "needs input"
-          : "running";
+        : props.subagentsStatus === "secret"
+          ? "needs secret"
+          : props.subagentsStatus === "user_input"
+            ? "needs input"
+            : "running";
   const tabActivityState = sideChatState ?? subagentsTabState;
   const content = (
     <>

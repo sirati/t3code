@@ -1209,27 +1209,6 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " h"],
   "82e06f1c9780e8ed": [["days"], " d"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": "Subagenten behöver godkännande", "input": "Subagenten behöver indata", "other": "Subagenten behöver dig" }]],
-        "sideChat": [["need", "select", { "approval": "Sidochatten behöver godkännande", "input": "Sidochatten behöver indata", "other": "Sidochatten behöver dig" }]]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " trådar behöver godkännande"], "input": [["count"], " trådar behöver indata"], "other": [["count"], " trådar behöver dig"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " sidochattar behöver godkännande"], "input": [["count"], " sidochattar behöver indata"], "other": [["count"], " sidochattar behöver dig"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " subagenter behöver godkännande"], "input": [["count"], " subagenter behöver indata"], "other": [["count"], " subagenter behöver dig"] }]]
-      }
-    ]
-  ],
   "7ac271fd763812bc": "Köat meddelande",
   "45fefda8ed839d5d": "Kunde inte synkronisera tråden.",
   "da591440b6b0d949": "Kunde inte läsa in tidigare aktivitet.",
@@ -8919,7 +8898,6 @@
   "9c44d877725e13a7": "Anslut till din server från din telefon eller surfplatta.",
   "a70037f5ab490816": ["Länk till ", ["store"]],
   "cdcdc54a444a3636": "Skanna med telefonens kamera.",
-  "b98758fde5f1896b": "Systemaviseringar när en tråd blir klar, misslyckas eller behöver indata eller godkännande. Gäller den här enheten medan T3 Code är öppen.",
   "8f3543ce0f2efc8f": "Aviseringar kräver en webbläsare som stöds via HTTPS, eller skrivbordsappen. Endast ljud är fortfarande tillgängligt.",
   "ef17f1556922239b": "Aviseringar är inte tillgängliga i den här webbläsaren. Endast ljud är fortfarande tillgängligt.",
   "9ee6f063bf6f5ed6": "Tillåt aviseringar i webbläsarens eller systemets inställningar och välj sedan det här alternativet igen. Endast ljud är fortfarande tillgängligt.",
@@ -9920,8 +9898,6 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Senaste",
-  "80a5a5cada75eaa6": "Godkännanden, frågor och fel. Avslutade turer förblir tysta.",
-  "cbf6a6bbc17e75e1": "Visa ett popup-meddelande när en annan tråd blir klar, misslyckas eller behöver indata eller godkännande medan appen har fokus.",
   "83ca942c7163904f": "Slå ihop matchande repon från olika miljöer.",
   "609da998ca13521e": "Ordningen på projekt i sidofältets projektväljare och kommandopaletten.",
   "6bf140af465efa9f": "Fäll in arbetande och övervakande trådar i avsnittet Arbetar. De återvänder överst i inkorgen när de behöver dig. Det enkla sidofältet har inget avsnitt Arbetar.",
@@ -13166,5 +13142,37 @@
   "355ae3c13dbc137e": "Thread view",
   "fc754b1d66a7271c": "Current view",
   "8a3b77f5ea3eb3f7": "Views",
-  "512c0fd8ae5f4b68": "Archived"
+  "512c0fd8ae5f4b68": "Archived",
+  "3bb3c3d5825fa17a": "Behöver hemlighet",
+  "79b6844df5fa8ef0": "behöver hemlighet",
+  "a60ffc8b207cd701": "Väntar på hemlighet",
+  "c48b9620cac2f1b7": "Hemlighet behövs",
+  "edf39dbbbbdea018": "Öppna hemlighet",
+  "66ddde73c98f8b5b": "Godkännanden, hemligheter och fel. Avslutade turer förblir tysta.",
+  "0c75cfc80c3a6f31": "Visa ett popup-meddelande när en annan tråd blir klar, misslyckas eller behöver en hemlighet eller godkännande medan appen har fokus.",
+  "a1ab537100fd5734": "Hemlighet",
+  "35060ccd7fbb0494": "Behöver hemlighet",
+  "9a9d7c945e7e2c30": "behöver hemlighet",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Subagenten behöver godkännande", "input": "Subagenten behöver indata", "other": "Subagenten behöver dig", "secret": "Subagenten behöver en hemlighet" }]],
+        "sideChat": [["need", "select", { "approval": "Sidochatten behöver godkännande", "input": "Sidochatten behöver indata", "other": "Sidochatten behöver dig", "secret": "Sidochatten behöver en hemlighet" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " trådar behöver godkännande"], "input": [["count"], " trådar behöver indata"], "other": [["count"], " trådar behöver dig"], "secret": [["count"], " trådar behöver en hemlighet"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " sidochattar behöver godkännande"], "input": [["count"], " sidochattar behöver indata"], "other": [["count"], " sidochattar behöver dig"], "secret": [["count"], " sidochattar behöver en hemlighet"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " subagenter behöver godkännande"], "input": [["count"], " subagenter behöver indata"], "other": [["count"], " subagenter behöver dig"], "secret": [["count"], " subagenter behöver en hemlighet"] }]]
+      }
+    ]
+  ],
+  "82b017dc68eb9865": "Systemaviseringar när en tråd blir klar, misslyckas eller behöver en hemlighet eller godkännande. Gäller den här enheten medan T3 Code är öppen."
 }

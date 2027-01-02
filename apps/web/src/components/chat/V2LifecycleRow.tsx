@@ -594,7 +594,14 @@ function SubagentTimelineLink(props: {
   const timeline = use(TimelineRowCtx);
   const hideActivity = timeline?.stale && !props.event && isOrchestrationV2WorkActive(liveStatus);
   const request = !props.event && threadId ? timeline?.subagentRequests?.get(threadId) : undefined;
-  const attention = request === "approval" ? gt`Needs approval` : request ? gt`Needs input` : null;
+  const attention =
+    request === "approval"
+      ? gt`Needs approval`
+      : request === "secret"
+        ? gt`Needs secret`
+        : request
+          ? gt`Needs input`
+          : null;
   const statusLabel = props.event?.label ?? attention ?? m(subagentStatusVisual(liveStatus).label);
   const result = (agent?.result ?? props.result)?.trim();
   const progress = (agent?.progress ?? props.progress)?.trim();

@@ -129,8 +129,12 @@ describe("projectThreadAwarenessV2", () => {
     ).toBeNull();
   });
 
-  it("keeps what outlives a subagent's run waiting on the user after that run ends", () => {
-    const finishedChild = (userOnly: boolean, runningSubagentCount?: number) =>
+  it("keeps a subagent's secret card waiting on the user, while non-secret input stays quiet", () => {
+    const finishedChild = (options: {
+      readonly userOnly?: boolean;
+      readonly secret?: true;
+      readonly runningSubagentCount?: number;
+    }) =>
       subagentUserWait({
         creationSource: "mcp",
         ...v2Thread({
@@ -142,20 +146,31 @@ describe("projectThreadAwarenessV2", () => {
             relationshipToParent: "subagent",
           },
           pendingRuntimeRequest: {
-            id: RuntimeRequestId.make("request-link-card"),
-            kind: runningSubagentCount === undefined ? "user_input" : "command",
+            id: RuntimeRequestId.make("request-secret-card"),
+            kind: options.runningSubagentCount === undefined ? "user_input" : "command",
             createdAt: updatedAt,
-            userOnly,
+            ...(options.userOnly === undefined ? {} : { userOnly: options.userOnly }),
+            ...(options.secret === undefined ? {} : { secret: options.secret }),
           },
         }),
-        ...(runningSubagentCount === undefined ? {} : { runningSubagentCount }),
+        ...(options.runningSubagentCount === undefined
+          ? {}
+          : { runningSubagentCount: options.runningSubagentCount }),
       });
-    expect(finishedChild(true)).toEqual({ id: "request-link-card", waitsForInput: true });
-    // An ordinary question from a finished subagent still does not reach the user.
-    expect(finishedChild(false)).toBeNull();
+    expect(finishedChild({ userOnly: true, secret: true })).toEqual({
+      id: "request-secret-card",
+      waitsForInput: true,
+      waitsForSecret: true,
+    });
+    // Non-secret userOnly link cards and ordinary questions do not trigger push alerts.
+    expect(finishedChild({ userOnly: true })).toBeNull();
+    expect(finishedChild({ userOnly: false })).toBeNull();
     // Its background agent can still wait for an approval.
-    expect(finishedChild(false, 1)).toEqual({ id: "request-link-card", waitsForInput: false });
-    expect(finishedChild(false, 0)).toBeNull();
+    expect(finishedChild({ userOnly: false, runningSubagentCount: 1 })).toEqual({
+      id: "request-secret-card",
+      waitsForInput: false,
+    });
+    expect(finishedChild({ userOnly: false, runningSubagentCount: 0 })).toBeNull();
   });
 
   it.each([
@@ -211,28 +226,26 @@ describe("projectThreadAwarenessV2", () => {
     },
   );
 
-  it.each(["user_input", "command"] as const)(
-    "keeps a settled terminal thread with a pending %s request",
-    (kind) => {
-      expect(
-        projectThreadAwarenessV2({
-          environmentId: "env-1" as EnvironmentId,
-          project,
-          thread: v2Thread({
-            status: "completed",
-            settledOverride: "settled",
-            pendingRuntimeRequest: {
-              id: RuntimeRequestId.make("request-settled"),
-              kind,
-              createdAt: updatedAt,
-            },
-          }),
+  it.each([
+    ["secret", { kind: "user_input" as const, secret: true as const }, "waiting_for_input"],
+    ["command", { kind: "command" as const }, "waiting_for_approval"],
+  ] as const)("keeps a settled terminal thread with a pending %s request", (_, request, phase) => {
+    expect(
+      projectThreadAwarenessV2({
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({
+          status: "completed",
+          settledOverride: "settled",
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make("request-settled"),
+            ...request,
+            createdAt: updatedAt,
+          },
         }),
-      ).toMatchObject({
-        phase: kind === "user_input" ? "waiting_for_input" : "waiting_for_approval",
-      });
-    },
-  );
+      }),
+    ).toMatchObject({ phase });
+  });
 
   it.each([
     ["only a dev server", "completed", [{ taskId: "dev", kind: "command" }]],
@@ -264,22 +277,43 @@ describe("projectThreadAwarenessV2", () => {
     ).toMatchObject({ phase });
   });
 
-  it("reports an async question as input while the run keeps working", () => {
-    const input = {
-      environmentId: "env-1" as EnvironmentId,
-      project,
-      thread: v2Thread({
-        pendingRuntimeRequest: {
-          id: RuntimeRequestId.make("request-async"),
-          kind: "user_input",
-          createdAt: updatedAt,
-          blocking: false,
-        },
+  it("reports a secret request as waiting for secret while regular user_input stays running", () => {
+    expect(
+      projectThreadAwarenessV2({
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make("request-secret"),
+            kind: "user_input",
+            createdAt: updatedAt,
+            blocking: true,
+            userOnly: true,
+            secret: true,
+          },
+        }),
       }),
-    };
-    expect(projectThreadAwarenessV2(input)).toMatchObject({
+    ).toMatchObject({
       phase: "waiting_for_input",
-      headline: "Waiting for input",
+      headline: "Waiting for secret",
+    });
+
+    expect(
+      projectThreadAwarenessV2({
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make("request-async"),
+            kind: "user_input",
+            createdAt: updatedAt,
+            blocking: false,
+          },
+        }),
+      }),
+    ).toMatchObject({
+      phase: "running",
+      headline: "Agent is working",
     });
   });
 

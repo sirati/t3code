@@ -1532,7 +1532,6 @@
   "abc04b5094bd38d5": "Afficher les agents en cours et les approbations en attente sur l’écran verrouillé et Dynamic Island",
   "1d8d992f311ad550": "Activité des agents",
   "4bc673fc6e560b1e": "Notifications de l’appareil",
-  "cf478ef4da4e52df": "Approbations, questions et travail terminé de tous les environnements de votre compte",
   "e23d70029f516309": "Désactiver la préférence Live Activity",
   "3282ec1a1be28f04": "Paramètres des Live Updates",
   "e9d767f444ae7a87": "Impossible d’ouvrir les Réglages",
@@ -4149,27 +4148,6 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " h"],
   "82e06f1c9780e8ed": [["days"], " j"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": "Le sous-agent attend une approbation", "input": "Le sous-agent attend une réponse", "other": "Le sous-agent a besoin de vous" }]],
-        "sideChat": [["need", "select", { "approval": "La discussion annexe attend une approbation", "input": "La discussion annexe attend une réponse", "other": "La discussion annexe a besoin de vous" }]]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " fils attendent une approbation"], "input": [["count"], " fils attendent une réponse"], "other": [["count"], " fils ont besoin de vous"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " discussions annexes attendent une approbation"], "input": [["count"], " discussions annexes attendent une réponse"], "other": [["count"], " discussions annexes ont besoin de vous"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " sous-agents attendent une approbation"], "input": [["count"], " sous-agents attendent une réponse"], "other": [["count"], " sous-agents ont besoin de vous"] }]]
-      }
-    ]
-  ],
   "45fefda8ed839d5d": "Impossible de synchroniser le fil.",
   "da591440b6b0d949": "Impossible de charger l’activité antérieure.",
   "716d2957c562c136": "L’historique de travail a changé. Réessayez de le charger.",
@@ -7546,7 +7524,6 @@
   "308d0f4d21435be5": [["target"], " n’est pas en ligne dans T3 Code."],
   "8b02d3cdb4d6ac64": "Lancez T3 Code dessus, puis reconnectez-vous pour associer sans code d’appairage.",
   "652e3e4292197762": "Seulement quand un fil a besoin de vous",
-  "c484a6192b725afd": "Approbations, questions et échecs. Les tours terminés restent silencieux.",
   "733b1f24386eec96": "Impossible de mettre à jour les notifications",
   "4c4d9a8e710982ea": ["Votre choix est enregistré, mais cet appareil n’a pas pu joindre ", ["product"], ". Il sera appliqué à la prochaine ouverture de l’app."],
   "c582e63ceef6b938": "Script de contrôle (facultatif)",
@@ -8706,5 +8683,35 @@
   "0e664591e303e30b": "Working threads",
   "86994e44d6b6624f": "Pinned threads",
   "a7e2554c47b04d38": "Delete view",
-  "908ee0ad3ef214d4": "Long-press to switch thread views"
+  "908ee0ad3ef214d4": "Long-press to switch thread views",
+  "412d9915cc66759e": "Secret",
+  "24a977787dd3ae37": "Secret",
+  "0b63797c4e206ea0": "Approbations, secrets et travail terminé de tous les environnements de votre compte",
+  "3bb3c3d5825fa17a": "Secret requis",
+  "c48b9620cac2f1b7": "Secret requis",
+  "a6be6438300524a5": "Ouvrir le secret",
+  "752cc590300999e5": ["Ouvrir le secret de ", ["title"]],
+  "485f36675aac6af5": ["Ouvrir la discussion annexe ", ["title"], ", secret requis"],
+  "c9528d65ccbcd973": "Approbations, secrets et échecs. Les tours terminés restent silencieux.",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Le sous-agent attend une approbation", "input": "Le sous-agent attend une réponse", "other": "Le sous-agent a besoin de vous", "secret": "Le sous-agent attend un secret" }]],
+        "sideChat": [["need", "select", { "approval": "La discussion annexe attend une approbation", "input": "La discussion annexe attend une réponse", "other": "La discussion annexe a besoin de vous", "secret": "La discussion annexe attend un secret" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " fils attendent une approbation"], "input": [["count"], " fils attendent une réponse"], "other": [["count"], " fils ont besoin de vous"], "secret": [["count"], " fils attendent un secret"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " discussions annexes attendent une approbation"], "input": [["count"], " discussions annexes attendent une réponse"], "other": [["count"], " discussions annexes ont besoin de vous"], "secret": [["count"], " discussions annexes attendent un secret"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " sous-agents attendent une approbation"], "input": [["count"], " sous-agents attendent une réponse"], "other": [["count"], " sous-agents ont besoin de vous"], "secret": [["count"], " sous-agents attendent un secret"] }]]
+      }
+    ]
+  ]
 }

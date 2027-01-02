@@ -198,13 +198,17 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
                         <Text
                           className={cn(
                             "text-xs",
-                            request ? "text-adaptive-sky-600-400" : "text-foreground-muted",
+                            request
+                              ? "text-adaptive-sky-600-400"
+                              : info?.tone === "limited"
+                                ? "text-warning-foreground"
+                                : "text-foreground-muted",
                           )}
                         >
                           {status}
                         </Text>
                       ) : null}
-                      {agent?.startedAt ? (
+                      {agent?.startedAt && agent.status !== "usage_limited" ? (
                         <AgentElapsed environmentId={target.environmentId} subagent={agent} />
                       ) : null}
                     </View>

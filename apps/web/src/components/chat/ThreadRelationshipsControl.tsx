@@ -11,7 +11,11 @@ import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
-import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
+import {
+  formatCompactUsageLimitEta,
+  formatSubagentDisplayTitle,
+  subagentUsageLimitResumeLabel,
+} from "@t3tools/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
 import {
   deriveThreadRelationshipGraph,
@@ -355,12 +359,16 @@ function RemoteSubagentRow(props: {
   );
   const status = props.agent.status;
   const failed = status === "failed";
+  const usageLimited = status === "usage_limited";
+  const formattedResumeAt = usageLimited
+    ? formatCompactUsageLimitEta(props.agent.usageLimit?.resumeAt)
+    : null;
   const timing = {
     status,
     startedAt: props.agent.startedAt ? DateTime.formatIso(props.agent.startedAt) : null,
     completedAt: props.agent.completedAt ? DateTime.formatIso(props.agent.completedAt) : null,
   };
-  const showElapsed = !failed && deriveSubagentElapsedMs(timing, 0) !== null;
+  const showElapsed = !failed && !usageLimited && deriveSubagentElapsedMs(timing, 0) !== null;
   const title = relationshipThreadTitle({
     title: childTitle ?? titles.data?.[childRef.threadId] ?? props.agent.title ?? gt`Subagent`,
     isSubagent: true,
@@ -398,7 +406,7 @@ function RemoteSubagentRow(props: {
             </span>
           </span>
           <span
-            className={`flex max-w-1/2 shrink-0 gap-1 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"}`}
+            className={`flex max-w-1/2 shrink-0 gap-1 text-2xs ${failed ? "text-destructive" : usageLimited ? "text-warning-foreground" : "text-muted-foreground"}`}
           >
             <span className="truncate">
               <T>
@@ -413,6 +421,8 @@ function RemoteSubagentRow(props: {
                   agent={timing}
                   compact
                 />
+              ) : usageLimited && formattedResumeAt !== null ? (
+                subagentUsageLimitResumeLabel(formattedResumeAt, m)
               ) : (
                 threadRelationshipStatusLabel(status, m)
               )}
@@ -985,7 +995,12 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     const agent = workflowGroup
       ? projectedAgent
       : (reconcileProjectedSubagent(projectedAgent, childThread) ?? undefined);
-    const failed = rowStatus === "failed" || rowStatus === "error";
+    const effectiveRowStatus = agent?.status === "usage_limited" ? "usage_limited" : rowStatus;
+    const failed = effectiveRowStatus === "failed" || effectiveRowStatus === "error";
+    const usageLimited = effectiveRowStatus === "usage_limited";
+    const formattedResumeAt = usageLimited
+      ? formatCompactUsageLimitEta(agent?.usageLimit?.resumeAt)
+      : null;
     // A parked agent is idle but alive; it reads as waiting instead of its finished time.
     const parked = projectedAgent?.parked === true;
     const canStop =
@@ -994,7 +1009,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
         (canStopNativeSubagent(agent) &&
           ["pending", "running", "waiting"].includes(agent.nativeStatus))) &&
       agent.startedAt &&
-      ["pending", "running", "waiting"].includes(agent.status);
+      ["pending", "running", "waiting", "usage_limited"].includes(agent.status);
     const threadTitle = relationshipThreadTitle({
       title:
         workflowGroup?.workflow.workflowName ??
@@ -1040,6 +1055,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
         driver={providerDriver}
         elapsed={<AgentElapsed environmentId={props.environmentId} agent={agent} />}
         status={parked ? "waiting" : agent.status}
+        usageLimit={agent.usageLimit}
         result={agent.result}
         progress={agent.progress}
         parentThread={currentThread ?? undefined}
@@ -1057,7 +1073,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
           provider={provider}
           providerEntries={providerEntries}
           fallbackIcon={RelationshipIcon}
-          status={rowStatus}
+          status={effectiveRowStatus}
         />
         <span className="min-w-0 flex-1">
           <span
@@ -1072,6 +1088,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
         )}
         {agent &&
         !failed &&
+        !usageLimited &&
         !parked &&
         (deriveSubagentElapsedMs(agent, 0) !== null || canStopWorkflow) ? (
           <span
@@ -1084,10 +1101,12 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
             className={
               workflowGroup
                 ? "sr-only"
-                : `shrink-0 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"} ${trailingVisibilityClass}`
+                : `shrink-0 text-2xs ${failed ? "text-destructive" : usageLimited ? "text-warning-foreground" : "text-muted-foreground"} ${trailingVisibilityClass}`
             }
           >
-            {threadRelationshipStatusLabel(parked ? "waiting" : rowStatus, m)}
+            {usageLimited && formattedResumeAt !== null
+              ? subagentUsageLimitResumeLabel(formattedResumeAt, m)
+              : threadRelationshipStatusLabel(parked ? "waiting" : effectiveRowStatus, m)}
           </span>
         ) : null}
       </>

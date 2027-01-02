@@ -13,7 +13,8 @@ import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-fe
 import { environmentThreadDetails } from "../../state/threads";
 import { subagentCardElapsed } from "./subagent-card-presentation";
 import { SubagentProviderMark, useSubagentProvider } from "./SubagentRow";
-import { SubagentStatusDot } from "./SubagentStatusDot";
+import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
+import { cn } from "../../lib/cn";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
 import { useVisibleElapsedClock } from "./use-visible-second-clock";
 import { subagentThreadTarget } from "@t3tools/client-runtime/state/thread-subagents";
@@ -76,6 +77,7 @@ export function ThreadSubagentGroup(props: {
       completedAt: live?.completedAt ?? item.completedAt,
       result: live?.result ?? item.result,
       progress: live?.progress ?? item.progress,
+      usageLimit: live?.usageLimit ?? item.usageLimit,
     };
   });
   const reach = useLinkedThreadReach(props.environmentId, agents);
@@ -142,8 +144,19 @@ export function ThreadSubagentGroup(props: {
             >
               {presentation.title}
             </Text>
-            <AgentElapsed environmentId={props.environmentId} agent={agent} />
-            <Text className="text-xs text-foreground-muted">{presentation.statusLabel}</Text>
+            {agent.status === "usage_limited" ? null : (
+              <AgentElapsed environmentId={props.environmentId} agent={agent} />
+            )}
+            <Text
+              className={cn(
+                "text-xs",
+                presentation.tone === "limited"
+                  ? SUBAGENT_TONE_TEXT_CLASS.limited
+                  : "text-foreground-muted",
+              )}
+            >
+              {presentation.statusLabel}
+            </Text>
             <SubagentStatusDot tone={presentation.tone} placement="sheet" />
           </WorkLogPressable>
         );

@@ -12,6 +12,7 @@ import {
   collectLimitNotices as collectLimitNoticesWith,
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
   type LimitPool,
+  type LimitPoolBucket,
   type LimitPresentations,
   limitsNotice as limitsNoticeWith,
   type ResetCreditChoice,
@@ -38,6 +39,18 @@ const CURSOR_USAGE_WINDOW_COPY: Readonly<
     description: msg("Usage allowance for third-party models such as Claude, GPT, and Gemini."),
   },
 };
+
+const LIMIT_POOL_BUCKET_LABELS: Readonly<Record<LimitPoolBucket, string>> = {
+  gemini: "Gemini",
+  claude: "Claude",
+};
+
+/** @public */
+export function limitPoolHeading(pool: Pick<LimitPool, "bucket">, providerLabel: string): string {
+  return pool.bucket
+    ? `${providerLabel} · ${LIMIT_POOL_BUCKET_LABELS[pool.bucket]}`
+    : providerLabel;
+}
 
 /** @public */
 export function cursorUsageWindowDetails(id: string, pool: LimitPool, resolve: M = mSource) {

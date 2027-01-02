@@ -44595,5 +44595,30 @@
     ]
   ],
   "82b017dc68eb9865": "Alertas do sistema quando uma thread termina, falha ou precisa de um segredo ou aprovação. Vale para este dispositivo enquanto o T3 Code está aberto.",
-  "2ca34c1c298d51df": "Thread: renomear"
+  "2ca34c1c298d51df": "Thread: renomear",
+  "dda30421d5aadcde": "Não foi possível enviar as mensagens na fila",
+  "59a5986fcb74e47f": "Termine a edição antes de enviar todas as mensagens na fila",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Enviar ",
+          [
+            "count"
+          ],
+          " mensagem na fila para o turno atual"
+        ],
+        "other": [
+          "Enviar todas as ",
+          [
+            "count"
+          ],
+          " mensagens na fila para o turno atual"
+        ]
+      }
+    ]
+  ],
+  "a60b600ef6284961": "Enviar tudo"
 }

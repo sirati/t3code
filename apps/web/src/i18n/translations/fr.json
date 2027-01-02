@@ -44344,5 +44344,30 @@
     ]
   ],
   "82b017dc68eb9865": "Alertes système quand un fil se termine, échoue ou attend un secret ou une approbation. S’applique à cet appareil tant que T3 Code est ouvert.",
-  "2ca34c1c298d51df": "Fil : renommer"
+  "2ca34c1c298d51df": "Fil : renommer",
+  "dda30421d5aadcde": "Impossible d’envoyer les messages en file d’attente",
+  "59a5986fcb74e47f": "Terminez la modification avant d’envoyer tous les messages en file d’attente",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Envoyer ",
+          [
+            "count"
+          ],
+          " message en file d’attente dans le tour en cours"
+        ],
+        "other": [
+          "Envoyer les ",
+          [
+            "count"
+          ],
+          " messages en file d’attente dans le tour en cours"
+        ]
+      }
+    ]
+  ],
+  "a60b600ef6284961": "Tout envoyer"
 }

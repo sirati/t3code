@@ -44462,5 +44462,29 @@
     ]
   ],
   "82b017dc68eb9865": "Systembenachrichtigungen, wenn ein Thread fertig ist, fehlschlägt oder ein Geheimnis oder eine Genehmigung benötigt. Gilt für dieses Gerät, solange T3 Code geöffnet ist.",
-  "2ca34c1c298d51df": "Thread: Umbenennen"
+  "2ca34c1c298d51df": "Thread: Umbenennen",
+  "dda30421d5aadcde": "Eingereihte Nachrichten konnten nicht gesendet werden",
+  "59a5986fcb74e47f": "Beende die Bearbeitung, bevor du alle Nachrichten in der Warteschlange sendest",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          [
+            "count"
+          ],
+          " Nachricht in der Warteschlange in die aktuelle Runde senden"
+        ],
+        "other": [
+          "Alle ",
+          [
+            "count"
+          ],
+          " Nachrichten in der Warteschlange in die aktuelle Runde senden"
+        ]
+      }
+    ]
+  ],
+  "a60b600ef6284961": "Alle senden"
 }

@@ -52882,5 +52882,44 @@
     ]
   ],
   "82b017dc68eb9865": "Alerty systemowe, gdy wątek się zakończy, zakończy się niepowodzeniem albo wymaga sekretu lub zatwierdzenia. Dotyczy tego urządzenia, gdy T3 Code jest otwarty.",
-  "2ca34c1c298d51df": "Wątek: Zmień nazwę"
+  "2ca34c1c298d51df": "Wątek: Zmień nazwę",
+  "dda30421d5aadcde": "Nie udało się wysłać wiadomości z kolejki",
+  "59a5986fcb74e47f": "Zakończ edycję przed wysłaniem wszystkich wiadomości w kolejce",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "few": [
+          "Wyślij wszystkie ",
+          [
+            "count"
+          ],
+          " wiadomości z kolejki do bieżącej tury"
+        ],
+        "many": [
+          "Wyślij wszystkie ",
+          [
+            "count"
+          ],
+          " wiadomości z kolejki do bieżącej tury"
+        ],
+        "one": [
+          "Wyślij ",
+          [
+            "count"
+          ],
+          " wiadomość z kolejki do bieżącej tury"
+        ],
+        "other": [
+          "Wyślij wszystkie ",
+          [
+            "count"
+          ],
+          " wiadomości z kolejki do bieżącej tury"
+        ]
+      }
+    ]
+  ],
+  "a60b600ef6284961": "Wyślij wszystkie"
 }

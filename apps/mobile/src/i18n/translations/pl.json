@@ -35667,5 +35667,50 @@
   ],
   "b163685d371e9562": "Install now",
   "4b8e5b217e1ad91b": "Allow app installs",
-  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved."
+  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved.",
+  "0c8ce837097695ac": "Wyślij wszystkie",
+  "5762b81c5ebb5adc": [
+    "Nie udało się wysłać wiadomości z kolejki. ",
+    [
+      "reason"
+    ]
+  ],
+  "dda30421d5aadcde": "Nie udało się wysłać wiadomości z kolejki",
+  "59a5986fcb74e47f": "Zakończ edycję przed wysłaniem wszystkich wiadomości w kolejce",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "few": [
+          "Wyślij wszystkie ",
+          [
+            "count"
+          ],
+          " wiadomości z kolejki do bieżącej tury"
+        ],
+        "many": [
+          "Wyślij wszystkie ",
+          [
+            "count"
+          ],
+          " wiadomości z kolejki do bieżącej tury"
+        ],
+        "one": [
+          "Wyślij ",
+          [
+            "count"
+          ],
+          " wiadomość z kolejki do bieżącej tury"
+        ],
+        "other": [
+          "Wyślij wszystkie ",
+          [
+            "count"
+          ],
+          " wiadomości z kolejki do bieżącej tury"
+        ]
+      }
+    ]
+  ]
 }

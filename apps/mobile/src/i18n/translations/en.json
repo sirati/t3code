@@ -29524,5 +29524,36 @@
   ],
   "b163685d371e9562": "Install now",
   "4b8e5b217e1ad91b": "Allow app installs",
-  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved."
+  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved.",
+  "0c8ce837097695ac": "Send all",
+  "5762b81c5ebb5adc": [
+    "Could not send queued messages. ",
+    [
+      "reason"
+    ]
+  ],
+  "dda30421d5aadcde": "Could not send queued messages",
+  "59a5986fcb74e47f": "Finish editing before sending all queued messages",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Send ",
+          [
+            "count"
+          ],
+          " queued message into the current turn"
+        ],
+        "other": [
+          "Send all ",
+          [
+            "count"
+          ],
+          " queued messages into the current turn"
+        ]
+      }
+    ]
+  ]
 }

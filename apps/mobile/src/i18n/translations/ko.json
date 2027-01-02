@@ -26476,5 +26476,29 @@
   ],
   "b163685d371e9562": "Install now",
   "4b8e5b217e1ad91b": "Allow app installs",
-  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved."
+  "82d4838183503227": "Enable \"Install unknown apps\" for T3 Code, then tap Install update again. The downloaded update stays saved.",
+  "0c8ce837097695ac": "모두 보내기",
+  "5762b81c5ebb5adc": [
+    "대기 중인 메시지를 보낼 수 없습니다. ",
+    [
+      "reason"
+    ]
+  ],
+  "dda30421d5aadcde": "대기 중인 메시지를 보낼 수 없습니다",
+  "59a5986fcb74e47f": "대기 중인 메시지를 모두 보내기 전에 편집을 완료하세요",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "other": [
+          "대기열 메시지 ",
+          [
+            "count"
+          ],
+          "개를 모두 현재 턴에 보내기"
+        ]
+      }
+    ]
+  ]
 }

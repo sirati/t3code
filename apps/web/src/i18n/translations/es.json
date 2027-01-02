@@ -44667,5 +44667,30 @@
     ]
   ],
   "82b017dc68eb9865": "Alertas del sistema cuando un hilo termina, falla o necesita un secreto o aprobación. Se aplica a este dispositivo mientras T3 Code está abierto.",
-  "2ca34c1c298d51df": "Hilo: cambiar nombre"
+  "2ca34c1c298d51df": "Hilo: cambiar nombre",
+  "dda30421d5aadcde": "No se pudieron enviar los mensajes en cola",
+  "59a5986fcb74e47f": "Termina de editar antes de enviar todos los mensajes en cola",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Enviar ",
+          [
+            "count"
+          ],
+          " mensaje en cola al turno actual"
+        ],
+        "other": [
+          "Enviar los ",
+          [
+            "count"
+          ],
+          " mensajes en cola al turno actual"
+        ]
+      }
+    ]
+  ],
+  "a60b600ef6284961": "Enviar todos"
 }

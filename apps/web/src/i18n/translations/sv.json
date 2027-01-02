@@ -44490,5 +44490,30 @@
     ]
   ],
   "82b017dc68eb9865": "Systemaviseringar när en tråd blir klar, misslyckas eller behöver en hemlighet eller godkännande. Gäller den här enheten medan T3 Code är öppen.",
-  "2ca34c1c298d51df": "Tråd: byt namn"
+  "2ca34c1c298d51df": "Tråd: byt namn",
+  "dda30421d5aadcde": "Kunde inte skicka köade meddelanden",
+  "59a5986fcb74e47f": "Slutför redigeringen innan du skickar alla köade meddelanden",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Skicka ",
+          [
+            "count"
+          ],
+          " köat meddelande in i den aktuella omgången"
+        ],
+        "other": [
+          "Skicka alla ",
+          [
+            "count"
+          ],
+          " köade meddelanden in i den aktuella omgången"
+        ]
+      }
+    ]
+  ],
+  "a60b600ef6284961": "Skicka alla"
 }

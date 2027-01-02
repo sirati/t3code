@@ -44576,5 +44576,30 @@
     ]
   ],
   "82b017dc68eb9865": "System alerts when a thread finishes, fails, or needs a secret or approval. Applies to this device while T3 Code is open.",
-  "2ca34c1c298d51df": "Thread: Rename"
+  "2ca34c1c298d51df": "Thread: Rename",
+  "dda30421d5aadcde": "Could not send queued messages",
+  "59a5986fcb74e47f": "Finish editing before sending all queued messages",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Send ",
+          [
+            "count"
+          ],
+          " queued message into the current turn"
+        ],
+        "other": [
+          "Send all ",
+          [
+            "count"
+          ],
+          " queued messages into the current turn"
+        ]
+      }
+    ]
+  ],
+  "a60b600ef6284961": "Send all"
 }

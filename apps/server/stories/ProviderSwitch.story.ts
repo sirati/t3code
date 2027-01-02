@@ -304,6 +304,7 @@ describe("Spec: Provider Switch & Context Handoff", () => {
             driver,
             providerSessionId: ProviderSessionId.make("story-session"),
             providerThreadId,
+            nativeSessionUnusable: "missing",
           }),
       ),
       Story.turnStarts(thread, /build the app[\s\S]*App built[\s\S]*explain it$/, {

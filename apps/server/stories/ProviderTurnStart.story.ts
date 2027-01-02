@@ -7,10 +7,11 @@ import { ProviderSessionId, type ThreadId } from "@t3tools/contracts/baseSchemas
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import * as EffectAcpErrors from "effect-acp/errors";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as EffectAcpErrors from "effect-acp/errors";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 describe("Spec: Provider turn startup", () => {
@@ -417,6 +418,7 @@ describe("Regressions: Provider turn startup", () => {
               driver,
               providerThreadId,
               providerSessionId: ProviderSessionId.make("import"),
+              nativeSessionUnusable: "missing",
             }),
         ),
       ];
@@ -483,6 +485,7 @@ describe("Regressions: Provider turn startup", () => {
               driver,
               providerThreadId,
               providerSessionId: ProviderSessionId.make("missing"),
+              nativeSessionUnusable: "missing",
             }),
         ),
         Story.turnStarts(
@@ -627,6 +630,7 @@ describe("Regressions: Provider turn startup", () => {
             driver,
             providerSessionId: ProviderSessionId.make("story-session"),
             providerThreadId,
+            nativeSessionUnusable: "missing",
           }),
       ),
       Story.turnStarts(thread, /First stopped[\s\S]*Second message$/),
@@ -845,12 +849,203 @@ describe("Regressions: Provider turn startup", () => {
         Story.advance("1 second"),
         Story.fail(
           Provider.startTurn,
-          Provider.startError(new EffectAcpErrors.AcpInputStreamEndedError()),
+          Provider.startError(
+            new EffectAcpErrors.AcpRequestError({
+              code: -32602,
+              method: "session/resume",
+              errorMessage: "Session not found",
+            }),
+          ),
         ),
         Story.turnStarts(thread, /^$/),
         Story.reconcile("startup"),
         Story.when(Thread.send(thread, "What was the secret?")),
         Story.turnStarts(thread, /SECRET-WAKE-42[\s\S]*What was the secret\?$/),
+      );
+    },
+  );
+
+  it.effect(
+    "keeps the live native thread and skips same-model handoff when resumeThread hits usage_limit, preserving resetAt and proxyRecoveryId",
+    () => {
+      const thread = Thread.ref("resume-usage-limit-keeps-native");
+      const resetAt = "2026-12-23T15:05:00.000Z";
+      const proxyRecoveryId = "AgQuota123456789";
+      const quotaFailure = makeProviderFailure({
+        class: "usage_limit",
+        message: "You have reached your Antigravity quota for this period.",
+        code: "RESOURCE_EXHAUSTED",
+        retryable: true,
+        resetAt,
+        proxyRecoveryId,
+      });
+      return scripted(
+        Story.when(Thread.create(thread)),
+        Story.when(Thread.send(thread, "Establish warm session")),
+        Story.call(Provider.openSession, { threadId: thread }),
+        Story.succeed(Provider.openSession),
+        Story.turnStarts(thread, "Establish warm session"),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(Provider.streamEnded(thread)),
+
+        Story.when(Thread.send(thread, "Next turn hits quota during resume")),
+        Story.call(Provider.openSession, { threadId: thread }),
+        Story.succeed(Provider.openSession),
+        Story.call(Provider.resumeThread, {
+          threadId: thread,
+          nativeThreadId: `native:codex:${thread}`,
+        }),
+        Story.fail(
+          Provider.resumeThread,
+          ({ driver, providerThreadId }) =>
+            new ProviderAdapter.ProviderAdapterResumeThreadError({
+              driver,
+              providerThreadId,
+              providerSessionId: ProviderSessionId.make("quota-session"),
+              failure: quotaFailure,
+              cause: new Error("RESOURCE_EXHAUSTED"),
+            }),
+        ),
+        Story.runs(thread, ["completed", "failed"]),
+        Story.projection(thread, ({ contextHandoffs, providerThreads, turnItems }) => {
+          assert.equal(providerThreads.length, 1);
+          assert.notEqual(providerThreads[0]?.status, "error");
+          assert.equal(providerThreads[0]?.nativeThreadRef?.nativeId, `native:codex:${thread}`);
+          assert.isEmpty(contextHandoffs);
+          const errorItem = turnItems.findLast((item) => item.type === "error");
+          assert.equal(errorItem?.title, "Usage limit reached");
+          assert.equal(errorItem?.failure?.class, "usage_limit");
+          assert.equal(errorItem?.failure?.resetAt, resetAt);
+          assert.equal(errorItem?.failure?.proxyRecoveryId, proxyRecoveryId);
+        }),
+
+        // Next retry resumes the original warm native session with no full_thread_summary handoff.
+        Story.when(Thread.send(thread, "Retry after quota resets")),
+        Story.call(Provider.resumeThread, {
+          threadId: thread,
+          nativeThreadId: `native:codex:${thread}`,
+        }),
+        Story.succeed(Provider.resumeThread),
+        Story.turnStarts(thread, /Retry after quota resets$/),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.projection(thread, ({ contextHandoffs, providerThreads }) => {
+          assert.equal(providerThreads[0]?.nativeThreadRef?.nativeId, `native:codex:${thread}`);
+          assert.isFalse(
+            contextHandoffs.some((handoff) => handoff.strategy === "full_thread_summary"),
+          );
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "keeps the live native thread intact across transient resumeThread timeouts and resumes it on the next turn",
+    () => {
+      const thread = Thread.ref("resume-transient-keeps-native");
+      const transientFail = [
+        Story.call(Provider.resumeThread, {
+          threadId: thread,
+          nativeThreadId: `native:codex:${thread}`,
+        }),
+        Story.fail(
+          Provider.resumeThread,
+          ({ driver, providerThreadId }) =>
+            new ProviderAdapter.ProviderAdapterResumeThreadError({
+              driver,
+              providerThreadId,
+              providerSessionId: ProviderSessionId.make("timeout-session"),
+              cause: new EffectAcpErrors.AcpTransportError({
+                detail: "session/resume timed out",
+                method: "session/resume",
+                cause: new Error("timeout"),
+              }),
+            }),
+        ),
+      ];
+      return scripted(
+        Story.when(Thread.create(thread)),
+        Story.when(Thread.send(thread, "Warm session")),
+        Story.call(Provider.openSession, { threadId: thread }),
+        Story.succeed(Provider.openSession),
+        Story.turnStarts(thread, "Warm session"),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.emit(Provider.streamEnded(thread)),
+
+        Story.when(Thread.send(thread, "Transient timeout")),
+        Story.call(Provider.openSession, { threadId: thread }),
+        Story.succeed(Provider.openSession),
+        transientFail,
+        ...retryDelays.map((delay) => [Story.advance(delay), ...transientFail]),
+        Story.runs(thread, ["completed", "failed"]),
+        Story.projection(thread, ({ contextHandoffs, providerThreads }) => {
+          assert.equal(providerThreads.length, 1);
+          assert.notEqual(providerThreads[0]?.status, "error");
+          assert.equal(providerThreads[0]?.nativeThreadRef?.nativeId, `native:codex:${thread}`);
+          assert.isEmpty(contextHandoffs);
+        }),
+
+        Story.when(Thread.send(thread, "Next attempt resumes original session")),
+        Story.call(Provider.resumeThread, {
+          threadId: thread,
+          nativeThreadId: `native:codex:${thread}`,
+        }),
+        Story.succeed(Provider.resumeThread),
+        Story.turnStarts(thread, /Next attempt resumes original session$/),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.projection(thread, ({ contextHandoffs, providerThreads }) => {
+          assert.equal(providerThreads[0]?.nativeThreadRef?.nativeId, `native:codex:${thread}`);
+          assert.isFalse(
+            contextHandoffs.some((handoff) => handoff.strategy === "full_thread_summary"),
+          );
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "does not abandon a loaded native thread on transient startTurn transport/auth errors, while recovering corrupted replay lines",
+    () => {
+      const thread = Thread.ref("start-turn-transient-vs-corrupted");
+      return Story.make({ name: "start-turn-transient-vs-corrupted" })(
+        Story.runningTurn(thread, "Baseline"),
+        Story.emit(Provider.turnCompleted(thread)),
+
+        Story.when(Thread.send(thread, "Timeout during reload")),
+        Story.call(Provider.startTurn, { threadId: thread, text: "Timeout during reload" }),
+        Story.fail(
+          Provider.startTurn,
+          Provider.startError(
+            new EffectAcpErrors.AcpTransportError({
+              detail: "session/resume timed out",
+              method: "session/resume",
+              cause: new Error("timeout"),
+            }),
+            { refusedBeforePrompt: true },
+          ),
+        ),
+        Story.runs(thread, ["completed", "failed"]),
+        Story.projection(thread, ({ contextHandoffs, providerThreads }) => {
+          assert.equal(providerThreads[0]?.nativeThreadRef?.nativeId, `native:codex:${thread}`);
+          assert.isEmpty(contextHandoffs);
+        }),
+
+        Story.when(Thread.send(thread, "Corrupted oversized replay")),
+        Story.call(Provider.startTurn, { threadId: thread, text: /Corrupted oversized replay/ }),
+        Story.fail(
+          Provider.startTurn,
+          Provider.startError(
+            new EffectAcpErrors.AcpTransportError({
+              detail: "Antigravity sent a protocol line that is too large.",
+              cause: new Error("protocol line too large"),
+            }),
+          ),
+        ),
+        Story.turnStarts(thread, /Baseline[\s\S]*Corrupted oversized replay/),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.projection(thread, ({ contextHandoffs, providerThreads }) => {
+          assert.notEqual(providerThreads[0]?.nativeThreadRef?.nativeId, `native:codex:${thread}`);
+          assert.equal(contextHandoffs.at(-1)?.strategy, "full_thread_summary");
+        }),
       );
     },
   );

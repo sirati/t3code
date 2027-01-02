@@ -1137,12 +1137,22 @@ effectIt.effect("stops only a job's own process group", () =>
       { pid: 401, ppid: 400, pgid: 400 },
       { pid: 500, ppid: serverPid, pgid: 500 }, // terminal shell
       { pid: 600, ppid: 500, pgid: 600 }, // terminal job
+      {
+        pid: 700,
+        ppid: 1,
+        pgid: 700,
+        command: "/nix/store/abc/bin/t3-session-keeper serve /run/t3.sock -- /usr/bin/agy acp",
+      },
+      { pid: 710, ppid: 700, pgid: 710, command: "/usr/bin/agy acp" }, // keeper-hosted agent CLI
+      { pid: 711, ppid: 710, pgid: 710, command: "mayday-mcp-stdio" }, // child in keeper-hosted CLI's group
+      { pid: 720, ppid: 710, pgid: 720, command: "node server.js" }, // dev server in its own group
     ];
     const table = new Map(rows.map((row) => [row.pid, row]));
     expect(PortScanner.stoppableProcessGroup(table, 401, serverPid, launcherPid)).toBe(400);
     expect(PortScanner.stoppableProcessGroup(table, 600, serverPid, launcherPid)).toBe(600);
     expect(PortScanner.stoppableProcessGroup(table, 270, serverPid, launcherPid)).toBe(270);
-    for (const pid of [20, 150, 210, 250, 260, 500, 999]) {
+    expect(PortScanner.stoppableProcessGroup(table, 720, serverPid, launcherPid)).toBe(720);
+    for (const pid of [20, 150, 210, 250, 260, 500, 700, 710, 711, 999]) {
       expect(PortScanner.stoppableProcessGroup(table, pid, serverPid, launcherPid)).toBeNull();
     }
     // The tool shell is the command; its `npm run dev &` job only inherited the name.
@@ -1594,6 +1604,185 @@ effectIt.effect("finds a renamed macOS server that was reparented to launchd", (
     }),
   );
 });
+
+effectIt.effect.each(["linux", "darwin"] as const)(
+  "excludes t3-session-keeper-hosted agent CLIs and their MCP children while still detecting dev servers on %s",
+  (platform) => {
+    const thread = ThreadId.make("thread-keeper-agy");
+    const missing = FileSystem.makeNoop({});
+    const processes = new Map([
+      [
+        900,
+        {
+          parent: 1,
+          group: 900,
+          comm: "t3-session-keep",
+          argv: [
+            "/nix/store/abc-t3code-session-keeper/bin/t3-session-keeper",
+            "serve",
+            "/run/user/1000/t3-keeper.sock",
+            "--",
+            "/usr/bin/agy",
+            "acp",
+          ],
+          env: ["PATH=/usr/bin"],
+        },
+      ],
+      [
+        4300,
+        {
+          parent: 900,
+          group: 4300,
+          comm: "agy",
+          argv: ["/usr/bin/agy", "acp"],
+          env: [`${PortScanner.AGENT_THREAD_ENV}=${thread}`],
+        },
+      ],
+      [
+        4310,
+        {
+          parent: 4300,
+          group: 4300,
+          comm: "python3",
+          argv: ["python3", "same-group-mcp"],
+          env: [`${PortScanner.AGENT_THREAD_ENV}=${thread}`],
+        },
+      ],
+      [
+        4320,
+        {
+          parent: 4300,
+          group: 4320,
+          comm: "node",
+          argv: ["node", "own-group-mcp"],
+          env: [
+            `${PortScanner.AGENT_THREAD_ENV}=${thread}`,
+            `${PortScanner.AGENT_MCP_SERVER_ENV}=1`,
+          ],
+        },
+      ],
+      [
+        4400,
+        {
+          parent: 4300,
+          group: 4400,
+          comm: "bash",
+          argv: ["bash", "-c", "vite"],
+          env: [`${PortScanner.AGENT_THREAD_ENV}=${thread}`],
+        },
+      ],
+      [
+        4410,
+        {
+          parent: 4400,
+          group: 4400,
+          comm: "vite",
+          argv: ["node", "vite"],
+          env: [`${PortScanner.AGENT_THREAD_ENV}=${thread}`],
+        },
+      ],
+      [
+        4420,
+        {
+          parent: 4300,
+          group: 4420,
+          comm: "node",
+          argv: ["node", "server.js"],
+          env: [`${PortScanner.AGENT_THREAD_ENV}=${thread}`],
+        },
+      ],
+    ]);
+    const requestedRows = (
+      pids: string | undefined,
+      row: (pid: number, found: NonNullable<ReturnType<typeof processes.get>>) => string,
+    ) =>
+      (pids ?? "")
+        .split(",")
+        .map(Number)
+        .flatMap((pid) => {
+          const found = processes.get(pid);
+          return found === undefined ? [] : [row(pid, found)];
+        })
+        .join("\n");
+    let listeners = [4300, 4310, 4320];
+    const layer = layerScanner.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          FileSystem.layerNoop({
+            readFileString: (path) => {
+              const [, pid, file] = /^\/proc\/(\d+)\/(environ|stat|cmdline|comm)$/.exec(path) ?? [];
+              const found = processes.get(Number(pid));
+              if (found === undefined) return missing.readFileString(path);
+              if (file === "environ") return Effect.succeed(`${found.env.join("\0")}\0`);
+              if (file === "cmdline") return Effect.succeed(`${found.argv.join("\0")}\0`);
+              if (file === "comm") return Effect.succeed(`${found.comm}\n`);
+              return Effect.succeed(
+                `${pid} (${found.comm}) S ${found.parent} ${found.group} ${found.group} 0`,
+              );
+            },
+          }),
+          Layer.succeed(ProcessRunner.ProcessRunner, {
+            run: (input) => {
+              if (isLsofProbe(input)) {
+                return Effect.succeed(
+                  processOutput(
+                    listeners
+                      .map((pid) => `p${pid}\nc${processes.get(pid)!.comm}\nn127.0.0.1:${pid}\n`)
+                      .join(""),
+                  ),
+                );
+              }
+              const columns = input.args[input.args.indexOf("-o") + 1];
+              return Effect.succeed(
+                processOutput(
+                  requestedRows(input.args.at(-1), (pid, found) =>
+                    input.args.includes("-E")
+                      ? `${pid} ${found.parent} ${found.group} ${found.argv.join(" ")} ${found.env.join(" ")}`
+                      : columns === "pid=,command="
+                        ? `${pid} ${found.argv.join(" ")}`
+                        : columns === "pid=,ppid="
+                          ? `${pid} ${found.parent}`
+                          : `${pid} ${found.parent} ${found.group}`,
+                  ),
+                ),
+              );
+            },
+          }),
+          Layer.succeed(HostProcess.Platform, platform),
+          Layer.succeed(HostProcess.Environment, {}),
+          FetchHttpClient.layer.pipe(
+            Layer.provide(
+              Layer.succeed(FetchHttpClient.Fetch, () =>
+                Promise.reject(new Error("not an HTTP server")),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      scanner.trackAgent();
+      // Keeper-hosted agy + same-PGID MCP child + own-PGID T3CODE_MCP_SERVER=1 child must not pin idle eviction.
+      expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(false);
+      expect(yield* scanner.scan()).toEqual([]);
+
+      // Real dev server launched through a tool shell under keeper-hosted agy still pins and scans.
+      listeners = [4300, 4310, 4320, 4410];
+      expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(true);
+      expect(yield* scanner.scan()).toMatchObject([{ pid: 4410, agent: { threadId: thread } }]);
+
+      // Real dev server spawned directly in its own PGID by keeper-hosted agy still pins and scans.
+      listeners = [4300, 4420];
+      expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(true);
+      expect(yield* scanner.scan()).toMatchObject([{ pid: 4420, agent: { threadId: thread } }]);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(MacProcessEnvironment.NativeBinding, null),
+    );
+  },
+);
 
 effectIt.effect("an lsof that survives SIGKILL does not hold agent server checks", () => {
   // macOS `U` state: the killed child never reports exit, so the spawner's release never ends.

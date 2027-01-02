@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
   NodeId,
   RunId,
@@ -143,6 +144,45 @@ it("starts a subagent child with none of the parent's issues or linked threads",
   });
   assert.deepStrictEqual(child.issues ?? [], []);
   assert.strictEqual(child.linkedThreads, undefined);
+});
+
+it("clears parent limitRecovery and transient recovery metadata on subagent child threads", () => {
+  const parent: OrchestrationV2AppThread = {
+    ...makeParentThread(),
+    unsettledAt: snoozedAt,
+    lastSnoozeWakeAt: snoozedAt,
+    limitRecovery: {
+      requestId: CommandId.make("limit-arm:parent:run-175"),
+      runId: RunId.make("run:parent:ordinal:175"),
+      resetAt: "2026-12-23T14:56:29.000Z",
+      autoResume: true,
+      snooze: false,
+    },
+    rollbackRequestId: CommandId.make("rollback:parent"),
+    rollbackFailure: {
+      requestId: CommandId.make("rollback:parent"),
+      message: "Rewind failed",
+    },
+    movedSubagentBranches: ["feature/moved-child"],
+  };
+  const child = makeSubagentChildThread({
+    parentThread: parent,
+    childThreadId: ThreadId.make("thread:subagent-child-clean"),
+    parentNodeId: NodeId.make("node:delegated-task-clean"),
+    activeProviderThreadId: null,
+    providerInstanceId: parentProviderInstanceId,
+    modelSelection: parentModelSelection,
+    title: "Child",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  assert.strictEqual(child.limitRecovery, null);
+  assert.strictEqual(child.lastSnoozeWakeAt, null);
+  assert.strictEqual(child.unsettledAt, null);
+  assert.strictEqual(child.rollbackRequestId, undefined);
+  assert.strictEqual(child.rollbackFailure, null);
+  assert.strictEqual(child.movedSubagentBranches, undefined);
 });
 
 it("truncates long subagent titles at a grapheme boundary", () => {

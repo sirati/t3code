@@ -13,6 +13,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -20,6 +21,7 @@ import * as ServerConfig from "../config.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as LaunchedChild from "../process/launchedChild.ts";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
+import { SessionKeeper } from "../provider/SessionKeeper.ts";
 import * as McpGateway from "./McpGateway.ts";
 import { digest, lastingVariables, openCatalogRoute } from "./StdioCatalog.ts";
 import { type Connect, connectStdio, makeSharedStdioRoute, type StdioServer } from "./StdioMcp.ts";
@@ -37,6 +39,10 @@ export class CommandRelay extends Context.Service<
 
 const make = Effect.gen(function* () {
   const gateway = yield* McpGateway.McpGateway;
+  const sessionKeeperOpt = yield* Effect.serviceOption(SessionKeeper);
+  const keeperPath = Option.isSome(sessionKeeperOpt)
+    ? sessionKeeperOpt.value.keeperPath
+    : undefined;
   const agentScope = yield* AgentScope;
   const platform = yield* HostProcess.Platform;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -48,6 +54,7 @@ const make = Effect.gen(function* () {
     platform === "linux" ? LaunchedChild.makeLaunch(spawner) : LaunchedChild.spawnNative;
 
   const start = Effect.fn("CommandRelay.start")(function* (
+    routeId: string,
     session: McpProviderSessionConfig,
     { transport }: StdioServer,
     { agent, cwd }: McpCommandHost,
@@ -55,6 +62,39 @@ const make = Effect.gen(function* () {
     push: Parameters<Connect>[0],
   ) {
     const command = yield* resolveSpawnCommand(transport.command, transport.args, { env });
+    if (keeperPath !== undefined && platform !== "win32" && gateway.stdioSocketFor !== undefined) {
+      const socket = gateway.stdioSocketFor(routeId);
+      const serveArgs = ["serve", socket, "--", command.command, ...command.args];
+      const scoped = yield* agentScope.wrap({
+        command: keeperPath,
+        args: serveArgs,
+        name: "mcp-stdio",
+        env,
+        survivesRestart: true,
+        shared: true,
+      });
+      const child = launch(keeperPath, ["launch", socket, "--", scoped.command, ...scoped.args], {
+        cwd,
+        env,
+        detached: true,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      child.stderr?.resume();
+      child.once("spawn", () => {
+        const unregister =
+          child.pid && agentScope.processes?.register(child.pid, agent, session.threadId);
+        if (unregister) child.once("exit", unregister);
+      });
+      return connectStdio(child, push, {
+        socket,
+        unit: scoped.unit ?? null,
+        onExit: (detached) => {
+          if (!detached && scoped.unit !== undefined) {
+            runFork(agentScope.stop(scoped.unit, { stopDelay: "2 seconds" }).pipe(Effect.ignore));
+          }
+        },
+      });
+    }
     // Its own scope: an agent several threads share must not hold one thread's servers.
     const scoped =
       platform === "win32"
@@ -108,20 +148,20 @@ const make = Effect.gen(function* () {
           // The same for equal settings: agents take a new address for a new server, and some are
           // given their servers again every turn.
           const id = `~${digest([key, host.cwd, lastingVariables(env), name, transport])}`;
-          if (!routes.has(id)) {
-            const open = openCatalogRoute({
-              server,
-              session,
-              directory,
-              environment: env,
-              key,
-              connect: (push) =>
-                Effect.runPromiseWith(context)(start(session, server, host, env, push)),
-            });
-            routes.set(
-              id,
-              yield* makeSharedStdioRoute(server, open.pipe(Effect.provideContext(context))),
-            );
+          const open = openCatalogRoute({
+            server,
+            session,
+            directory,
+            environment: env,
+            key,
+            connect: (push) =>
+              Effect.runPromiseWith(context)(start(id, session, server, host, env, push)),
+          }).pipe(Effect.provideContext(context));
+          const existing = routes.get(id);
+          if (existing === undefined) {
+            routes.set(id, yield* makeSharedStdioRoute(server, open, { cwd: host.cwd }));
+          } else if (existing.shared) {
+            existing.rebindOpen(open, host.cwd);
           }
           return {
             name,

@@ -74,6 +74,7 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import { isCodexAudio } from "../../provider/CodexAudio.ts";
 import soundWire from "../../provider/testFixtures/codexSoundWire.json" with { type: "json" };
 import * as ModelManifest from "../../provider/ModelManifest.ts";
+import * as SessionKeeper from "../../provider/SessionKeeper.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
@@ -743,17 +744,20 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
   const serverConfig = options.attachmentsDir
     ? { ...baseServerConfig, attachmentsDir: options.attachmentsDir }
     : baseServerConfig;
+  let capturedActivity: Effect.Effect<SessionKeeper.SessionActivity | undefined> = Effect.undefined;
   const adapter = yield* CodexAdapter.makeCodexAdapter({
     instanceId: CODEX_DEFAULT_INSTANCE_ID,
     settings: DEFAULT_CODEX_SETTINGS,
     environment: {},
     clientFactory: {
-      open: () =>
-        Effect.succeed(
+      open: (openInput) => {
+        capturedActivity = openInput.activity ?? Effect.undefined;
+        return Effect.succeed(
           options.windowsShellThreads === undefined
             ? fake.client
             : { ...fake.client, windowsShellThreads: options.windowsShellThreads },
-        ),
+        );
+      },
     },
     ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
     ...(options.onUsageLimits === undefined ? {} : { onUsageLimits: options.onUsageLimits }),
@@ -807,6 +811,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     continuationSignal,
     commandStopWatchers,
     hasPendingBackgroundWork,
+    activity: () => capturedActivity,
     nativeThreadId: () =>
       thread?.currentProviderThread().nativeThreadRef?.nativeId ?? "fake-codex-thread-1",
   };
@@ -847,6 +852,1147 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         "the session manager must receive process death so it can retire the shared process",
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  const makeTestSessionKeeper = (
+    overrides: Partial<SessionKeeper.SessionKeeperShape>,
+  ): Layer.Layer<SessionKeeper.SessionKeeper> =>
+    Layer.succeed(SessionKeeper.SessionKeeper, {
+      keeperPath: undefined,
+      socketFor: () => "unused",
+      register: () => () => {},
+      takeReattach: () => undefined,
+      detachBusy: Effect.succeed(new Set<ThreadId>()),
+      keptThreadIds: () => new Set<ThreadId>(),
+      resumeKept: Effect.void,
+      holdReattached: () => Promise.resolve(),
+      whenReattached: () => undefined,
+      reattachedTurns: () => undefined,
+      isSessionAlive: () => Effect.succeed(true),
+      ...overrides,
+    });
+
+  it.effect.each(["provider", "restart", "legacy", "handover"] as const)(
+    "adopts both shared-process turns without submitting empty input: %s",
+    (source) =>
+      Effect.gen(function* () {
+        const held = new Map<
+          ProviderThreadId,
+          { nativeTurnIds: string[]; release: Effect.Effect<void> }
+        >();
+        const released: string[] = [];
+        const keeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          let threadStartIndex = 0;
+          const nativeIds = ["kept-first", "kept-second"];
+          const { harness, controller, activity } = yield* openCodexHarness({
+            scenario: `kept-shared-roots-${source}`,
+            ensureThread: false,
+            client: {
+              onRequest: (method, params, _ctrl, fallback) => {
+                if (method === "thread/start") {
+                  const id = nativeIds[threadStartIndex++]!;
+                  return Effect.succeed({
+                    thread: {
+                      id,
+                      preview: "",
+                      ephemeral: false,
+                      modelProvider: "openai",
+                      createdAt: 1,
+                      updatedAt: 1,
+                      status: { type: "idle" },
+                      path: null,
+                      cwd: "/repo",
+                      cliVersion: "0.104.0",
+                      source: "appServer",
+                      agentNickname: null,
+                      agentRole: null,
+                      gitInfo: null,
+                      name: null,
+                      turns: [],
+                    },
+                  });
+                }
+                if (method === "thread/read") {
+                  const threadId = (params as { readonly threadId: string }).threadId;
+                  const suffix = threadId.replace(/^kept-/, "");
+                  return Effect.succeed({
+                    thread: {
+                      id: threadId,
+                      preview: "",
+                      ephemeral: false,
+                      modelProvider: "openai",
+                      createdAt: 1,
+                      updatedAt: 1,
+                      status: { type: "active", activeFlags: [] },
+                      path: null,
+                      cwd: "/repo",
+                      cliVersion: "0.104.0",
+                      source: "appServer",
+                      agentNickname: null,
+                      agentRole: null,
+                      gitInfo: null,
+                      name: null,
+                      turns: [
+                        { id: `turn-${suffix}`, items: [], status: "inProgress", error: null },
+                      ],
+                    },
+                  });
+                }
+                return fallback();
+              },
+            },
+          });
+          const expected: Array<SessionKeeper.KeptConsumer> = [];
+          for (const name of ["first", "second"]) {
+            const threadId = ThreadId.make(`app-${name}`);
+            const thread = yield* harness.ensureThread({
+              threadId,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            });
+            const providerThread = thread.currentProviderThread();
+            const turnInput = {
+              appThread: thread.appThread,
+              threadId,
+              runId: RunId.make(`run-${name}`),
+              runOrdinal: 1,
+              nativeThreadHasTurns: false,
+              providerTurnOrdinal: 1,
+              attemptId: RunAttemptId.make(`adopt-${name}`),
+              rootNodeId: NodeId.make(`node-${name}`),
+              providerThread,
+              message: {
+                messageId: MessageId.make(`msg-${name}`),
+                text: "",
+                attachments: [],
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+              },
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            } satisfies ProviderAdapter.ProviderAdapterTurnInput;
+            held.set(providerThread.id, {
+              nativeTurnIds: source === "legacy" ? [] : [`turn-${name}`],
+              release: Effect.sync(() => {
+                released.push(name);
+              }),
+            });
+            yield* harness.session.startTurn({
+              ...turnInput,
+              ...(source === "restart"
+                ? { restartContinuationOfRunId: RunId.make(`old-${name}`) }
+                : source === "handover"
+                  ? { keptHandover: true as const }
+                  : {
+                      message: {
+                        ...turnInput.message,
+                        createdBy: "agent" as const,
+                        creationSource: "provider" as const,
+                      },
+                    }),
+            });
+            expected.push({
+              threadId,
+              providerThreadId: providerThread.id,
+              nativeTurnIds: [`turn-${name}`],
+              runId: turnInput.runId,
+              attemptId: turnInput.attemptId,
+              providerTurnId: ProviderTurnId.make(
+                `provider-turn:provider:codex:native-turn:turn-${name}`,
+              ),
+              providerTurnOrdinal: turnInput.providerTurnOrdinal,
+              codexTurn: {
+                nativeTurnId: `turn-${name}`,
+                agentMessages: [],
+                reasoningParts: [],
+                planItems: [],
+                itemPositions: [],
+              },
+            });
+          }
+          assert.deepEqual((yield* activity())?.consumers, expected);
+          assert.deepEqual(released, ["first", "second"]);
+          assert.isFalse(controller.requests().some((req) => req.method === "turn/start"));
+        }).pipe(Effect.provide(keeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "continues a streamed agent message and preserves item position across a kept handover",
+    () =>
+      Effect.gen(function* () {
+        const preRestartStartedAt = "2026-12-06T22:00:00.000Z";
+        const nativeTurnId = "turn-kept-stream";
+        const nativeItemId = "item-kept-msg";
+        const held = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: string[];
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const releaseGate = yield* Deferred.make<void>();
+        const keeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          const { harness, thread, controller, nativeThreadId } = yield* openCodexHarness({
+            scenario: "kept-handover-stream",
+          });
+          const providerThread = thread.currentProviderThread();
+          const threadId = harness.defaultThreadId;
+          const turnInput = {
+            appThread: thread.appThread,
+            threadId,
+            runId: RunId.make("run-kept-stream"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-kept-stream"),
+            rootNodeId: NodeId.make("node-kept-stream"),
+            providerThread,
+            message: {
+              messageId: MessageId.make("msg-kept-stream"),
+              text: "Original user message",
+              attachments: [],
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+            },
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          } satisfies ProviderAdapter.ProviderAdapterTurnInput;
+          held.set(providerThread.id, {
+            nativeTurnIds: [nativeTurnId],
+            release: Deferred.succeed(releaseGate, undefined).pipe(Effect.asVoid),
+            consumer: {
+              threadId,
+              providerThreadId: providerThread.id,
+              nativeTurnIds: [nativeTurnId],
+              codexTurn: {
+                nativeTurnId,
+                agentMessages: [{ itemId: nativeItemId, text: "- [PR 1A](t3-thread" }],
+                reasoningParts: [],
+                planItems: [],
+                itemPositions: [[nativeItemId, { ordinal: 7, startedAt: preRestartStartedAt }]],
+              },
+            },
+          });
+
+          yield* harness.session.startTurn({
+            ...turnInput,
+            keptHandover: true,
+          });
+          yield* Deferred.await(releaseGate);
+          yield* controller.emitNotification("item/agentMessage/delta", {
+            threadId: nativeThreadId(),
+            turnId: nativeTurnId,
+            itemId: nativeItemId,
+            delta: "144-4cd48a7a8e4d)",
+          });
+          yield* controller.completeTurn({
+            threadId: nativeThreadId(),
+            turnId: nativeTurnId,
+            status: "completed",
+          });
+          yield* harness.awaitEvent((event) => event.type === "turn.terminal");
+
+          const messages = assistantMessages(harness);
+          assert.isNotEmpty(messages);
+          assert.equal(messages.at(-1)?.message.text, "- [PR 1A](t3-thread144-4cd48a7a8e4d)");
+          const assistantTurnItems = harness
+            .eventsOf("turn_item.updated")
+            .filter((event) => event.turnItem.type === "assistant_message")
+            .map((event) => event.turnItem);
+          assert.isNotEmpty(assistantTurnItems);
+          assert.equal(assistantTurnItems.at(-1)?.ordinal, 7);
+          assert.equal(
+            DateTime.formatIso(assistantTurnItems.at(-1)!.startedAt!),
+            preRestartStartedAt,
+          );
+        }).pipe(Effect.provide(keeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "preserves active native subagents across smooth reload so buffered and live completions settle cleanly",
+    () =>
+      Effect.gen(function* () {
+        const rootTurnStarted = yield* Deferred.make<void>();
+        const server1 = yield* openCodexHarness({
+          scenario: "kept-subagents-p1-repro-s1",
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                // Already-completed subagent must not be serialized into kept codexSubagents.
+                yield* controller.emitItem({
+                  phase: "started",
+                  threadId,
+                  turnId,
+                  item: {
+                    type: "subAgentActivity",
+                    id: "sub-done-start",
+                    kind: "started",
+                    agentThreadId: "native-sub-done",
+                    agentPath: "/root/done",
+                  },
+                });
+                yield* controller.emitItem({
+                  phase: "completed",
+                  threadId,
+                  turnId,
+                  item: {
+                    type: "subAgentActivity",
+                    id: "sub-done-end",
+                    kind: "completed",
+                    agentThreadId: "native-sub-done",
+                    agentPath: "/root/done",
+                  },
+                });
+                // Two running subagents at smooth-reload detach time: one completes in the keeper
+                // buffer during detach, the second completes live after reattach.
+                yield* controller.emitItem({
+                  phase: "started",
+                  threadId,
+                  turnId,
+                  item: {
+                    type: "subAgentActivity",
+                    id: "sub-buffered-start",
+                    kind: "started",
+                    agentThreadId: "native-sub-buffered",
+                    agentPath: "/root/ar",
+                  },
+                });
+                yield* controller.emitItem({
+                  phase: "started",
+                  threadId,
+                  turnId,
+                  item: {
+                    type: "subAgentActivity",
+                    id: "sub-live-start",
+                    kind: "started",
+                    agentThreadId: "native-sub-live",
+                    agentPath: "/root/ar_latn",
+                  },
+                });
+                yield* Deferred.succeed(rootTurnStarted, undefined);
+              }),
+          },
+        });
+        yield* server1.thread.startTurn("Spawn workers");
+        yield* Deferred.await(rootTurnStarted);
+        yield* server1.harness.awaitEventOf(
+          "subagent.updated",
+          (e) => e.subagent.title === "/root/ar_latn" && e.subagent.status === "running",
+        );
+
+        const detachedActivity = yield* server1.activity();
+        assert.isDefined(detachedActivity);
+        assert.equal(detachedActivity?.continueRun, true);
+        const savedConsumer = detachedActivity?.consumers?.[0];
+        assert.isDefined(savedConsumer);
+        assert.deepEqual(
+          savedConsumer?.codexSubagents?.map((entry) => entry.nativeThreadId),
+          ["native-sub-buffered", "native-sub-live"],
+        );
+
+        const held = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: ReadonlyArray<string>;
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const releaseGate = yield* Deferred.make<void>();
+        const keeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const server2 = yield* openCodexHarness({
+            scenario: "kept-subagents-p1-repro-s2",
+          });
+          const providerThread = server2.thread.currentProviderThread();
+          const consumer: SessionKeeper.KeptConsumer = {
+            ...savedConsumer!,
+            threadId: server2.harness.defaultThreadId,
+            providerThreadId: providerThread.id,
+          };
+          held.set(providerThread.id, {
+            nativeTurnIds: consumer.nativeTurnIds,
+            consumer,
+            release: Deferred.succeed(releaseGate, undefined).pipe(Effect.asVoid),
+          });
+          const rootTurnId = consumer.nativeTurnIds[0]!;
+          yield* server2.harness.session.startTurn({
+            appThread: server2.thread.appThread,
+            threadId: server2.harness.defaultThreadId,
+            runId: RunId.make("run-p1-s2"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-p1-s2"),
+            rootNodeId: NodeId.make("node-p1-s2"),
+            providerThread,
+            message: AdapterHarness.turnMessage("Spawn workers"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            keptHandover: true,
+          });
+          yield* Deferred.await(releaseGate);
+
+          // Buffered completion arrives right after release, then live completion, then empty wait, then root turn/completed.
+          yield* server2.controller.emitItem({
+            phase: "completed",
+            threadId: server2.nativeThreadId(),
+            turnId: rootTurnId,
+            item: {
+              type: "subAgentActivity",
+              id: "sub-buffered-done",
+              kind: "completed",
+              agentThreadId: "native-sub-buffered",
+              agentPath: "/root/ar",
+            },
+          });
+          yield* server2.controller.emitItem({
+            phase: "completed",
+            threadId: server2.nativeThreadId(),
+            turnId: rootTurnId,
+            item: {
+              type: "subAgentActivity",
+              id: "sub-live-done",
+              kind: "completed",
+              agentThreadId: "native-sub-live",
+              agentPath: "/root/ar_latn",
+            },
+          });
+          yield* server2.controller.emitItem({
+            phase: "completed",
+            threadId: server2.nativeThreadId(),
+            turnId: rootTurnId,
+            item: {
+              type: "collabAgentToolCall",
+              id: "wait-call-empty",
+              tool: "wait",
+              status: "completed",
+              senderThreadId: server2.nativeThreadId(),
+              receiverThreadIds: [],
+              prompt: null,
+              model: null,
+              reasoningEffort: null,
+              agentsStates: {},
+            },
+          });
+          yield* server2.controller.completeTurn({
+            threadId: server2.nativeThreadId(),
+            turnId: rootTurnId,
+            status: "completed",
+          });
+          yield* server2.harness.awaitEventOf("turn.terminal");
+
+          const latestSubagentByTitle = new Map(
+            server2.harness.subagents().map((subagent) => [subagent.title, subagent.status]),
+          );
+          assert.equal(latestSubagentByTitle.get("/root/ar"), "completed");
+          assert.equal(latestSubagentByTitle.get("/root/ar_latn"), "completed");
+          const latestSubagentTurnItemByTitle = new Map(
+            server2.harness
+              .eventsOf("turn_item.updated")
+              .flatMap((event) =>
+                event.turnItem.type === "subagent"
+                  ? [[event.turnItem.title, event.turnItem.status] as const]
+                  : [],
+              ),
+          );
+          assert.equal(latestSubagentTurnItemByTitle.get("/root/ar"), "completed");
+          assert.equal(latestSubagentTurnItemByTitle.get("/root/ar_latn"), "completed");
+          assert.isFalse(yield* server2.hasPendingBackgroundWork);
+        }).pipe(Effect.provide(keeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "preserves mid-turn and nested grandchild subagents across two consecutive smooth reloads",
+    () =>
+      Effect.gen(function* () {
+        const treeReady = yield* Deferred.make<void>();
+        const server1 = yield* openCodexHarness({
+          scenario: "kept-nested-multi-reload-s1",
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                yield* controller.emitSubagentStarted({
+                  parentThreadId: threadId,
+                  parentTurnId: turnId,
+                  childThreadId: "native-child-1",
+                  childTurnId: "child-turn-1",
+                  agentPath: "/root/child",
+                });
+                yield* controller.emitNotification("item/agentMessage/delta", {
+                  threadId: "native-child-1",
+                  turnId: "child-turn-1",
+                  itemId: "child-msg-1",
+                  delta: "part-1-",
+                });
+                yield* controller.emitSubagentStarted({
+                  parentThreadId: "native-child-1",
+                  parentTurnId: "child-turn-1",
+                  childThreadId: "native-grandchild-1",
+                  childTurnId: "grandchild-turn-1",
+                  agentPath: "/root/child/grandchild",
+                });
+                yield* Deferred.succeed(treeReady, undefined);
+              }),
+          },
+        });
+        yield* server1.thread.startTurn("Run nested subagents");
+        yield* Deferred.await(treeReady);
+        yield* server1.harness.awaitEventOf(
+          "provider_turn.updated",
+          (e) => e.providerTurn.nativeTurnRef?.nativeId === "grandchild-turn-1",
+        );
+
+        const activity1 = yield* server1.activity();
+        const consumer1 = activity1?.consumers?.[0];
+        assert.isDefined(consumer1);
+        assert.deepEqual(
+          consumer1?.codexSubagents?.map((entry) => [
+            entry.nativeThreadId,
+            entry.parentNativeThreadId,
+            entry.activeTurn?.turn.nativeTurnId,
+          ]),
+          [
+            ["native-child-1", null, "child-turn-1"],
+            ["native-grandchild-1", "native-child-1", "grandchild-turn-1"],
+          ],
+        );
+        assert.deepEqual(consumer1?.codexSubagents?.[0]?.activeTurn?.turn.agentMessages, [
+          { itemId: "child-msg-1", text: "part-1-" },
+        ]);
+
+        // Reload #1 -> Server 2 restores and immediately detaches again for Reload #2.
+        const held2 = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: ReadonlyArray<string>;
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const keeper2 = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held2.get(id);
+            held2.delete(id);
+            return value;
+          },
+        });
+        const consumer2 = yield* Effect.gen(function* () {
+          const server2 = yield* openCodexHarness({
+            scenario: "kept-nested-multi-reload-s2",
+          });
+          const providerThread = server2.thread.currentProviderThread();
+          const adapted: SessionKeeper.KeptConsumer = {
+            ...consumer1!,
+            threadId: server2.harness.defaultThreadId,
+            providerThreadId: providerThread.id,
+          };
+          held2.set(providerThread.id, {
+            nativeTurnIds: adapted.nativeTurnIds,
+            consumer: adapted,
+            release: Effect.void,
+          });
+          yield* server2.harness.session.startTurn({
+            appThread: server2.thread.appThread,
+            threadId: server2.harness.defaultThreadId,
+            runId: RunId.make("run-nested-s2"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-nested-s2"),
+            rootNodeId: NodeId.make("node-nested-s2"),
+            providerThread,
+            message: AdapterHarness.turnMessage("Run nested subagents"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            keptHandover: true,
+          });
+          const activity2 = yield* server2.activity();
+          return activity2?.consumers?.[0];
+        }).pipe(Effect.provide(keeper2));
+
+        assert.isDefined(consumer2);
+        assert.deepEqual(
+          consumer2?.codexSubagents?.map((entry) => [
+            entry.nativeThreadId,
+            entry.parentNativeThreadId,
+            entry.activeTurn?.turn.nativeTurnId,
+          ]),
+          [
+            ["native-child-1", null, "child-turn-1"],
+            ["native-grandchild-1", "native-child-1", "grandchild-turn-1"],
+          ],
+        );
+        assert.deepEqual(consumer2?.codexSubagents?.[0]?.activeTurn?.turn.agentMessages, [
+          { itemId: "child-msg-1", text: "part-1-" },
+        ]);
+
+        // Reload #2 -> Server 3 finishes streamed child delta and completes grandchild, child, and root.
+        const held3 = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: ReadonlyArray<string>;
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const keeper3 = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held3.get(id);
+            held3.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          const server3 = yield* openCodexHarness({
+            scenario: "kept-nested-multi-reload-s3",
+          });
+          const providerThread = server3.thread.currentProviderThread();
+          const adapted: SessionKeeper.KeptConsumer = {
+            ...consumer2!,
+            threadId: server3.harness.defaultThreadId,
+            providerThreadId: providerThread.id,
+          };
+          const rootTurnId = adapted.nativeTurnIds[0]!;
+          held3.set(providerThread.id, {
+            nativeTurnIds: adapted.nativeTurnIds,
+            consumer: adapted,
+            release: Effect.void,
+          });
+          yield* server3.harness.session.startTurn({
+            appThread: server3.thread.appThread,
+            threadId: server3.harness.defaultThreadId,
+            runId: RunId.make("run-nested-s3"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-nested-s3"),
+            rootNodeId: NodeId.make("node-nested-s3"),
+            providerThread,
+            message: AdapterHarness.turnMessage("Run nested subagents"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            keptHandover: true,
+          });
+          yield* server3.controller.emitNotification("item/agentMessage/delta", {
+            threadId: "native-child-1",
+            turnId: "child-turn-1",
+            itemId: "child-msg-1",
+            delta: "part-2",
+          });
+          yield* server3.controller.completeTurn({
+            threadId: "native-grandchild-1",
+            turnId: "grandchild-turn-1",
+            status: "completed",
+          });
+          yield* server3.controller.completeTurn({
+            threadId: "native-child-1",
+            turnId: "child-turn-1",
+            status: "completed",
+          });
+          yield* server3.controller.completeTurn({
+            threadId: server3.nativeThreadId(),
+            turnId: rootTurnId,
+            status: "completed",
+          });
+          yield* server3.harness.awaitEventOf("turn.terminal");
+
+          const childMessage = server3.harness
+            .eventsOf("message.updated")
+            .find((e) => e.message.text === "part-1-part-2");
+          assert.isDefined(childMessage);
+          const subagentStatuses = new Map(
+            server3.harness.subagents().map((subagent) => [subagent.title, subagent.status]),
+          );
+          assert.equal(subagentStatuses.get("/root/child"), "completed");
+          assert.equal(subagentStatuses.get("/root/child/grandchild"), "completed");
+          assert.isFalse(yield* server3.hasPendingBackgroundWork);
+        }).pipe(Effect.provide(keeper3));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "preserves detached outliving subagents on an idle root turn across smooth reload and delivers continuation wake",
+    () =>
+      Effect.gen(function* () {
+        const server1 = yield* openCodexHarness({
+          scenario: "kept-detached-idle-subagent-s1",
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                yield* controller.emitSubagentStarted({
+                  parentThreadId: threadId,
+                  parentTurnId: turnId,
+                  childThreadId: "native-detached-child",
+                  childTurnId: "detached-child-turn",
+                  agentPath: "/root/detached",
+                });
+                yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+              }),
+          },
+        });
+        yield* server1.thread.turn("Start background worker and return");
+        assert.isTrue(yield* server1.hasPendingBackgroundWork);
+
+        const detachedActivity = yield* server1.activity();
+        assert.isDefined(detachedActivity);
+        assert.equal(detachedActivity?.busy, true);
+        assert.equal(detachedActivity?.continueRun, false);
+        const idleConsumer = detachedActivity?.consumers?.[0];
+        assert.isDefined(idleConsumer);
+        assert.equal(idleConsumer?.continueRun, false);
+        assert.lengthOf(idleConsumer?.codexSubagents ?? [], 1);
+        assert.isDefined(idleConsumer?.codexSubagents?.[0]?.parentTurn);
+        assert.equal(
+          idleConsumer?.codexSubagents?.[0]?.activeTurn?.turn.nativeTurnId,
+          "detached-child-turn",
+        );
+
+        const releaseGate = yield* Deferred.make<void>();
+        const idleMap = new Map<
+          ProviderThreadId,
+          { consumer: SessionKeeper.KeptConsumer; release: Effect.Effect<void> }
+        >();
+        const keeper = makeTestSessionKeeper({
+          reattachedIdleConsumer: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = idleMap.get(id);
+            idleMap.delete(id);
+            return value;
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const server2 = yield* openCodexHarness({
+            scenario: "kept-detached-idle-subagent-s2",
+          });
+          const providerThread = server2.thread.currentProviderThread();
+          idleMap.set(providerThread.id, {
+            consumer: {
+              ...idleConsumer!,
+              threadId: server2.harness.defaultThreadId,
+              providerThreadId: providerThread.id,
+            },
+            release: Deferred.succeed(releaseGate, undefined).pipe(Effect.asVoid),
+          });
+          yield* server2.harness.session.resumeThread({
+            providerThread,
+            threadId: server2.harness.defaultThreadId,
+            appThread: server2.thread.appThread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* Deferred.await(releaseGate);
+          assert.isTrue(yield* server2.hasPendingBackgroundWork);
+
+          yield* server2.controller.emitAgentText({
+            threadId: "native-detached-child",
+            turnId: "detached-child-turn",
+            text: "DETACHED_RESULT",
+          });
+          yield* server2.controller.completeTurn({
+            threadId: "native-detached-child",
+            turnId: "detached-child-turn",
+            status: "completed",
+          });
+          const wake = yield* Queue.take(server2.continuationSignal);
+          assert.equal(wake.threadId, server2.harness.defaultThreadId);
+          assert.equal(wake.providerThreadId, providerThread.id);
+          const completedEvent = yield* server2.harness.awaitEventOf(
+            "subagent.updated",
+            (e) => e.subagent.status === "completed",
+          );
+          assert.equal(completedEvent.subagent.result, "DETACHED_RESULT");
+          assert.isFalse(yield* server2.hasPendingBackgroundWork);
+        }).pipe(Effect.provide(keeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "reconciles lost subagent completion via thread/read while leaving still-running subagents active, and recovers pre-upgrade open subagents",
+    () =>
+      Effect.gen(function* () {
+        const spawned = yield* Deferred.make<void>();
+        const server1 = yield* openCodexHarness({
+          scenario: "kept-reconcile-s1",
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                yield* controller.emitSubagentStarted({
+                  parentThreadId: threadId,
+                  parentTurnId: turnId,
+                  childThreadId: "native-sub-lost",
+                  childTurnId: "lost-turn",
+                  agentPath: "/root/lost",
+                });
+                yield* controller.emitSubagentStarted({
+                  parentThreadId: threadId,
+                  parentTurnId: turnId,
+                  childThreadId: "native-sub-still-running",
+                  childTurnId: "still-running-turn",
+                  agentPath: "/root/still-running",
+                });
+                yield* Deferred.succeed(spawned, undefined);
+              }),
+          },
+        });
+        yield* server1.thread.startTurn("Spawn two workers");
+        yield* Deferred.await(spawned);
+        yield* server1.harness.awaitEventOf(
+          "provider_turn.updated",
+          (e) => e.providerTurn.nativeTurnRef?.nativeId === "still-running-turn",
+        );
+
+        const savedConsumer = (yield* server1.activity())?.consumers?.[0];
+        assert.isDefined(savedConsumer);
+        const lostSnapshot = savedConsumer!.codexSubagents!.find(
+          (entry) => entry.nativeThreadId === "native-sub-lost",
+        )!;
+        const stillRunningSnapshot = savedConsumer!.codexSubagents!.find(
+          (entry) => entry.nativeThreadId === "native-sub-still-running",
+        )!;
+
+        // Part A: Reconcile lost completion via thread/read while keeping inProgress child running.
+        const held = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: ReadonlyArray<string>;
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const keeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          const readRunning = yield* Deferred.make<void>();
+          const server2 = yield* openCodexHarness({
+            scenario: "kept-reconcile-s2",
+            client: {
+              onRequest: (method, params, _ctrl, fallback) => {
+                if (method === "thread/read") {
+                  const threadId = (params as { readonly threadId: string }).threadId;
+                  if (threadId === "native-sub-lost") {
+                    return Effect.succeed({
+                      thread: {
+                        id: "native-sub-lost",
+                        status: { type: "idle" },
+                        turns: [
+                          {
+                            id: "lost-turn",
+                            status: "completed",
+                            completedAt: 1_782_622_500,
+                            items: [
+                              {
+                                type: "agentMessage",
+                                id: "msg-lost",
+                                phase: "final_answer",
+                                text: "RECONCILED_RESULT",
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                    });
+                  }
+                  if (threadId === "native-sub-still-running") {
+                    return Deferred.succeed(readRunning, undefined).pipe(
+                      Effect.as({
+                        thread: {
+                          id: "native-sub-still-running",
+                          status: { type: "active", activeFlags: [] },
+                          turns: [
+                            {
+                              id: "still-running-turn",
+                              status: "inProgress",
+                              items: [],
+                            },
+                          ],
+                        },
+                      }),
+                    );
+                  }
+                }
+                return fallback();
+              },
+            },
+          });
+          const providerThread = server2.thread.currentProviderThread();
+          const consumer: SessionKeeper.KeptConsumer = {
+            ...savedConsumer!,
+            threadId: server2.harness.defaultThreadId,
+            providerThreadId: providerThread.id,
+          };
+          held.set(providerThread.id, {
+            nativeTurnIds: consumer.nativeTurnIds,
+            consumer,
+            release: Effect.void,
+          });
+          yield* server2.harness.session.startTurn({
+            appThread: server2.thread.appThread,
+            threadId: server2.harness.defaultThreadId,
+            runId: RunId.make("run-reconcile-s2"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-reconcile-s2"),
+            rootNodeId: NodeId.make("node-reconcile-s2"),
+            providerThread,
+            message: AdapterHarness.turnMessage("Spawn two workers"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            keptHandover: true,
+          });
+          const settledEvent = yield* server2.harness.awaitEventOf(
+            "subagent.updated",
+            (e) =>
+              e.subagent.id === lostSnapshot.subagentNodeId && e.subagent.status === "completed",
+          );
+          yield* Deferred.await(readRunning);
+          assert.equal(settledEvent.subagent.result, "RECONCILED_RESULT");
+          assert.isFalse(
+            server2.harness
+              .subagents()
+              .some(
+                (subagent) =>
+                  subagent.id === stillRunningSnapshot.subagentNodeId &&
+                  subagent.status !== "running",
+              ),
+          );
+          assert.isTrue(yield* server2.hasPendingBackgroundWork);
+        }).pipe(Effect.provide(keeper));
+
+        // Part B: Pre-upgrade kept record without codexSubagents recovers from keptOpenSubagents.
+        const preUpgradeHeld = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: ReadonlyArray<string>;
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const preUpgradeKeeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = preUpgradeHeld.get(id);
+            preUpgradeHeld.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          const server3 = yield* openCodexHarness({
+            scenario: "kept-pre-upgrade-s3",
+            client: {
+              onRequest: (method, params, _ctrl, fallback) => {
+                if (
+                  method === "thread/read" &&
+                  (params as { readonly threadId: string }).threadId === "native-sub-lost"
+                ) {
+                  return Effect.succeed({
+                    thread: {
+                      id: "native-sub-lost",
+                      status: { type: "idle" },
+                      turns: [
+                        {
+                          id: "lost-turn",
+                          status: "completed",
+                          completedAt: 1_782_622_510,
+                          items: [
+                            {
+                              type: "agentMessage",
+                              id: "msg-pre-upgrade",
+                              phase: "final_answer",
+                              text: "PRE_UPGRADE_RECOVERED",
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  });
+                }
+                return fallback();
+              },
+            },
+          });
+          const providerThread = server3.thread.currentProviderThread();
+          const preUpgradeConsumer: SessionKeeper.KeptConsumer = {
+            threadId: server3.harness.defaultThreadId,
+            providerThreadId: providerThread.id,
+            nativeTurnIds: savedConsumer!.nativeTurnIds,
+          };
+          preUpgradeHeld.set(providerThread.id, {
+            nativeTurnIds: preUpgradeConsumer.nativeTurnIds,
+            consumer: preUpgradeConsumer,
+            release: Effect.void,
+          });
+          yield* server3.harness.session.startTurn({
+            appThread: server3.thread.appThread,
+            threadId: server3.harness.defaultThreadId,
+            runId: RunId.make("run-pre-upgrade-s3"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-pre-upgrade-s3"),
+            rootNodeId: NodeId.make("node-pre-upgrade-s3"),
+            providerThread,
+            message: AdapterHarness.turnMessage("Pre-upgrade handover"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            keptHandover: true,
+            keptOpenSubagents: [
+              {
+                subagent: lostSnapshot.task,
+                turnItem: {
+                  id: lostSnapshot.turnItemId,
+                  threadId: lostSnapshot.task.threadId,
+                  runId: lostSnapshot.task.runId,
+                  nodeId: lostSnapshot.task.id,
+                  providerThreadId: lostSnapshot.task.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: lostSnapshot.task.nativeTaskRef,
+                  parentItemId: null,
+                  ordinal: lostSnapshot.turnItemOrdinal,
+                  status: "running",
+                  title: lostSnapshot.task.title,
+                  startedAt: lostSnapshot.task.startedAt,
+                  completedAt: null,
+                  updatedAt: lostSnapshot.task.updatedAt,
+                  type: "subagent",
+                  subagentId: lostSnapshot.task.id,
+                  origin: lostSnapshot.task.origin,
+                  driver: lostSnapshot.task.driver,
+                  providerInstanceId: lostSnapshot.task.providerInstanceId,
+                  childThreadId: lostSnapshot.task.childThreadId,
+                  prompt: lostSnapshot.task.prompt,
+                  result: null,
+                },
+                childThread: lostSnapshot.childThread,
+                childProviderThread: lostSnapshot.providerThread,
+                childRootNodeId: lostSnapshot.childRootNodeId,
+              },
+            ],
+          });
+          const recovered = yield* server3.harness.awaitEventOf(
+            "subagent.updated",
+            (e) =>
+              e.subagent.id === lostSnapshot.subagentNodeId && e.subagent.status === "completed",
+          );
+          assert.equal(recovered.subagent.result, "PRE_UPGRADE_RECOVERED");
+          assert.isFalse(yield* server3.hasPendingBackgroundWork);
+        }).pipe(Effect.provide(preUpgradeKeeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "omits idle completed threads from sessionActivity.consumers while preserving them in mcpThreadIds",
+    () =>
+      Effect.gen(function* () {
+        let threadStartIndex = 0;
+        const nativeIds = ["codex-idle-done", "codex-active-running"];
+        const activeTurnStarted = yield* Deferred.make<void>();
+        const { harness, activity } = yield* openCodexHarness({
+          scenario: "session-activity-omit-idle-completed",
+          ensureThread: false,
+          client: {
+            onTurnStart: (ctx) =>
+              ctx.threadId === "codex-idle-done"
+                ? ctx.controller.completeTurn({
+                    threadId: ctx.threadId,
+                    turnId: ctx.turnId,
+                    status: "completed",
+                  })
+                : Deferred.succeed(activeTurnStarted, undefined).pipe(Effect.asVoid),
+            onRequest: (method, _params, _ctrl, fallback) => {
+              if (method === "thread/start") {
+                const id = nativeIds[threadStartIndex++]!;
+                return Effect.succeed({
+                  thread: {
+                    id,
+                    preview: "",
+                    ephemeral: false,
+                    modelProvider: "openai",
+                    createdAt: 1,
+                    updatedAt: 1,
+                    status: { type: "idle" },
+                    path: null,
+                    cwd: "/repo",
+                    cliVersion: "0.104.0",
+                    source: "appServer",
+                    agentNickname: null,
+                    agentRole: null,
+                    gitInfo: null,
+                    name: null,
+                    turns: [],
+                  },
+                });
+              }
+              return fallback();
+            },
+          },
+        });
+
+        const idleThreadId = ThreadId.make("app-codex-idle-done");
+        const idleThread = yield* harness.ensureThread({
+          threadId: idleThreadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        yield* idleThread.turn("Quick completed turn");
+
+        const activeThreadId = ThreadId.make("app-codex-active-running");
+        const activeThread = yield* harness.ensureThread({
+          threadId: activeThreadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        yield* activeThread.startTurn("Long running turn");
+        yield* Deferred.await(activeTurnStarted);
+
+        const snapshot = yield* activity();
+        assert.isDefined(snapshot);
+        assert.equal(snapshot?.continueRun, true);
+        assert.deepEqual(
+          snapshot?.consumers?.map((consumer) => consumer.threadId),
+          [activeThreadId],
+        );
+        assert.isTrue(snapshot?.mcpThreadIds?.includes(activeThreadId));
+        assert.isTrue(snapshot?.mcpThreadIds?.includes(idleThreadId));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>

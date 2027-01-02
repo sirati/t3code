@@ -42,6 +42,7 @@ import * as ServerConfig from "../../config.ts";
 import { isProcessAlive } from "../../serverRuntimeState.ts";
 import type * as PortScanner from "../../preview/PortScanner.ts";
 import type * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import type { SessionActivity } from "../../provider/SessionKeeper.ts";
 
 export const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
 /** The query exited before the turn attached, so the prompt was never offered. */
@@ -188,6 +189,8 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
+  /** What the session is doing, so a busy one can outlive a server restart. */
+  readonly activity?: Effect.Effect<SessionActivity | undefined>;
 }
 
 export interface ClaudeAgentSdkQuerySession {

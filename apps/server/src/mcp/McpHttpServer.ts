@@ -76,9 +76,11 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema, linkOnlyParameters } from "./advertisedJsonSchema.ts";
+import { makeKeptSessionMcpRebinder } from "./KeptSessionMcpRebind.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import { CAPTAIN_TOOL_REFUSAL, CAPTAIN_TOOLS } from "./captainTools.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpRequestDrain from "./McpRequestDrain.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -267,6 +269,7 @@ const normalizeMcpHttpResponse = (
 
 // The first protocol is the fallback for clients that offer an unknown version.
 const mcpProtocols = [McpProtocol.v2025_06_18, McpProtocol.v2026_07_28] as const;
+const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 /**
  * Effect answers 400 to a notification a sessionless protocol does not define, because it requires
@@ -591,6 +594,11 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
+  const keptSessionRebinder = makeKeptSessionMcpRebinder(packageJson.version);
+  const requestDrain = Option.getOrUndefined(
+    yield* Effect.serviceOption(McpRequestDrain.McpRequestDrain),
+  );
+
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -602,46 +610,68 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     const requestScope = yield* Effect.scope;
     const pending = new Set<McpSchema.RequestId>();
-    return yield* httpEffect.pipe(
-      Effect.provideService(McpInvocationContext.McpInvocationContext, {
-        ...admitted,
-        afterResponseSent: (work) =>
-          Effect.withFiber((fiber) => {
-            const id = Context.getOrUndefined(
-              fiber.context,
-              McpSchema.McpRequestContext,
-            )?.requestId;
-            if (id === undefined) return Effect.void;
-            pending.add(id);
-            return Scope.addFinalizerExit(requestScope, (exit) => {
-              if (exit._tag === "Failure" || pending.has(id)) return Effect.void;
-              const response = NodeHttpServerRequest.toServerResponse(request);
-              if (response.statusCode !== 200 || !response.writableEnded) {
-                return Effect.void;
-              }
-              // Node can still be flushing a small response when the HTTP request scope closes.
-              if (response.writableFinished) return work;
-              if (response.destroyed) return Effect.void;
-              return Effect.callback<void>((resume) => {
-                response.once("finish", () => resume(work));
-                response.once("close", () => resume(Effect.void));
-              });
+    const invocationContext: McpInvocationContext.McpInvocationScope = {
+      ...admitted,
+      afterResponseSent: (work) =>
+        Effect.withFiber((fiber) => {
+          const id = Context.getOrUndefined(fiber.context, McpSchema.McpRequestContext)?.requestId;
+          if (id === undefined) return Effect.void;
+          pending.add(id);
+          return Scope.addFinalizerExit(requestScope, (exit) => {
+            if (exit._tag === "Failure" || pending.has(id)) return Effect.void;
+            const response = NodeHttpServerRequest.toServerResponse(request);
+            if (response.statusCode !== 200 || !response.writableEnded) {
+              return Effect.void;
+            }
+            // Node can still be flushing a small response when the HTTP request scope closes.
+            if (response.writableFinished) return work;
+            if (response.destroyed) return Effect.void;
+            return Effect.callback<void>((resume) => {
+              response.once("finish", () => resume(work));
+              response.once("close", () => resume(Effect.void));
             });
-          }),
-      }),
-      Effect.map((response) => trackToolReplies(response, pending)),
-      Effect.map(normalizeMcpHttpResponse),
-      Effect.map((response) => endWithSession(response, request, admitted.client)),
-      Effect.map((response) =>
-        linkExpiresAt === undefined
-          ? response
-          : HttpServerResponse.setHeader(
-              response,
-              McpInvocationContext.LINK_EXPIRES_AT_HEADER,
-              DateTime.formatIso(linkExpiresAt),
-            ),
-      ),
-    );
+          });
+        }),
+    };
+    const finalizeResponse = (response: HttpServerResponse.HttpServerResponse) => {
+      const normalized = endWithSession(
+        normalizeMcpHttpResponse(trackToolReplies(response, pending)),
+        request,
+        admitted.client,
+      );
+      return linkExpiresAt === undefined
+        ? normalized
+        : HttpServerResponse.setHeader(
+            normalized,
+            McpInvocationContext.LINK_EXPIRES_AT_HEADER,
+            DateTime.formatIso(linkExpiresAt),
+          );
+    };
+    const runEffectWithRequest = (targetRequest: HttpServerRequest.HttpServerRequest) =>
+      httpEffect.pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, invocationContext),
+        targetRequest === request
+          ? (effect) => effect
+          : Effect.provideService(HttpServerRequest.HttpServerRequest, targetRequest),
+      );
+    const executeRequest = Effect.gen(function* () {
+      const rebound = yield* keptSessionRebinder.handle({
+        request,
+        admitted: invocationContext,
+        httpEffect,
+        runEffectWithRequest,
+        finalizeResponse,
+      });
+      if (rebound !== undefined) return rebound;
+      return finalizeResponse(yield* runEffectWithRequest(request));
+    });
+    const shouldTrackDrain =
+      requestDrain !== undefined &&
+      request.method !== "GET" &&
+      request.headers["mcp-method"] !== "events/stream";
+    return shouldTrackDrain
+      ? yield* requestDrain.trackResponse(executeRequest)
+      : yield* executeRequest;
   }) satisfies McpAuthMiddleware;
 }).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
 
@@ -660,7 +690,6 @@ const MAX_SNAPSHOT_LOG_TEXT_CHARS = 500;
 const RESERVED_SNAPSHOT_FAILURES = 5;
 const MAX_SNAPSHOT_IDENTIFIER_CHARS = 2_048;
 
-const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const utf8Length = (text: string) => Buffer.byteLength(text, "utf8");
 const cutText = (text: string, max: number) =>
   text.length <= max ? text : `${graphemePrefix(text, max)}…`;

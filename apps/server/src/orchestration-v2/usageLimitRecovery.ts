@@ -186,6 +186,7 @@ export function explicitLimitResume(
   let { runId, resetAt, requestId } = recovery;
   for (let refusals = 0; refusals <= REFUSED_CONTINUATION_BACKOFF_MINUTES.length; refusals++) {
     if (explicitlyRequested({ requestId })) return true;
+    if (resetAt === null) return false;
     const run = runs.find((candidate) => candidate.id === runId);
     const sourceRunId = run?.usageLimitContinuationOfRunId;
     if (!run || !sourceRunId || !isRefusedContinuationRetry(run, resetAt)) return false;
@@ -201,37 +202,55 @@ export function explicitLimitResume(
   return false;
 }
 
+export function recoveryMatchesLatestRun(
+  thread: Pick<
+    ProjectionStore.ProjectionLimitRecoveryCandidate,
+    "latestRunId" | "usageLimitResetAt" | "proxyRecoveryId" | "limitRecovery"
+  >,
+): boolean {
+  const recovery = thread.limitRecovery;
+  if (!thread.latestRunId || recovery?.runId !== thread.latestRunId) return false;
+  if ((recovery.proxyRecoveryId ?? null) !== (thread.proxyRecoveryId ?? null)) return false;
+  if (recovery.source === "cliproxy") return true;
+  return recovery.resetAt === (thread.usageLimitResetAt ?? null);
+}
+
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   autoResume: boolean,
   nowMs: number,
   snooze = false,
+  proxyAvailable = false,
   refilled = false,
 ): OrchestrationV2Command | null {
   if (
     thread.status !== "failed" ||
     thread.lastErrorClass !== "usage_limit" ||
     !thread.latestRunId ||
-    !thread.usageLimitResetAt ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
     thread.pendingRuntimeRequest !== null
   )
     return null;
-  const resetMs = Date.parse(thread.usageLimitResetAt);
-  // An already-expired window reported with a fresh failure cannot start a retry loop.
-  if (
-    !Number.isFinite(resetMs) ||
-    resetMs <=
-      DateTime.toEpochMillis(
-        thread.latestRunCompletedAt ?? thread.latestRunRequestedAt ?? thread.updatedAt,
-      )
-  )
-    return null;
-  const identity = `${resumeIdentity(thread.id, thread.latestRunId)}${resetMs}`;
   const recovery = thread.limitRecovery;
-  if (recovery?.runId !== thread.latestRunId || recovery.resetAt !== thread.usageLimitResetAt) {
-    if (nowMs - resetMs > MAX_OVERDUE_ARM_MS) return null;
+  const matchedRecovery = recoveryMatchesLatestRun(thread) ? recovery : null;
+  const resetAt =
+    matchedRecovery?.source === "cliproxy"
+      ? matchedRecovery.resetAt
+      : (thread.usageLimitResetAt ?? null);
+  const proxyManaged = Boolean(thread.proxyRecoveryId || matchedRecovery?.source === "cliproxy");
+  if (!resetAt && !proxyManaged) return null;
+  const reportedResetMs = resetAt === null ? Number.POSITIVE_INFINITY : Date.parse(resetAt);
+  const completedMs = DateTime.toEpochMillis(
+    thread.latestRunCompletedAt ?? thread.latestRunRequestedAt ?? thread.updatedAt,
+  );
+  const resetMs =
+    proxyManaged && reportedResetMs <= completedMs ? Number.POSITIVE_INFINITY : reportedResetMs;
+  // An already-expired window reported with a fresh failure cannot start a retry loop.
+  if (!proxyManaged && (!Number.isFinite(resetMs) || resetMs <= completedMs)) return null;
+  const identity = `${thread.id}:${thread.latestRunId}:${thread.proxyRecoveryId ?? resetMs}`;
+  if (!matchedRecovery) {
+    if (!thread.proxyRecoveryId && nowMs - resetMs > MAX_OVERDUE_ARM_MS) return null;
     // A per-thread resume of the run a refused continuation retries still applies.
     const resumes =
       (autoResume && !thread.lineage.workflowStep) ||
@@ -243,40 +262,63 @@ export function limitRecoveryCommand(
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
-        resetAt: thread.usageLimitResetAt,
+        resetAt,
         autoResume: resumes,
-        snooze: snooze && resetMs > nowMs,
+        snooze: snooze && Number.isFinite(resetMs) && resetMs > nowMs,
+        ...(thread.proxyRecoveryId ? { proxyRecoveryId: thread.proxyRecoveryId } : {}),
       },
     };
   }
-  if (recovery.autoResume && recovery.explicitResume === undefined && thread.lineage.workflowStep) {
+  if (
+    matchedRecovery.autoResume &&
+    matchedRecovery.explicitResume === undefined &&
+    thread.lineage.workflowStep
+  ) {
     // Older servers armed workflow steps too. Arming again keeps only a resume the user chose.
     return {
       type: "thread.metadata.update",
       commandId: CommandId.make(`${LIMIT_RECOVERY_ARM_ID_PREFIX}${identity}`),
       threadId: thread.id,
-      limitRecovery: { runId: recovery.runId, resetAt: recovery.resetAt, autoResume: true },
+      limitRecovery: {
+        runId: matchedRecovery.runId,
+        resetAt: matchedRecovery.resetAt,
+        autoResume: true,
+        ...(matchedRecovery.proxyRecoveryId
+          ? { proxyRecoveryId: matchedRecovery.proxyRecoveryId }
+          : {}),
+        ...(matchedRecovery.source ? { source: matchedRecovery.source } : {}),
+      },
     };
   }
-  if (
-    !recovery.autoResume ||
-    (!refilled && resetMs > nowMs) ||
-    (!(refilled && recovery.snooze) &&
-      thread.snoozedUntil != null &&
-      DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
-  )
+  const snoozedUntilMs =
+    thread.snoozedUntil != null ? DateTime.toEpochMillis(thread.snoozedUntil) : null;
+  const recoveryOwnsSnooze =
+    matchedRecovery.snooze === true &&
+    snoozedUntilMs !== null &&
+    matchedRecovery.resetAt !== null &&
+    snoozedUntilMs === Date.parse(matchedRecovery.resetAt);
+  const earlyAllowed = proxyAvailable || refilled;
+  const blockedBySnooze =
+    snoozedUntilMs !== null &&
+    snoozedUntilMs > nowMs &&
+    !((proxyAvailable && recoveryOwnsSnooze) || (refilled && matchedRecovery.snooze === true));
+  if (!matchedRecovery.autoResume || (!earlyAllowed && resetMs > nowMs) || blockedBySnooze)
     return null;
-  // Its own id, so a rejected early send leaves the one at the reset deliverable.
-  const deliveryIdentity = `${identity}:${recovery.requestId ?? "legacy"}${resetMs > nowMs ? ":early" : ""}`;
+  // Its own id for early-refill tries, so a rejected early send leaves the one at the reset deliverable.
+  const deliveryIdentity = `${thread.id}:${thread.latestRunId}:${thread.proxyRecoveryId ?? (matchedRecovery.source === "cliproxy" ? "cliproxy" : resetMs)}:${matchedRecovery.requestId ?? "legacy"}${!proxyAvailable && refilled && resetMs > nowMs ? ":early" : ""}`;
   return {
     type: "message.dispatch",
     commandId: CommandId.make(`${LIMIT_RECOVERY_RESUME_ID_PREFIX}${deliveryIdentity}`),
     messageId: MessageId.make(`${LIMIT_RECOVERY_RESUME_ID_PREFIX}${deliveryIdentity}`),
     threadId: thread.id,
     usageLimitContinuationOfRunId: thread.latestRunId,
-    ...(recovery.requestId === undefined
+    ...(proxyAvailable && thread.proxyRecoveryId
+      ? { proxyRecoveryAvailableId: thread.proxyRecoveryId }
+      : {}),
+    ...(proxyAvailable ? { proxyRouteAvailable: true } : {}),
+    ...(matchedRecovery.requestId === undefined
       ? {}
-      : { usageLimitRecoveryRequestId: recovery.requestId }),
+      : { usageLimitRecoveryRequestId: matchedRecovery.requestId }),
     text: "Continue where you left off.",
     attachments: [],
     dispatchMode: { type: "start_immediately" },

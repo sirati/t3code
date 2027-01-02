@@ -418,6 +418,9 @@ function boundedText(value: string, maxLength: number): string {
 }
 
 const decodeVerificationUrl = Schema.decodeUnknownOption(GoogleAccountVerificationUrl);
+export function proxyRecoveryIdFromText(text: string): string | undefined {
+  return /\[cliproxy-recovery:([A-Za-z0-9_-]{16})\]/.exec(text)?.[1];
+}
 
 export function makeProviderFailure(input: {
   readonly cause?: unknown;
@@ -429,6 +432,7 @@ export function makeProviderFailure(input: {
   readonly retryable?: boolean | null;
   readonly resetAt?: string | null;
   readonly verificationUrl?: unknown;
+  readonly proxyRecoveryId?: string | undefined;
 }): OrchestrationV2ProviderFailure {
   const curated = curatedCauseMessages(input.cause);
   const requestTooLarge =
@@ -441,12 +445,15 @@ export function makeProviderFailure(input: {
   const rawMessage = requestTooLarge
     ? REQUEST_TOO_LARGE_MESSAGE
     : (quoted ?? curated.known ?? curated.category ?? DEFAULT_PROVIDER_FAILURE_MESSAGE);
+  const proxyRecoveryId = input.proxyRecoveryId ?? proxyRecoveryIdFromText(rawMessage);
   const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
   const rawCode = input.code ?? stringField(input.cause, "code") ?? curated.code ?? null;
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
   // Callers name the stage that failed; a curated class names why it did.
-  const failureClass = curated.class ?? input.class ?? "unknown";
+  const failureClass = proxyRecoveryId
+    ? "usage_limit"
+    : (curated.class ?? input.class ?? "unknown");
   const resetAt = input.resetAt ?? curated.resetAt;
   const verificationUrl = Option.getOrUndefined(decodeVerificationUrl(input.verificationUrl));
 
@@ -455,6 +462,7 @@ export function makeProviderFailure(input: {
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
     retryable: requestTooLarge ? false : (input.retryable ?? null),
+    ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
     ...(failureClass === "usage_limit" && resetAt != null && Number.isFinite(Date.parse(resetAt))
       ? { resetAt: DateTime.formatIso(DateTime.makeUnsafe(resetAt)) }
       : {}),

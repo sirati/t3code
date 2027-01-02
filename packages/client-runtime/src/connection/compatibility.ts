@@ -5,6 +5,7 @@ import {
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts/environment";
@@ -50,6 +51,7 @@ export function appendOrchestrationProtocol(socketUrl: string): string {
     [CLIENT_CAPABILITIES_QUERY_PARAM]: [
       SETTINGS_SECRET_REFERENCES_CAPABILITY,
       HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+      PROXY_LIMIT_RECOVERY_CAPABILITY,
     ].join(","),
   });
 }

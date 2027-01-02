@@ -251,11 +251,16 @@ function AgentRow(props: {
           {title}
         </Text>
         {status ? (
-          <Text fontSize={12} color={request ? theme.working : theme.muted}>
+          <Text
+            fontSize={12}
+            color={request ? theme.working : info?.tone === "limited" ? theme.warning : theme.muted}
+          >
             {status}
           </Text>
         ) : null}
-        {agent ? <Elapsed environmentId={props.environmentId} timing={agent} /> : null}
+        {agent && agent.status !== "usage_limited" ? (
+          <Elapsed environmentId={props.environmentId} timing={agent} />
+        ) : null}
       </View>
       {progress && progress !== title ? (
         <Text fontSize={12} color={theme.muted} numberOfLines={1}>

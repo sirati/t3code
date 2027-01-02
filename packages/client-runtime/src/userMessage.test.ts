@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { GuestMessageId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, GuestMessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
 
 import {
+  canOpenInterAgentSender,
+  resolveInterAgentSenderTarget,
   resolveUserMessageDelivery,
   resolveUserMessageFileCards,
   resolveUserMessageGrouping,
@@ -136,5 +138,36 @@ describe("withLiteralBareMarkers", () => {
 
   it.each(["1. a\n2.", "# Title", "---"])("leaves %j as Markdown", (text) => {
     expect(withLiteralBareMarkers(text)).toBe(text);
+  });
+});
+
+describe("resolveInterAgentSenderTarget", () => {
+  const localEnv = EnvironmentId.make("env:local");
+  const linkedEnv = EnvironmentId.make("env:linked");
+  const senderThread = ThreadId.make("thread:sender");
+
+  it("resolves same-environment and linked-environment senders and gates linked reachability", () => {
+    const local = resolveInterAgentSenderTarget(localEnv, { senderThreadId: senderThread });
+    expect(local).toEqual({
+      ref: { environmentId: localEnv, threadId: senderThread },
+      linked: false,
+      fallbackTitle: undefined,
+    });
+    expect(canOpenInterAgentSender(local, false)).toBe(true);
+
+    const linked = resolveInterAgentSenderTarget(localEnv, {
+      linkedSender: { environmentId: linkedEnv, threadId: senderThread, title: "  Release lead  " },
+    });
+    expect(linked).toEqual({
+      ref: { environmentId: linkedEnv, threadId: senderThread },
+      linked: true,
+      fallbackTitle: "Release lead",
+    });
+    expect(canOpenInterAgentSender(linked, false)).toBe(false);
+    expect(canOpenInterAgentSender(linked, true)).toBe(true);
+
+    const missing = resolveInterAgentSenderTarget(localEnv, {});
+    expect(missing).toBeNull();
+    expect(canOpenInterAgentSender(missing, true)).toBe(false);
   });
 });

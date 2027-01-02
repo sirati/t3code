@@ -28,6 +28,7 @@ import { startSshPasswordPromptQueue } from "./components/desktop/SshPasswordPro
 import { startKeybindingsUpdateToasts } from "./components/KeybindingsUpdateToast";
 import { startThreadNotifications } from "./components/ThreadNotificationCoordinator";
 import { startGitHubStarPromptSync } from "./components/GitHubStarPrompt";
+import { startThreadViewsSync } from "./state/threadViews";
 import { startAgentOpenedPreviews } from "./components/preview/agentOpenedPreviews";
 import {
   getAppModalReturnThreadTarget,
@@ -353,6 +354,7 @@ export function startAppServices(): AppRouter {
   startModelPreferencesMigration();
   startFollowingWorkspaceDefaults();
   startGitHubStarPromptSync();
+  startThreadViewsSync();
   startAgentOpenedPreviews((host) => {
     if (router.state.status !== "idle" || isThreadPoppedOut(host)) return false;
     const mounted = readMountedThreadRef(router);

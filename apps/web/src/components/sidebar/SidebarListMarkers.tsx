@@ -113,21 +113,30 @@ export function SidebarDragBoundary(props: {
 }
 
 export function SidebarSectionHeader(props: {
-  marker: "working-header" | "snoozed-header" | "settled-header";
+  marker:
+    | "working-header"
+    | "not-settled-header"
+    | "snoozed-header"
+    | "settled-header"
+    | "hidden-header";
   label: string;
   /** A muted trailing count. */
   count: number;
   className?: string;
   dragging?: boolean;
   isDropTarget?: boolean;
-  toggle: { expanded: boolean; onToggle: () => void };
+  toggle: { expanded: boolean; onToggle: () => void; disabled?: boolean };
 }) {
   const shelf =
     props.marker === "working-header"
       ? "working"
-      : props.marker === "snoozed-header"
-        ? "snoozed"
-        : "settled";
+      : props.marker === "not-settled-header"
+        ? "not-settled"
+        : props.marker === "snoozed-header"
+          ? "snoozed"
+          : props.marker === "hidden-header"
+            ? "hidden"
+            : "settled";
   return (
     <SortableSidebarMarker
       marker={props.marker}
@@ -137,6 +146,7 @@ export function SidebarSectionHeader(props: {
       <CollapsibleSectionHeader
         data-sidebar-row={props.count > 0 ? `shelf:${shelf}` : undefined}
         onClick={props.count > 0 ? props.toggle.onToggle : undefined}
+        disabled={props.toggle.disabled}
         expanded={props.count > 0 ? props.toggle.expanded : undefined}
         tone={props.isDropTarget ? "accent" : props.dragging ? "emphasized" : "muted"}
         data-testid={props.count > 0 ? `sidebar-${shelf}-shelf-toggle` : undefined}

@@ -30,6 +30,8 @@ export type ThreadActionMenuId =
   | "rename"
   | "regenerate-title"
   | "mark-unread"
+  | "hide-from-view"
+  | "unhide-from-view"
   | "organize"
   | "hand-off"
   | "share-guest"
@@ -132,6 +134,7 @@ export interface ThreadActionMenuState {
   readonly branch: string | null;
   readonly isPinned: boolean;
   readonly isSettled: boolean;
+  readonly isHiddenInView?: boolean;
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
@@ -187,6 +190,8 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "new-thread-on-branch",
     "project-settings",
     "mark-unread",
+    "hide-from-view",
+    "unhide-from-view",
     "share-guest",
     "copy",
     "copy-path",
@@ -486,6 +491,13 @@ export function buildSidebarThreadMenuItems(
       : []),
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")) }]
+      : []),
+    ...(state.isHiddenInView !== undefined
+      ? [
+          state.isHiddenInView
+            ? { id: "unhide-from-view" as const, label: resolve(msg("Unhide from view")) }
+            : { id: "hide-from-view" as const, label: resolve(msg("Hide from view")) },
+        ]
       : []),
   ];
   const organize: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [

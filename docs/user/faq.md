@@ -25,3 +25,7 @@ Check the CLI and sign-in on the host. Set its [Command](./install.md#providers)
 ## Open source licenses
 
 Open **Settings → About → Legal → Open source licenses → View licenses** or **Settings → About T3 Code → Open source licenses** on mobile. The [MIT license](https://github.com/pingdotgg/t3code/blob/main/LICENSE) covers source code. Public forks need [their own branding](https://github.com/pingdotgg/t3code/blob/main/TRADEMARK.md).
+
+## Do agents get my project's nix or direnv dev shell?
+
+Yes, on macOS and Linux when `direnv` or `nix` is on the server's `PATH`. When a project's main checkout has an allowed `.envrc` or a `flake.nix`, T3 Code captures the dev shell once per project (preferring `direnv export json` when `.envrc` is present and falling back to `nix develop --profile` with a Nix GC root) and shares that capture across all worktrees of the project, relocating project-root paths to each worktree when agent shells source it. New worktrees get the dev shell right away without running Nix again. Only the first time a project's dev shell is captured do commands wait for it, for up to five minutes; the session itself starts right away. Staleness checks run on demand when a session prepares a directory (not on a background polling timer), and if a refresh fails, agents keep the last working dev shell. Set `T3CODE_NIX_DEV_SHELL=0` on the server to turn this off.

@@ -53,8 +53,11 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -71,8 +74,10 @@ import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp"
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import { agentTools } from "../../mcp/resolveAgentTools.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import { DevShellEnvironment } from "../../provider/DevShellEnvironment.ts";
 import { isCodexAudio } from "../../provider/CodexAudio.ts";
 import soundWire from "../../provider/testFixtures/codexSoundWire.json" with { type: "json" };
+import * as CodexAdapterSupport from "./CodexAdapterSupport.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
@@ -9127,5 +9132,142 @@ describe("CodexAdapter file-change approval paths", () => {
         ],
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+});
+
+describe("CodexAdapter dev shell environment", () => {
+  it.effect(
+    "injects dev-shell hooks into the app-server environment and prepares cwds on thread/turn requests",
+    () => {
+      const prepared: Array<string> = [];
+      let spawnedEnv: Readonly<Record<string, unknown>> | undefined;
+      const hostEnv = {
+        ...process.env,
+        BASH_ENV: "/host/bash-env.sh",
+        PROMPT_COMMAND: "host_prompt",
+      };
+      const factoryLayer = CodexAdapterSupport.layerAppServerClientFactory.pipe(
+        Layer.provide(FileSystem.layerNoop({})),
+        Layer.provide(PortScanner.layerTest),
+        Layer.provide(
+          Layer.succeed(ProviderEventLoggers.ProviderEventLoggers, {
+            native: undefined,
+            canonical: undefined,
+          }),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            DevShellEnvironment,
+            DevShellEnvironment.of({
+              environment: {
+                BASH_ENV: "/t3/dev-shells/bash-env.sh",
+                PROMPT_COMMAND: "host_prompt; . '/t3/dev-shells/agent-shell.sh'",
+              },
+              claudeEnvironment: {},
+              prepare: (cwd) =>
+                Effect.sync(() => {
+                  prepared.push(cwd);
+                }),
+              drain: Effect.void,
+            }),
+          ),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) =>
+              Effect.gen(function* () {
+                if (command._tag === "StandardCommand") {
+                  spawnedEnv = command.options.env;
+                }
+                const outbound = yield* Queue.unbounded<Uint8Array>();
+                const encoder = new TextEncoder();
+                const decoder = new TextDecoder();
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(999_999_997),
+                  exitCode: Effect.never,
+                  exitStatus: Effect.never,
+                  isRunning: Effect.succeed(true),
+                  kill: () => Effect.void,
+                  unref: Effect.succeed(Effect.void),
+                  stdin: Sink.forEach((chunk: Uint8Array) =>
+                    Effect.gen(function* () {
+                      for (const line of decoder.decode(chunk).split("\n")) {
+                        const trimmed = line.trim();
+                        if (!trimmed) continue;
+                        const message = JSON.parse(trimmed) as {
+                          readonly id?: unknown;
+                          readonly method?: string;
+                        };
+                        if (message.id === undefined) continue;
+                        const result =
+                          message.method === "turn/start"
+                            ? {
+                                turn: {
+                                  id: "turn-1",
+                                  items: [],
+                                  status: "inProgress",
+                                  error: null,
+                                },
+                              }
+                            : {};
+                        yield* Queue.offer(
+                          outbound,
+                          encoder.encode(`${JSON.stringify({ id: message.id, result })}\n`),
+                        );
+                      }
+                    }),
+                  ),
+                  stdout: Stream.fromQueue(outbound),
+                  stderr: Stream.empty,
+                  all: Stream.empty,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                });
+              }),
+            ),
+          ),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const factory = yield* CodexAdapterSupport.CodexAppServerClientFactory;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* factory.open({
+              instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID,
+              threadId: ThreadId.make("thread-codex-devshell"),
+              providerSessionId: ProviderSessionId.make("session-codex-devshell"),
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+              settings: DEFAULT_CODEX_SETTINGS,
+              environment: hostEnv,
+            });
+            assert.equal(spawnedEnv?.BASH_ENV, "/t3/dev-shells/bash-env.sh");
+            assert.equal(
+              spawnedEnv?.PROMPT_COMMAND,
+              "host_prompt; . '/t3/dev-shells/agent-shell.sh'",
+            );
+            assert.equal(
+              spawnedEnv?.__T3_DEVSHELL_SKIP_EXEC,
+              DEFAULT_CODEX_SETTINGS.binaryPath || "codex",
+            );
+
+            yield* client.raw.request("thread/resume", {
+              threadId: "native-1",
+              cwd: "/wt/from-raw-resume",
+            });
+            yield* client.request("turn/start", {
+              threadId: "native-1",
+              input: [],
+              cwd: "/wt/from-turn-start",
+            });
+          }),
+        );
+        assert.deepStrictEqual(prepared, ["/wt/from-raw-resume", "/wt/from-turn-start"]);
+      }).pipe(
+        Effect.provide(factoryLayer),
+        Effect.provideService(HostProcess.Environment, hostEnv),
+      );
+    },
   );
 });

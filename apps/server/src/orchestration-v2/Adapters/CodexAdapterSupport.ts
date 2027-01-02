@@ -14,6 +14,7 @@ import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProv
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as CodexClient from "effect-codex-app-server/client";
 import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
@@ -28,6 +29,7 @@ import type * as Scope from "effect/Scope";
 import type * as ServerSettings from "../../serverSettings.ts";
 import type { ServerConfig } from "../../config.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import { DevShellEnvironment } from "../../provider/DevShellEnvironment.ts";
 import { SessionKeeper, type SessionActivity } from "../../provider/SessionKeeper.ts";
 
 export const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
@@ -189,7 +191,9 @@ export const layerAppServerClientFactory: Layer.Layer<
     const eventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
+    const hostEnvironment = yield* HostProcess.Environment;
     const sessionKeeper = yield* Effect.serviceOption(SessionKeeper);
+    const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
 
     return CodexAppServerClientFactory.of({
       // `openCodexAppServerClient` owns the `CodexAdapter.open` span.
@@ -209,10 +213,14 @@ export const layerAppServerClientFactory: Layer.Layer<
           Effect.provideService(ProviderEventLoggers.ProviderEventLoggers, eventLoggers),
           Effect.provideService(AgentScope, agentScope),
           Effect.provideService(PortScanner.PortDiscovery, portDiscovery),
+          Effect.provideService(HostProcess.Environment, hostEnvironment),
         );
-        return yield* Option.isSome(sessionKeeper)
+        const withKeeper = Option.isSome(sessionKeeper)
           ? Effect.provideService(opened, SessionKeeper, sessionKeeper.value)
           : opened;
+        return yield* devShells === undefined
+          ? withKeeper
+          : withKeeper.pipe(Effect.provideService(DevShellEnvironment, devShells));
       }),
     });
   }),

@@ -350,6 +350,18 @@ import {
   ProjectWriteFileResult,
 } from "./project.ts";
 import {
+  WorkspaceProfileCreateInput,
+  WorkspaceProfileCreateResult,
+  WorkspaceProfileDeleteInput,
+  WorkspaceProfileError,
+  WorkspaceProfileMutationResult,
+  WorkspaceProfileRenameInput,
+  WorkspaceProfileSetDefaultInput,
+  WorkspaceProfileSetThreadVisibilityInput,
+  WorkspaceProfileSetThreadVisibilityResult,
+  WorkspaceThreadStateStreamEvent,
+} from "./workspaceProfiles.ts";
+import {
   TerminalAttachInput,
   TerminalObserveInput,
   TerminalAttachStreamEvent,
@@ -687,6 +699,12 @@ export const WS_METHODS = {
   peerLinksPairLink: "peerLinks.pairLink",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
+  workspaceProfilesCreate: "workspaceProfiles.create",
+  workspaceProfilesRename: "workspaceProfiles.rename",
+  workspaceProfilesDelete: "workspaceProfiles.delete",
+  workspaceProfilesSetDefault: "workspaceProfiles.setDefault",
+  workspaceProfilesSetThreadVisibility: "workspaceProfiles.setThreadVisibility",
+  workspaceProfilesSubscribeThreadStates: "workspaceProfiles.subscribeThreadStates",
   serverDiscoverSourceControl: "server.discoverSourceControl",
   serverCheckSecretSource: "server.checkSecretSource",
   serverSearchAcpRegistry: "server.searchAcpRegistry",
@@ -1225,6 +1243,49 @@ const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
   success: ServerSettingsUpdateResult,
   error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
 });
+
+const WsWorkspaceProfilesCreateRpc = Rpc.make(WS_METHODS.workspaceProfilesCreate, {
+  payload: WorkspaceProfileCreateInput,
+  success: WorkspaceProfileCreateResult,
+  error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceProfilesRenameRpc = Rpc.make(WS_METHODS.workspaceProfilesRename, {
+  payload: WorkspaceProfileRenameInput,
+  success: WorkspaceProfileMutationResult,
+  error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceProfilesDeleteRpc = Rpc.make(WS_METHODS.workspaceProfilesDelete, {
+  payload: WorkspaceProfileDeleteInput,
+  success: WorkspaceProfileMutationResult,
+  error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceProfilesSetDefaultRpc = Rpc.make(WS_METHODS.workspaceProfilesSetDefault, {
+  payload: WorkspaceProfileSetDefaultInput,
+  success: WorkspaceProfileMutationResult,
+  error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceProfilesSetThreadVisibilityRpc = Rpc.make(
+  WS_METHODS.workspaceProfilesSetThreadVisibility,
+  {
+    payload: WorkspaceProfileSetThreadVisibilityInput,
+    success: WorkspaceProfileSetThreadVisibilityResult,
+    error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsWorkspaceProfilesSubscribeThreadStatesRpc = Rpc.make(
+  WS_METHODS.workspaceProfilesSubscribeThreadStates,
+  {
+    payload: Schema.Struct({}),
+    success: WorkspaceThreadStateStreamEvent,
+    error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
+    stream: true,
+  },
+);
 
 const WsServerDiscoverSourceControlRpc = Rpc.make(WS_METHODS.serverDiscoverSourceControl, {
   payload: Schema.Struct({}),
@@ -2946,6 +3007,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
   WsServerReportClientActivityRpc,
+  WsWorkspaceProfilesCreateRpc,
+  WsWorkspaceProfilesRenameRpc,
+  WsWorkspaceProfilesDeleteRpc,
+  WsWorkspaceProfilesSetDefaultRpc,
+  WsWorkspaceProfilesSetThreadVisibilityRpc,
+  WsWorkspaceProfilesSubscribeThreadStatesRpc,
   WsCloudGetRelayClientStatusRpc,
   WsCloudInstallRelayClientRpc,
   WsPullRequestsListRpc,

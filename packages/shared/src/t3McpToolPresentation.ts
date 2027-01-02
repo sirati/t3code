@@ -237,6 +237,7 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Cancel", "Canceling", "Requested cancellation of", "a delegated task"],
     "task-cancel",
   ),
+  task_reparent: tool(["Move", "Moving", "Moved", "a delegated subagent"], "thread-update"),
   schedule_task: tool(["Schedule", "Scheduling", "Scheduled", "a task"], "schedule-create"),
   list_scheduled_tasks: tool(["List", "Listing", "Listed", "scheduled tasks"], "schedule-list"),
   update_scheduled_task: tool(
@@ -481,6 +482,14 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_thread_captain_claim: tool(
     ["Update", "Updating", "Updated", "T3 thread metadata"],
     "thread-update",
+  ),
+  t3_reminder_notify_agent: tool(
+    ["Notify", "Notifying", "Notified", "main thread agent"],
+    "thread-send",
+  ),
+  t3_reminder_message_human: tool(
+    ["Post", "Posting", "Posted", "reminder update to chat"],
+    "send-to-user",
   ),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),

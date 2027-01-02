@@ -1,10 +1,16 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the upstream MCP server is a plain node:http server the gateway reaches over a real socket
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
+import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as AgentScope from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import { assert, it } from "@effect/vitest";
-import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
+import type { McpStdioTransport, ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import {
   CommandId,
   EnvironmentId,
@@ -18,6 +24,7 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -36,6 +43,7 @@ import * as McpSignInNotices from "./McpSignInNotices.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as CommandRelay from "./CommandRelay.ts";
 import * as McpClientOAuth from "./McpClientOAuth.ts";
 import * as McpGateway from "./McpGateway.ts";
 import * as McpGatewayHttp from "./McpGatewayHttp.ts";
@@ -1356,5 +1364,972 @@ it.live(
       assert.include(yield* Effect.promise(() => stopped.text()), "error");
       assert.isTrue((yield* Effect.promise(() => reader.read())).done);
       assert.strictEqual((yield* call(handler, path, { ...auth, body })).status, 404);
+    }).pipe(Effect.scoped),
+);
+
+const writeFakeStdioKeeper = (stateDir: string) => {
+  // Tiny real Unix-socket keeper shim implementing launch/serve/attach/probe/stop + SIGUSR1->exit 75.
+  const keeperScript = NodePath.join(stateDir, "fake-stdio-keeper.mjs");
+  NodeFS.mkdirSync(stateDir, { recursive: true });
+  NodeFS.writeFileSync(
+    keeperScript,
+    `#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as net from "node:net";
+import { spawn } from "node:child_process";
+
+const mode = process.argv[2];
+const sock = process.argv[3];
+if (mode === "launch") {
+  const sep = process.argv.indexOf("--");
+  const serveCmd = process.argv.slice(sep + 1);
+  const serveSep = serveCmd.indexOf("--");
+  const childCmd = serveCmd.slice(serveSep + 1);
+  const bg = spawn(process.execPath, [process.argv[1], "daemon", sock, "--", ...childCmd], {
+    detached: true,
+    stdio: "ignore",
+  });
+  bg.unref();
+  for (let i = 0; i < 100; i++) {
+    if (fs.existsSync(sock)) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  attach(sock);
+} else if (mode === "attach") {
+  attach(sock);
+} else if (mode === "stop") {
+  const c = net.connect(sock);
+  c.on("connect", () => {
+    c.write(Buffer.from([9, 0, 0, 0, 0]));
+    c.end();
+  });
+  c.on("error", () => process.exit(0));
+  c.on("close", () => process.exit(0));
+} else if (mode === "daemon") {
+  const sep = process.argv.indexOf("--");
+  const [cmd, ...args] = process.argv.slice(sep + 1);
+  let frontend = null;
+  const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "ignore"] });
+  const held = [];
+  child.stdout.on("data", (buf) => {
+    const line = JSON.stringify({ out: buf.toString("utf8") }) + "\\n";
+    if (frontend) frontend.write(line);
+    else held.push(line);
+  });
+  const server = net.createServer((client) => {
+    let decided = false;
+    let buf = "";
+    client.on("data", (chunk) => {
+      if (!decided && chunk.length >= 5 && chunk[0] === 8) {
+        decided = true;
+        client.end(Buffer.from([8, 0, 0, 0, 0]));
+        return;
+      }
+      if (!decided && chunk.length >= 5 && chunk[0] === 9) {
+        decided = true;
+        try { child.kill("SIGKILL"); } catch {}
+        client.end();
+        server.close();
+        try { fs.unlinkSync(sock); } catch {}
+        process.exit(0);
+      }
+      decided = true;
+      if (frontend !== client) {
+        frontend = client;
+        while (held.length > 0) client.write(held.shift());
+      }
+      buf += chunk.toString("utf8");
+      const lines = buf.split("\\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.in !== undefined) child.stdin.write(msg.in);
+      }
+    });
+    client.on("close", () => {
+      if (frontend === client) frontend = null;
+    });
+  });
+  server.listen(sock);
+  child.once("exit", () => {
+    server.close();
+    try { fs.unlinkSync(sock); } catch {}
+    process.exit(0);
+  });
+}
+
+function attach(sockPath) {
+  const client = net.connect(sockPath);
+  let detached = false;
+  client.on("connect", () => {
+    client.write(JSON.stringify({ hello: true }) + "\\n");
+  });
+  process.on("SIGUSR1", () => {
+    detached = true;
+    client.end();
+    process.exit(75);
+  });
+  process.stdin.on("data", (buf) => {
+    if (!detached) client.write(JSON.stringify({ in: buf.toString("utf8") }) + "\\n");
+  });
+  let buf = "";
+  client.setEncoding("utf8").on("data", (chunk) => {
+    buf += chunk;
+    const lines = buf.split("\\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.out !== undefined) process.stdout.write(msg.out);
+    }
+  });
+  client.on("close", () => {
+    if (!detached) process.exit(0);
+  });
+  client.on("error", () => {
+    if (!detached) process.exit(1);
+  });
+}
+`,
+    { mode: 0o755 },
+  );
+  return keeperScript;
+};
+
+it.live(
+  "preserves HTTP gateway bindings, upstream session IDs, and keeper-backed stdio MCP servers across reload without leaking secrets",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const upstream = yield* mockUpstream;
+      const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-mcp-gateway-reload-",
+      });
+      const baseInfra = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer);
+      const configCtx = yield* Layer.build(serverConfigLayer.pipe(Layer.provide(baseInfra)));
+      const config = Context.get(configCtx, ServerConfig.ServerConfig);
+
+      const keeperScript = writeFakeStdioKeeper(config.stateDir);
+
+      const keeperEnv = {
+        ...process.env,
+        T3CODE_KEEP_SESSIONS: "1",
+        T3CODE_SESSION_KEEPER_PATH: keeperScript,
+        XDG_RUNTIME_DIR: config.stateDir,
+      };
+      const fixedConfig = Layer.succeed(ServerConfig.ServerConfig, config);
+      const makeInstance = () => {
+        const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+        const layerStores = Layer.mergeAll(
+          layerDatabase,
+          EventStore.layer.pipe(Layer.provide(layerDatabase)),
+          ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(NodeCrypto.layer)),
+        );
+        const layerEventSink = EventSink.layer.pipe(Layer.provideMerge(layerStores));
+        return Layer.mergeAll(
+          McpGateway.layer.pipe(
+            Layer.provideMerge(McpClientOAuth.layer),
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(
+              SessionKeeper.layer.pipe(Layer.provide(ProviderContinuationRequests.layer)),
+            ),
+            Layer.provide(fixedConfig),
+            Layer.provide(baseInfra),
+          ),
+          layerEventSink,
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
+        ).pipe(Layer.provide(Layer.succeed(HostProcess.Environment, keeperEnv)));
+      };
+
+      const httpServer: ResolvedMcpServer = {
+        name: "docs" as ResolvedMcpServer["name"],
+        transport: {
+          type: "http",
+          url: `${upstream.base}/mcp`,
+          headers: [{ name: "X-Api-Key", value: "top-secret-header-val", sensitive: true }],
+        },
+      };
+      const stdioScript = `
+        let buf = "";
+        process.stdin.setEncoding("utf8").on("data", (chunk) => {
+          buf += chunk;
+          const lines = buf.split("\\n");
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            if (!line) continue;
+            const m = JSON.parse(line);
+            if (m.method === "initialize") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { capabilities: { tools: {} } } }) + "\\n");
+            } else if (m.method === "tools/call") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "pid:" + process.pid }] } }) + "\\n");
+            }
+          }
+        });
+      `;
+      const stdioTransport: McpStdioTransport = {
+        type: "stdio",
+        command: process.execPath,
+        args: ["-e", stdioScript],
+        env: [{ name: "SECRET_STDIO_TOKEN", value: "super-secret-stdio-val", sensitive: true }],
+      };
+      const stdioServer: ResolvedMcpServer = {
+        name: "localcmd" as ResolvedMcpServer["name"],
+        transport: stdioTransport,
+      };
+      const servers: ReadonlyArray<ResolvedMcpServer> = [httpServer, stdioServer];
+      const rpc = (method: string, id = 1, params?: object) =>
+        JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+
+      let pidBeforeReload = "";
+      let stdioSessionId = "";
+      const services1 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services1));
+      const gateway1 = Context.get(services1, McpGateway.McpGateway);
+      yield* signIn(httpServer).pipe(Effect.provide(services1));
+      yield* gateway1.route({
+        enabled: true,
+        providerInstanceId: claude,
+        threadId: threadA,
+        credentialId: "credential-a",
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer session-a",
+        tools: agentTools(servers, []),
+      });
+      const routes1 = (yield* gateway1.stdio(threadA, "credential-a"))!;
+      const sock1 = gateway1.stdioSocketFor!("~local");
+      const stdioRoute1 = yield* makeStdioRoute(
+        { name: stdioServer.name, transport: stdioTransport },
+        (push) => {
+          const child = spawnNative(
+            keeperScript,
+            [
+              "launch",
+              sock1,
+              "--",
+              keeperScript,
+              "serve",
+              sock1,
+              "--",
+              process.execPath,
+              "-e",
+              stdioScript,
+            ],
+            { detached: true, stdio: ["pipe", "pipe", "ignore"] },
+          );
+          return connectStdio(child, push, { socket: sock1, unit: null });
+        },
+        undefined,
+        () => "stdio-sess-kept-1",
+        Effect.void,
+      );
+      routes1.set("~local", stdioRoute1);
+
+      const { handler: handler1 } = yield* handlerFor(services1, { servers });
+      // Establish upstream HTTP MCP session and call stdio MCP to start the keeper-backed subprocess.
+      const httpInit = yield* call(handler1, "/mcp/up/docs", {
+        bearer: "session-a",
+        body: rpc("initialize", 1),
+      });
+      assert.strictEqual(httpInit.status, 200);
+      const upstreamSession = httpInit.headers.get("mcp-session-id")!;
+      assert.isDefined(upstreamSession);
+
+      const stdioInit = yield* call(handler1, "/mcp/up/~local", {
+        bearer: "session-a",
+        body: rpc("initialize", 1),
+      });
+      assert.strictEqual(stdioInit.status, 200);
+      stdioSessionId = stdioInit.headers.get("mcp-session-id")!;
+      assert.strictEqual(stdioSessionId, "stdio-sess-kept-1");
+      const stdioCall1 = yield* call(handler1, "/mcp/up/~local", {
+        bearer: "session-a",
+        headers: { "mcp-session-id": stdioSessionId },
+        body: rpc("tools/call", 2, { name: "ping" }),
+      });
+      assert.strictEqual(stdioCall1.status, 200);
+      const body1 = yield* Effect.promise(() => stdioCall1.text());
+      pidBeforeReload = /pid:(\d+)/.exec(body1)?.[1] ?? "";
+      assert.isAbove(Number(pidBeforeReload), 0);
+
+      // Detach for smooth reload and verify zero secrets were written to mcp-gateway.json.
+      yield* gateway1.detachForReload!(new Set([threadA]));
+      const persistedPath = NodePath.join(config.stateDir, "kept-sessions", "mcp-gateway.json");
+      const persistedRaw = NodeFS.readFileSync(persistedPath, "utf8");
+      assert.notInclude(persistedRaw, "top-secret-header-val");
+      assert.notInclude(persistedRaw, "super-secret-stdio-val");
+      assert.notInclude(persistedRaw, "session-a");
+
+      // Create an unrecorded orphan stdio keeper socket to prove crashed boots never reap it.
+      const orphanSock = gateway1.stdioSocketFor!("~orphan");
+      const orphanChild = spawnNative(
+        keeperScript,
+        [
+          "launch",
+          orphanSock,
+          "--",
+          keeperScript,
+          "serve",
+          orphanSock,
+          "--",
+          process.execPath,
+          "-e",
+          stdioScript,
+        ],
+        { detached: true, stdio: ["pipe", "pipe", "ignore"] },
+      );
+      const orphanConn = connectStdio(orphanChild, () => {}, { socket: orphanSock, unit: null });
+      yield* Effect.promise(() =>
+        orphanConn.ask({ jsonrpc: "2.0", id: 99, method: "initialize", params: {} }),
+      );
+      assert.isTrue(yield* Effect.promise(() => orphanConn.detach!()));
+      assert.isTrue(NodeFS.existsSync(orphanSock));
+
+      // Simulate two repeated crashed boots (scope builds McpGateway then closes BEFORE hydrateKept / reapOrphanKeepers).
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const crashedCtx = yield* Layer.build(makeInstance());
+            const crashedGateway = Context.get(crashedCtx, McpGateway.McpGateway);
+            assert.isTrue(crashedGateway.hasPendingKept?.());
+          }),
+        );
+        assert.isTrue(
+          NodeFS.existsSync(persistedPath),
+          `attempt ${attempt} must preserve mcp-gateway.json across boot crash`,
+        );
+        assert.isTrue(
+          NodeFS.existsSync(sock1),
+          `attempt ${attempt} must keep live stdio keeper socket alive`,
+        );
+        assert.isTrue(
+          NodeFS.existsSync(orphanSock),
+          `attempt ${attempt} must not reap sockets during make`,
+        );
+      }
+
+      const services2 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services2));
+      const gateway2 = Context.get(services2, McpGateway.McpGateway);
+      const { handler: handler2 } = yield* handlerFor(services2, { servers });
+      // Even after reattachKept calls forgetThread(threadA, { preserveKept: true }), the kept credential stays valid!
+      yield* gateway2.forgetThread(threadA, { preserveKept: true });
+
+      // Kept agent calls HTTP MCP with pre-restart bearer AND pre-restart upstream MCP-Session-Id -> 200 (no 404!).
+      const httpAfterReload = yield* call(handler2, "/mcp/up/docs", {
+        bearer: "session-a",
+        headers: { "mcp-session-id": upstreamSession },
+        body: rpc("tools/call", 3, { name: "echo" }),
+      });
+      assert.strictEqual(httpAfterReload.status, 200);
+
+      // Post-startup orphan reaping consumes mcp-gateway.json and stops ONLY the unrecorded orphan socket.
+      yield* gateway2.reapOrphanKeepers!;
+      assert.isFalse(NodeFS.existsSync(persistedPath));
+      assert.isFalse(NodeFS.existsSync(orphanSock));
+
+      // Kept agent calls stdio MCP with pre-restart MCP-Session-Id -> 200 on the EXACT SAME subprocess PID!
+      const stdioAfterReload = yield* call(handler2, "/mcp/up/~local", {
+        bearer: "session-a",
+        headers: { "mcp-session-id": stdioSessionId },
+        body: rpc("tools/call", 4, { name: "ping" }),
+      });
+      assert.strictEqual(stdioAfterReload.status, 200);
+      const body2 = yield* Effect.promise(() => stdioAfterReload.text());
+      assert.strictEqual(/pid:(\d+)/.exec(body2)?.[1], pidBeforeReload);
+
+      // Explicit non-kept teardown cleans up the stdio keeper cleanly.
+      yield* gateway2.forgetThread(threadA);
+      assert.strictEqual(
+        (yield* call(handler2, "/mcp/up/~local", {
+          bearer: "session-a",
+          headers: { "mcp-session-id": stdioSessionId },
+          body: rpc("tools/call", 5, { name: "ping" }),
+        })).status,
+        404,
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "preserves CommandRelay shared stdio routes, multi-client keeper PIDs, and uninitialized routes across crashed boots and back-to-back reloads",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-command-relay-reload-",
+      });
+      const baseInfra = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer);
+      const configCtx = yield* Layer.build(serverConfigLayer.pipe(Layer.provide(baseInfra)));
+      const config = Context.get(configCtx, ServerConfig.ServerConfig);
+      const keeperScript = writeFakeStdioKeeper(config.stateDir);
+      const keeperEnv = {
+        ...process.env,
+        T3CODE_KEEP_SESSIONS: "1",
+        T3CODE_SESSION_KEEPER_PATH: keeperScript,
+        XDG_RUNTIME_DIR: config.stateDir,
+      };
+      const fixedConfig = Layer.succeed(ServerConfig.ServerConfig, config);
+      let nextUnit = 0;
+      const stoppedUnits: Array<string> = [];
+      const stubAgentScopeLayer = Layer.succeed(
+        AgentScope.AgentScope,
+        AgentScope.AgentScope.of({
+          wrap: (input) =>
+            Effect.sync(() => ({
+              command: input.command,
+              args: input.args,
+              unit: `t3-test-mcp-unit-${++nextUnit}.scope`,
+            })),
+          oomKilled: () => Effect.succeed(false),
+          stop: (unit) =>
+            Effect.sync(() => {
+              stoppedUnits.push(unit);
+            }),
+          hold: () => Effect.void,
+          kill: () => Effect.succeed(false),
+          controlGroups: Effect.undefined,
+          clear: () => Effect.void,
+        }),
+      );
+      const makeInstance = () => {
+        const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+        const layerStores = Layer.mergeAll(
+          layerDatabase,
+          EventStore.layer.pipe(Layer.provide(layerDatabase)),
+          ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(NodeCrypto.layer)),
+        );
+        const layerEventSink = EventSink.layer.pipe(Layer.provideMerge(layerStores));
+        const keeperLayer = SessionKeeper.layer.pipe(
+          Layer.provide(ProviderContinuationRequests.layer),
+        );
+        const gatewayAndRelay = CommandRelay.layer.pipe(
+          Layer.provideMerge(McpGateway.layer),
+          Layer.provideMerge(McpClientOAuth.layer),
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(keeperLayer),
+          Layer.provide(stubAgentScopeLayer),
+          Layer.provide(fixedConfig),
+          Layer.provide(baseInfra),
+        );
+        return Layer.mergeAll(
+          gatewayAndRelay,
+          layerEventSink,
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
+        ).pipe(Layer.provide(Layer.succeed(HostProcess.Environment, keeperEnv)));
+      };
+
+      const stdioScript = `
+        let buf = "";
+        process.stdin.setEncoding("utf8").on("data", (chunk) => {
+          buf += chunk;
+          const lines = buf.split("\\n");
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            if (!line) continue;
+            const m = JSON.parse(line);
+            if (m.method === "initialize") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } }) + "\\n");
+            } else if (m.method === "tools/list") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "ping" }] } }) + "\\n");
+            } else if (m.method === "tools/call") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "pid:" + process.pid }] } }) + "\\n");
+            }
+          }
+        });
+      `;
+      const counterServer: ResolvedMcpServer = {
+        name: "counter" as ResolvedMcpServer["name"],
+        transport: {
+          type: "stdio",
+          command: process.execPath,
+          args: ["-e", stdioScript],
+          env: [{ name: "SHARED_SECRET", value: "shared-secret-value-1", sensitive: true }],
+        },
+      };
+      const lazyServer: ResolvedMcpServer = {
+        name: "lazy" as ResolvedMcpServer["name"],
+        transport: {
+          type: "stdio",
+          command: process.execPath,
+          args: ["-e", stdioScript],
+          env: [{ name: "LAZY_SECRET", value: "lazy-secret-value-2", sensitive: true }],
+        },
+      };
+      const servers: ReadonlyArray<ResolvedMcpServer> = [counterServer, lazyServer];
+      const rpc = (method: string, id = 1, params?: object) =>
+        JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+
+      const sessionConfig: McpProviderSessionConfig = {
+        environmentId: EnvironmentId.make("environment"),
+        threadId: threadA,
+        providerSessionId: "credential-a",
+        providerInstanceId: claude,
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer session-a",
+        browserToolsAvailable: false,
+        tools: agentTools(servers, []),
+      };
+      const commandHost = {
+        agent: "codex",
+        cwd: config.stateDir,
+        environment: keeperEnv,
+      };
+
+      // Server 1: relay both servers, initialize two clients on counter, leave lazy uninitialized.
+      const services1 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services1));
+      const gateway1 = Context.get(services1, McpGateway.McpGateway);
+      const relay1 = Context.get(services1, CommandRelay.CommandRelay);
+      yield* gateway1.route({
+        enabled: true,
+        providerInstanceId: claude,
+        threadId: threadA,
+        credentialId: "credential-a",
+        endpoint: sessionConfig.endpoint,
+        authorizationHeader: sessionConfig.authorizationHeader,
+        tools: agentTools(servers, []),
+      });
+      const relayed1 = yield* relay1.relay(sessionConfig, commandHost);
+      const counterUrl = relayed1.tools!.servers.find((s) => s.name === "counter")!;
+      const lazyUrl = relayed1.tools!.servers.find((s) => s.name === "lazy")!;
+      if (counterUrl.transport.type !== "http" || lazyUrl.transport.type !== "http") {
+        return assert.fail("expected relayed http transports");
+      }
+      const counterPath = new URL(counterUrl.transport.url).pathname;
+      const lazyPath = new URL(lazyUrl.transport.url).pathname;
+
+      const { handler: handler1 } = yield* handlerFor(services1, { servers });
+      const initClient1 = yield* call(handler1, counterPath, {
+        bearer: "session-a",
+        body: rpc("initialize", 1),
+      });
+      assert.strictEqual(initClient1.status, 200);
+      const client1Session = initClient1.headers.get("mcp-session-id")!;
+      const call1 = yield* call(handler1, counterPath, {
+        bearer: "session-a",
+        headers: { "mcp-session-id": client1Session },
+        body: rpc("tools/call", 2, { name: "ping" }),
+      });
+      const pid1 = /pid:(\d+)/.exec(yield* Effect.promise(() => call1.text()))?.[1] ?? "";
+      assert.isAbove(Number(pid1), 0);
+
+      const initClient2 = yield* call(handler1, counterPath, {
+        bearer: "session-a",
+        body: rpc("initialize", 1),
+      });
+      assert.strictEqual(initClient2.status, 200);
+      const client2Session = initClient2.headers.get("mcp-session-id")!;
+      assert.notStrictEqual(client1Session, client2Session);
+      const call2 = yield* call(handler1, counterPath, {
+        bearer: "session-a",
+        headers: { "mcp-session-id": client2Session },
+        body: rpc("tools/call", 2, { name: "ping" }),
+      });
+      const pid2 = /pid:(\d+)/.exec(yield* Effect.promise(() => call2.text()))?.[1] ?? "";
+      assert.isAbove(Number(pid2), 0);
+      assert.notStrictEqual(pid1, pid2);
+
+      // Detach for reload: verify zero secrets in mcp-gateway.json and both shared routes persisted.
+      yield* gateway1.detachForReload!(new Set([threadA]));
+      const persistedPath = NodePath.join(config.stateDir, "kept-sessions", "mcp-gateway.json");
+      const persistedRaw = NodeFS.readFileSync(persistedPath, "utf8");
+      assert.notInclude(persistedRaw, "shared-secret-value-1");
+      assert.notInclude(persistedRaw, "lazy-secret-value-2");
+      assert.notInclude(persistedRaw, "session-a");
+      const persistedJson = JSON.parse(persistedRaw) as {
+        version: 1;
+        bindings: Array<{
+          threadId: string;
+          credentialId: string;
+          providerInstanceId: string;
+          routed: Array<string>;
+          sessions: Record<string, Array<string>>;
+          signInRequired: Array<string>;
+          stdio: Array<unknown>;
+          sharedStdio?: Array<{
+            id: string;
+            server: { name: string };
+            clients: Array<{ socket: string | null; unit: string | null }>;
+          }>;
+        }>;
+      };
+      const sharedClients = (persistedJson.bindings[0]?.sharedStdio ?? []).flatMap(
+        (entry) => entry.clients,
+      );
+      const sharedSockets = sharedClients
+        .map((client) => client.socket)
+        .filter((socket): socket is string => socket !== null);
+      const sharedUnits = sharedClients
+        .map((client) => client.unit)
+        .filter((unit): unit is string => unit !== null);
+      assert.lengthOf(sharedSockets, 2);
+      assert.lengthOf(sharedUnits, 2);
+
+      // Unrecorded orphan socket must survive crashed boots and be reaped after healthy startup.
+      const orphanSock = gateway1.stdioSocketFor!("~shared-orphan");
+      const orphanChild = spawnNative(
+        keeperScript,
+        [
+          "launch",
+          orphanSock,
+          "--",
+          keeperScript,
+          "serve",
+          orphanSock,
+          "--",
+          process.execPath,
+          "-e",
+          stdioScript,
+        ],
+        { detached: true, stdio: ["pipe", "pipe", "ignore"] },
+      );
+      const orphanConn = connectStdio(orphanChild, () => {}, { socket: orphanSock, unit: null });
+      yield* Effect.promise(() =>
+        orphanConn.ask({ jsonrpc: "2.0", id: 99, method: "initialize", params: {} }),
+      );
+      assert.isTrue(yield* Effect.promise(() => orphanConn.detach!()));
+
+      // Two repeated crashed boots preserve mcp-gateway.json and both shared client sockets.
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const crashedCtx = yield* Layer.build(makeInstance());
+            assert.isTrue(Context.get(crashedCtx, McpGateway.McpGateway).hasPendingKept?.());
+          }),
+        );
+        assert.isTrue(NodeFS.existsSync(persistedPath));
+        for (const sock of sharedSockets) {
+          assert.isTrue(NodeFS.existsSync(sock));
+        }
+        assert.isTrue(NodeFS.existsSync(orphanSock));
+      }
+
+      // Back-to-back reload of an unhydrated pendingKeptBindings entry must NOT call agentScope.stop
+      // on its preserved units when the gateway scope finalizes, while non-preserved pending entries
+      // still stop their units.
+      const unpreservedUnit = "t3-test-unpreserved-pending.scope";
+      NodeFS.writeFileSync(
+        persistedPath,
+        JSON.stringify({
+          ...persistedJson,
+          bindings: [
+            ...persistedJson.bindings,
+            {
+              threadId: threadB,
+              credentialId: "credential-b-unpreserved",
+              providerInstanceId: claude,
+              routed: [],
+              sessions: {},
+              signInRequired: [],
+              stdio: [
+                {
+                  id: "~unpreserved",
+                  server: { name: "counter", fromClaude: false },
+                  socket: null,
+                  unit: unpreservedUnit,
+                  sessionId: "unpreserved-session",
+                  initialized: true,
+                  stateless: false,
+                  pages: {},
+                  pending: [],
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const unhydratedCtx = yield* Layer.build(makeInstance());
+          const unhydratedGateway = Context.get(unhydratedCtx, McpGateway.McpGateway);
+          assert.isTrue(unhydratedGateway.hasPendingKept?.());
+          yield* unhydratedGateway.detachForReload!(new Set([threadA]));
+        }),
+      );
+      for (const unit of sharedUnits) {
+        assert.notInclude(stoppedUnits, unit);
+      }
+      assert.include(stoppedUnits, unpreservedUnit);
+      for (const sock of sharedSockets) {
+        assert.isTrue(NodeFS.existsSync(sock));
+      }
+
+      // Server 2: hydrate, promote via same-credential route + relay, reap orphans, and verify both clients + lazy route.
+      const services2 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services2));
+      const gateway2 = Context.get(services2, McpGateway.McpGateway);
+      const relay2 = Context.get(services2, CommandRelay.CommandRelay);
+      const { handler: handler2 } = yield* handlerFor(services2, { servers });
+
+      // Lazy hydration via HTTP request before explicit route/relay preserves pre-restart PIDs.
+      const afterReload1 = yield* call(handler2, counterPath, {
+        bearer: "session-a",
+        headers: { "mcp-session-id": client1Session },
+        body: rpc("tools/call", 3, { name: "ping" }),
+      });
+      assert.strictEqual(afterReload1.status, 200);
+      assert.strictEqual(
+        /pid:(\d+)/.exec(yield* Effect.promise(() => afterReload1.text()))?.[1],
+        pid1,
+      );
+
+      // Same-credential route + CommandRelay.relay promotes kept binding and rebinds open without clobbering live clients.
+      yield* gateway2.route({
+        enabled: true,
+        providerInstanceId: claude,
+        threadId: threadA,
+        credentialId: "credential-a",
+        endpoint: sessionConfig.endpoint,
+        authorizationHeader: sessionConfig.authorizationHeader,
+        tools: agentTools(servers, []),
+      });
+      yield* relay2.relay(sessionConfig, commandHost);
+
+      yield* gateway2.reapOrphanKeepers!;
+      assert.isFalse(NodeFS.existsSync(persistedPath));
+      assert.isFalse(NodeFS.existsSync(orphanSock));
+      for (const sock of sharedSockets) {
+        assert.isTrue(NodeFS.existsSync(sock));
+      }
+
+      const afterRebind2 = yield* call(handler2, counterPath, {
+        bearer: "session-a",
+        headers: { "mcp-session-id": client2Session },
+        body: rpc("tools/call", 4, { name: "ping" }),
+      });
+      assert.strictEqual(afterRebind2.status, 200);
+      assert.strictEqual(
+        /pid:(\d+)/.exec(yield* Effect.promise(() => afterRebind2.text()))?.[1],
+        pid2,
+      );
+
+      // Uninitialized 0-client route succeeds on its first initialize after reload.
+      const lazyInit = yield* call(handler2, lazyPath, {
+        bearer: "session-a",
+        body: rpc("initialize", 1),
+      });
+      assert.strictEqual(lazyInit.status, 200);
+      const lazySession = lazyInit.headers.get("mcp-session-id")!;
+      assert.isDefined(lazySession);
+      const lazyCall = yield* call(handler2, lazyPath, {
+        bearer: "session-a",
+        headers: { "mcp-session-id": lazySession },
+        body: rpc("tools/call", 2, { name: "ping" }),
+      });
+      assert.strictEqual(lazyCall.status, 200);
+      const lazyPid = /pid:(\d+)/.exec(yield* Effect.promise(() => lazyCall.text()))?.[1] ?? "";
+      assert.isAbove(Number(lazyPid), 0);
+
+      // Back-to-back reload (Server 2 -> Server 3) preserves all three live shared clients!
+      yield* gateway2.detachForReload!(new Set([threadA]));
+      const services3 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services3));
+      const gateway3 = Context.get(services3, McpGateway.McpGateway);
+      const { handler: handler3 } = yield* handlerFor(services3, { servers });
+
+      const afterReload3Client1 = yield* call(handler3, counterPath, {
+        bearer: "session-a",
+        headers: { "mcp-session-id": client1Session },
+        body: rpc("tools/call", 5, { name: "ping" }),
+      });
+      assert.strictEqual(afterReload3Client1.status, 200);
+      assert.strictEqual(
+        /pid:(\d+)/.exec(yield* Effect.promise(() => afterReload3Client1.text()))?.[1],
+        pid1,
+      );
+      const afterReload3Lazy = yield* call(handler3, lazyPath, {
+        bearer: "session-a",
+        headers: { "mcp-session-id": lazySession },
+        body: rpc("tools/call", 6, { name: "ping" }),
+      });
+      assert.strictEqual(afterReload3Lazy.status, 200);
+      assert.strictEqual(
+        /pid:(\d+)/.exec(yield* Effect.promise(() => afterReload3Lazy.text()))?.[1],
+        lazyPid,
+      );
+
+      // Non-kept teardown stops all kept shared client sockets cleanly.
+      yield* gateway3.forgetThread(threadA);
+      assert.strictEqual(
+        (yield* call(handler3, counterPath, {
+          bearer: "session-a",
+          headers: { "mcp-session-id": client1Session },
+          body: rpc("tools/call", 7, { name: "ping" }),
+        })).status,
+        404,
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "preserves fromClaude: true stdio routes across two consecutive smooth reloads even when absent from T3 settings",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-mcp-from-claude-reload-",
+      });
+      const baseInfra = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer);
+      const configCtx = yield* Layer.build(serverConfigLayer.pipe(Layer.provide(baseInfra)));
+      const config = Context.get(configCtx, ServerConfig.ServerConfig);
+      const keeperScript = writeFakeStdioKeeper(config.stateDir);
+      const keeperEnv = {
+        ...process.env,
+        T3CODE_KEEP_SESSIONS: "1",
+        T3CODE_SESSION_KEEPER_PATH: keeperScript,
+        XDG_RUNTIME_DIR: config.stateDir,
+      };
+      const fixedConfig = Layer.succeed(ServerConfig.ServerConfig, config);
+      const makeInstance = () => {
+        const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+        const layerStores = Layer.mergeAll(
+          layerDatabase,
+          EventStore.layer.pipe(Layer.provide(layerDatabase)),
+          ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(NodeCrypto.layer)),
+        );
+        const layerEventSink = EventSink.layer.pipe(Layer.provideMerge(layerStores));
+        return Layer.mergeAll(
+          McpGateway.layer.pipe(
+            Layer.provideMerge(McpClientOAuth.layer),
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(
+              SessionKeeper.layer.pipe(Layer.provide(ProviderContinuationRequests.layer)),
+            ),
+            Layer.provide(fixedConfig),
+            Layer.provide(baseInfra),
+          ),
+          layerEventSink,
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
+        ).pipe(Layer.provide(Layer.succeed(HostProcess.Environment, keeperEnv)));
+      };
+
+      const stdioScript = `
+        let buf = "";
+        process.stdin.setEncoding("utf8").on("data", (chunk) => {
+          buf += chunk;
+          const lines = buf.split("\\n");
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            if (!line) continue;
+            const m = JSON.parse(line);
+            if (m.method === "initialize") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { capabilities: { tools: {} } } }) + "\\n");
+            } else if (m.method === "tools/call") {
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "pid:" + process.pid }] } }) + "\\n");
+            }
+          }
+        });
+      `;
+      const rpc = (method: string, id = 1, params?: object) =>
+        JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+
+      // Start a live keeper-backed stdio server and detach it to simulate a pre-upgrade d563a6d34a3 Claude-only route.
+      const bootCtx = yield* Layer.build(makeInstance());
+      const sock = Context.get(bootCtx, McpGateway.McpGateway).stdioSocketFor!("~claude-only");
+      const child = spawnNative(
+        keeperScript,
+        [
+          "launch",
+          sock,
+          "--",
+          keeperScript,
+          "serve",
+          sock,
+          "--",
+          process.execPath,
+          "-e",
+          stdioScript,
+        ],
+        { detached: true, stdio: ["pipe", "pipe", "ignore"] },
+      );
+      const conn = connectStdio(child, () => {}, { socket: sock, unit: null });
+      yield* Effect.promise(() =>
+        conn.ask({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      );
+      const initReply = yield* Effect.promise(() =>
+        conn.ask({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ping" } }),
+      );
+      const originalPid = /pid:(\d+)/.exec(JSON.stringify(initReply))?.[1] ?? "";
+      assert.isAbove(Number(originalPid), 0);
+      assert.isTrue(yield* Effect.promise(() => conn.detach!()));
+
+      const recordsDir = NodePath.join(config.stateDir, "kept-sessions");
+      const persistedPath = NodePath.join(recordsDir, "mcp-gateway.json");
+      NodeFS.mkdirSync(recordsDir, { recursive: true });
+      // Seed exact pre-upgrade d563a6d34a3 format (no sharedStdio field) with fromClaude: true.
+      NodeFS.writeFileSync(
+        persistedPath,
+        JSON.stringify({
+          version: 1,
+          bindings: [
+            {
+              threadId: threadA,
+              credentialId: "credential-a",
+              providerInstanceId: claude,
+              routed: [],
+              sessions: {},
+              signInRequired: [],
+              stdio: [
+                {
+                  id: "~claude-only",
+                  server: { name: "claude-only-mcp", fromClaude: true },
+                  socket: sock,
+                  unit: null,
+                  sessionId: "claude-only-session-1",
+                  initialized: true,
+                  stateless: false,
+                  pages: {},
+                  pending: [],
+                },
+              ],
+            },
+          ],
+        }),
+      );
+
+      // Server 1: hydrates with EMPTY T3 settings servers, verifies HTTP 200 on original PID, then detaches for reload #2.
+      const services1 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services1));
+      const gateway1 = Context.get(services1, McpGateway.McpGateway);
+      const { handler: handler1 } = yield* handlerFor(services1, { servers: [] });
+      const res1 = yield* call(handler1, "/mcp/up/~claude-only", {
+        bearer: "session-a",
+        headers: { "mcp-session-id": "claude-only-session-1" },
+        body: rpc("tools/call", 3, { name: "ping" }),
+      });
+      assert.strictEqual(res1.status, 200);
+      assert.strictEqual(
+        /pid:(\d+)/.exec(yield* Effect.promise(() => res1.text()))?.[1],
+        originalPid,
+      );
+
+      yield* gateway1.detachForReload!(new Set([threadA]));
+      const afterFirstDetach = JSON.parse(NodeFS.readFileSync(persistedPath, "utf8")) as {
+        bindings: Array<{
+          stdio: Array<{ server: { name: string; fromClaude?: boolean } }>;
+          sharedStdio?: unknown;
+        }>;
+      };
+      assert.strictEqual(afterFirstDetach.bindings[0]?.stdio[0]?.server.fromClaude, true);
+      assert.isUndefined(afterFirstDetach.bindings[0]?.sharedStdio);
+
+      // Server 2: second consecutive reload STILL hydrates fromClaude: true without T3 settings and hits original PID.
+      const services2 = yield* Layer.build(makeInstance());
+      yield* seedThreads.pipe(Effect.provide(services2));
+      const gateway2 = Context.get(services2, McpGateway.McpGateway);
+      const { handler: handler2 } = yield* handlerFor(services2, { servers: [] });
+      const res2 = yield* call(handler2, "/mcp/up/~claude-only", {
+        bearer: "session-a",
+        headers: { "mcp-session-id": "claude-only-session-1" },
+        body: rpc("tools/call", 4, { name: "ping" }),
+      });
+      assert.strictEqual(res2.status, 200);
+      assert.strictEqual(
+        /pid:(\d+)/.exec(yield* Effect.promise(() => res2.text()))?.[1],
+        originalPid,
+      );
+
+      yield* gateway2.forgetThread(threadA);
     }).pipe(Effect.scoped),
 );

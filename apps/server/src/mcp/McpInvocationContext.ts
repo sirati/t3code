@@ -1,5 +1,5 @@
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2LinkedSender,
   OrchestrationV2ThreadReference,
@@ -19,7 +19,7 @@ import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
-const ALL_MCP_CAPABILITIES = [
+export const ALL_MCP_CAPABILITIES = [
   "preview",
   "orchestration",
   "worktree",
@@ -37,6 +37,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** Restored from a previous server for a kept subprocess still holding its original bearer token. */
+  readonly keptAcrossRestart?: boolean;
 }
 
 /** The MCP client name the `t3` CLI connects with. */
@@ -202,6 +204,13 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
+  /** Set when the calling thread is an active forked scheduled reminder subthread. */
+  readonly scheduledReminderFork?:
+    | {
+        readonly parentThreadId: ThreadId;
+        readonly taskId: ScheduledTaskId;
+      }
+    | undefined;
 }
 
 /** The thread whose agent is calling: one here, or a linked environment's calling through its link. */
@@ -270,6 +279,13 @@ export const captainsOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope === undefined || scope.capabilities.has("captain");
+};
+
+/** `McpSchema.EnabledWhen` for tools only an active forked scheduled reminder subthread sees. */
+export const scheduledReminderForkOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.scheduledReminderFork !== undefined;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

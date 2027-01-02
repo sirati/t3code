@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import {
+  EnvironmentThemeId,
   NonBlankString,
   NonNegativeInt,
   ThreadId,
@@ -15,7 +16,6 @@ import {
 } from "./chatAttachment.ts";
 import { ProjectFaviconPath } from "./project.ts";
 import { ToolActivityNativeAppReference } from "./providerRuntime.ts";
-import { EnvironmentThemeId } from "./server.ts";
 
 const ASSET_PATH_MAX_LENGTH = 4096;
 // Real file names and directories can begin or end with spaces; trimming resolves a different entry.

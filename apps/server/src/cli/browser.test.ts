@@ -16,6 +16,7 @@ import * as Command from "effect/cli/Command";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import packageJson from "../../package.json" with { type: "json" };
+import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
 import { browserCommand, openBrowserUrl } from "./browser.ts";
 
@@ -40,20 +41,31 @@ const runSetup = (input: {
   readonly missingAudioLibrary?: boolean;
   readonly nonroot?: boolean;
   readonly launchError?: string;
+  readonly configuredBrowser?: string;
 }) => {
-  const environment = { SUDO_USER: input.nonroot ? undefined : "me", LC_ALL: "fr_FR.UTF-8" };
+  const browserPath = input.configuredBrowser ?? BROWSER;
+  const environment: NodeJS.ProcessEnv = {
+    SUDO_USER: input.nonroot ? undefined : "me",
+    LC_ALL: "fr_FR.UTF-8",
+    ...(input.configuredBrowser === undefined
+      ? {}
+      : { [PreviewBrowser.PREVIEW_BROWSER_PATH_ENV]: input.configuredBrowser }),
+  };
   const files = new Map([
     [USERNS_RESTRICTION, input.missingAudioLibrary ? "0\n" : "1\n"],
-    [BROWSER, ""],
+    [browserPath, ""],
     ["/usr/bin/apt-get", ""],
   ]);
   if (input.profile !== undefined) {
     files.set(PreviewBrowserHost.APPARMOR_PROFILE_PATH, input.profile);
   }
-  const directories = new Map([
-    [BROWSER_ROOT, ["linux64"]],
-    [`${BROWSER_ROOT}/linux64`, ["154"]],
-  ]);
+  const directories =
+    input.configuredBrowser === undefined
+      ? new Map([
+          [BROWSER_ROOT, ["linux64"]],
+          [`${BROWSER_ROOT}/linux64`, ["154"]],
+        ])
+      : new Map<string, Array<string>>();
   const commands: Array<string> = [];
   const fileSystem = FileSystem.makeNoop({
     exists: (path) => Effect.succeed(files.has(path)),
@@ -78,7 +90,7 @@ const runSetup = (input: {
       commands.push([name, ...args].join(" "));
       let output = "";
       if (name === "fc-match") output = "/usr/share/fonts/sans.ttf";
-      if (name === BROWSER) {
+      if (name === browserPath) {
         output = input.missingAudioLibrary
           ? "error while loading shared libraries: libasound.so.2: cannot open shared object file\n"
           : "Chrome 154\n";
@@ -120,6 +132,7 @@ const runSetup = (input: {
     return {
       output: (yield* TestConsole.logLines).join("\n"),
       profile: files.get(PreviewBrowserHost.APPARMOR_PROFILE_PATH),
+      commands,
       launches: commands.filter((command) => command.includes("about:blank")),
       loads: commands.filter((command) => command.startsWith("apparmor_parser")),
       aptCacheCalls: commands.filter((command) => command.startsWith("apt-cache ")),
@@ -217,6 +230,18 @@ it.effect("t3 browser setup asks apt once, only about libraries with a t64 alter
         .join(" ")}`,
     ]);
     expect(result.audioPackages).toEqual(["libasound2"]);
+  }),
+);
+
+it.effect("t3 browser setup checks T3CODE_PREVIEW_BROWSER_PATH when configured", () =>
+  Effect.gen(function* () {
+    const configured = "/nix/store/chromium/bin/chromium";
+    const result = yield* runSetup({
+      profile: PreviewBrowserHost.APPARMOR_PROFILE,
+      configuredBrowser: configured,
+    });
+    expect(result.commands).toContain(`${configured} --version`);
+    expect(result.output).toContain("This host is ready for T3's browser.");
   }),
 );
 

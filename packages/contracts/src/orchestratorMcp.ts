@@ -361,6 +361,37 @@ export const OrchestratorMcpTaskCancelResult = Schema.Struct({
 });
 export type OrchestratorMcpTaskCancelResult = typeof OrchestratorMcpTaskCancelResult.Type;
 
+export const OrchestratorMcpTaskReparentInput = Schema.Struct({
+  taskId: Schema.optional(
+    NodeId.annotate({
+      description: "Delegated task id to move (or `childThreadId`).",
+    }),
+  ),
+  childThreadId: Schema.optional(
+    ThreadId.annotate({
+      description: "Local thread id to move, subagent or top-level (or `taskId`).",
+    }),
+  ),
+  targetParentThreadId: Schema.NullOr(ThreadId).annotate({
+    description: "Destination parent thread id, or null to promote to top-level.",
+  }),
+  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+});
+export type OrchestratorMcpTaskReparentInput = typeof OrchestratorMcpTaskReparentInput.Type;
+
+export const OrchestratorMcpTaskReparentResult = Schema.Struct({
+  taskId: Schema.NullOr(NodeId),
+  previousTaskIds: Schema.Array(NodeId),
+  childThreadId: ThreadId,
+  link: Schema.optional(Schema.String),
+  previousParentThreadId: Schema.NullOr(ThreadId),
+  targetParentThreadId: Schema.NullOr(ThreadId),
+  targetParentLink: Schema.optional(Schema.String),
+  status: OrchestratorMcpDelegatedTaskStatus,
+  workState: Schema.Literals(["working", "waiting_for_children", "result_available"]),
+});
+export type OrchestratorMcpTaskReparentResult = typeof OrchestratorMcpTaskReparentResult.Type;
+
 export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),

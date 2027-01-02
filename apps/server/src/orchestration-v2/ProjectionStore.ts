@@ -1,4 +1,5 @@
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import {
   type PlanId,
   GuestMessageId,
@@ -698,6 +699,8 @@ const PROMPT_NARROWING_BLOCKING_FILTERS = [
 ] as const satisfies ReadonlyArray<keyof ProjectionRecordFilter>;
 
 export interface ProjectionRecordFilter {
+  /** Also include detached sessions referenced by the thread's provider threads for capability lookups. */
+  readonly includeDetachedProviderSessions?: true;
   readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
   /** Only provider threads visible to this thread with pending background tasks. */
   readonly providerThreadsWithPendingBackgroundTasksOnly?: true;
@@ -936,11 +939,18 @@ export interface ActiveThreadPage {
   readonly total: number;
 }
 
+export interface OlderSettledThreadsWorkspaceFilter {
+  readonly workspaceId: T3WorkspaceProfileId;
+  readonly isDefaultConcreteWorkspace: boolean;
+  readonly activeConcreteWorkspaceIds: ReadonlyArray<T3WorkspaceProfileId>;
+}
+
 export interface OlderSettledThreadsQuery {
   readonly before: OrchestrationV2OlderSettledCursor;
   readonly projectIds?: ReadonlyArray<ProjectId> | undefined;
   /** Also the tasks these environments delegated here. */
   readonly delegatedFromEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined;
+  readonly workspaceFilter?: OlderSettledThreadsWorkspaceFilter | undefined;
   readonly limit: number;
 }
 
@@ -1008,6 +1018,18 @@ export interface ProjectionStoreV2Shape {
     }>,
     ProjectionStoreV2Error
   >;
+  /** All undeleted threads in the thread's root family with a parentThreadId (subagents, side chats, forks). */
+  readonly listLiveFamilyEdges: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly parentThreadId: ThreadId }>,
+    ProjectionStoreV2Error
+  >;
+  /** Whether any other undeleted thread currently uses the same worktree path. */
+  readonly hasOtherLiveThreadUsingWorktree: (
+    threadId: ThreadId,
+    worktreePath: string,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasPendingDelegatedCompletion: (
     childThreadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -1882,6 +1904,18 @@ export function applyToProjection(
           ),
         ),
       };
+    case "subagent.reparented": {
+      if (event.payload.role !== "source_parent") return base;
+      const removedTaskIds = new Set(event.payload.previousTaskIds);
+      const removedNodeIds = new Set(event.payload.removedNodeIds);
+      const removedTurnItemIds = new Set(event.payload.removedTurnItemIds);
+      return withLocalVisibleTurnItems({
+        ...base,
+        subagents: base.subagents.filter((task) => !removedTaskIds.has(task.id)),
+        nodes: base.nodes.filter((node) => !removedNodeIds.has(node.id)),
+        turnItems: base.turnItems.filter((item) => !removedTurnItemIds.has(item.id)),
+      });
+    }
     // A session is a provider process; opening or stopping one is not work on the thread.
     case "provider-session.attached":
     case "provider-session.updated":
@@ -2894,6 +2928,9 @@ export function threadShellFromProjection(
     ...(projection.thread.delegatedFrom === undefined
       ? {}
       : { delegatedFrom: projection.thread.delegatedFrom }),
+    ...(projection.thread.spawnedBy === undefined
+      ? {}
+      : { spawnedBy: projection.thread.spawnedBy }),
     ...(projection.thread.workflowRun === undefined
       ? {}
       : { workflowRun: projection.thread.workflowRun }),
@@ -3214,6 +3251,9 @@ function shellFromState(input: {
     ...(input.state.thread.delegatedFrom === undefined
       ? {}
       : { delegatedFrom: input.state.thread.delegatedFrom }),
+    ...(input.state.thread.spawnedBy === undefined
+      ? {}
+      : { spawnedBy: input.state.thread.spawnedBy }),
     ...(input.state.thread.workflowRun === undefined
       ? {}
       : { workflowRun: input.state.thread.workflowRun }),
@@ -4249,6 +4289,38 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   ELSE excluded.payload_json
                 END
             `);
+              break;
+            }
+            case "subagent.reparented": {
+              if (event.payload.role === "source_parent") {
+                for (const subagentId of event.payload.previousTaskIds) {
+                  yield* sql`
+                    DELETE FROM orchestration_v2_projection_subagents
+                    WHERE thread_id = ${event.threadId}
+                      AND subagent_id = ${subagentId}
+                  `;
+                }
+                for (const nodeId of event.payload.removedNodeIds) {
+                  yield* sql`
+                    DELETE FROM orchestration_v2_projection_nodes
+                    WHERE thread_id = ${event.threadId}
+                      AND node_id = ${nodeId}
+                  `;
+                  batch?.nodeReads.delete(nodeId);
+                }
+                for (const turnItemId of event.payload.removedTurnItemIds) {
+                  yield* sql`
+                    DELETE FROM orchestration_v2_projection_turn_items
+                    WHERE thread_id = ${event.threadId}
+                      AND turn_item_id = ${turnItemId}
+                  `;
+                  yield* sql`
+                    DELETE FROM orchestration_v2_turn_item_positions
+                    WHERE thread_id = ${event.threadId}
+                      AND turn_item_id = ${turnItemId}
+                  `;
+                }
+              }
               break;
             }
             case "provider-session.attached":
@@ -7032,7 +7104,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           `,
             fields !== undefined && !fields.includes("providerSessions")
               ? Effect.succeed([])
-              : sql<PayloadRow>`
+              : window === undefined && filter?.includeDetachedProviderSessions === true
+                ? sql<PayloadRow>`
+            SELECT sessions.payload_json
+            FROM orchestration_v2_projection_provider_sessions AS sessions
+            WHERE sessions.provider_session_id IN (
+              SELECT bindings.provider_session_id
+              FROM orchestration_v2_projection_provider_session_bindings AS bindings
+              WHERE bindings.thread_id = ${threadId}
+              UNION
+              SELECT threads.provider_session_id
+              FROM orchestration_v2_projection_provider_threads AS threads
+              WHERE threads.thread_id = ${threadId}
+                AND threads.provider_session_id IS NOT NULL
+            )
+            ${
+              forkSource === undefined
+                ? sql``
+                : sql`AND sessions.provider_session_id = (
+                  SELECT provider_session_id FROM orchestration_v2_projection_provider_threads
+                  WHERE provider_thread_id = ${sourceRun("provider_thread_id")})`
+            }
+            ORDER BY sessions.updated_at ASC, sessions.provider_session_id ASC
+          `
+                : sql<PayloadRow>`
             SELECT sessions.payload_json
             FROM orchestration_v2_projection_provider_sessions AS sessions
             INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
@@ -11182,6 +11277,39 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
         Effect.mapError(controlReadError(threadId)),
       );
+    const listLiveFamilyEdges: ProjectionStoreV2Shape["listLiveFamilyEdges"] = (threadId) =>
+      sql<{ readonly thread_id: string; readonly parent_thread_id: string }>`SELECT
+          t.thread_id,
+          json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent_thread_id
+        FROM orchestration_v2_projection_threads t
+        WHERE CASE WHEN json_valid(t.payload_json)
+            THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (
+            SELECT json_extract(member.payload_json, '$.lineage.rootThreadId')
+            FROM orchestration_v2_projection_threads member
+            WHERE member.thread_id = ${threadId}
+          )
+          AND t.deleted_at IS NULL
+          AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+        ORDER BY t.thread_id`.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            threadId: ThreadId.make(row.thread_id),
+            parentThreadId: ThreadId.make(row.parent_thread_id),
+          })),
+        ),
+        Effect.mapError(controlReadError(threadId)),
+      );
+    const hasOtherLiveThreadUsingWorktree: ProjectionStoreV2Shape["hasOtherLiveThreadUsingWorktree"] =
+      (threadId, worktreePath) =>
+        sql`SELECT 1
+          FROM orchestration_v2_projection_threads
+          WHERE deleted_at IS NULL
+            AND thread_id != ${threadId}
+            AND json_extract(payload_json, '$.worktreePath') = ${worktreePath}
+          LIMIT 1`.pipe(
+          Effect.map((rows) => rows.length > 0),
+          Effect.mapError(controlReadError(threadId)),
+        );
     const hasPendingDelegatedCompletion: ProjectionStoreV2Shape["hasPendingDelegatedCompletion"] =
       Effect.fn("ProjectionStore.hasPendingDelegatedCompletion")((childThreadId) =>
         sql`SELECT 1 FROM orchestration_v2_projection_subagents AS task
@@ -16293,7 +16421,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const listOlderSettledThreads: ProjectionStoreV2Shape["listOlderSettledThreads"] = Effect.fn(
       "ProjectionStore.listOlderSettledThreads",
-    )(function* ({ before, projectIds, delegatedFromEnvironmentIds, limit }) {
+    )(function* ({ before, projectIds, delegatedFromEnvironmentIds, workspaceFilter, limit }) {
       // Both indexes cover every field read here, so neither path seeks thread payloads.
       const index =
         projectIds === undefined
@@ -16326,12 +16454,52 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ? sql`older.settled_at < ${before.settledAt}`
           : sql`(older.settled_at < ${before.settledAt}
               OR (older.settled_at = ${before.settledAt} AND older.thread_id > ${before.threadId}))`;
+      const workspaceCondition =
+        workspaceFilter === undefined || workspaceFilter.activeConcreteWorkspaceIds.length === 0
+          ? sql``
+          : workspaceFilter.isDefaultConcreteWorkspace
+            ? sql`AND (
+                EXISTS (
+                  SELECT 1 FROM thread_workspace_state ws
+                  WHERE ws.thread_id = older.thread_id
+                    AND ws.workspace_id = ${workspaceFilter.workspaceId}
+                    AND ws.archived_at IS NULL
+                    AND ws.settled_at IS NOT NULL
+                )
+                OR NOT EXISTS (
+                  SELECT 1 FROM thread_workspace_state ws
+                  WHERE ws.thread_id = older.thread_id
+                    AND ws.workspace_id IN ${sql.in(workspaceFilter.activeConcreteWorkspaceIds)}
+                )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM thread_workspace_state ws
+                WHERE ws.thread_id = older.thread_id
+                  AND ws.workspace_id IN ${sql.in(workspaceFilter.activeConcreteWorkspaceIds)}
+                  AND ws.archived_at IS NULL
+                  AND ws.settled_at IS NULL
+              )`
+            : sql`AND EXISTS (
+                SELECT 1 FROM thread_workspace_state ws
+                WHERE ws.thread_id = older.thread_id
+                  AND ws.workspace_id = ${workspaceFilter.workspaceId}
+                  AND ws.archived_at IS NULL
+                  AND ws.settled_at IS NOT NULL
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM thread_workspace_state ws
+                WHERE ws.thread_id = older.thread_id
+                  AND ws.workspace_id IN ${sql.in(workspaceFilter.activeConcreteWorkspaceIds)}
+                  AND ws.archived_at IS NULL
+                  AND ws.settled_at IS NULL
+              )`;
       const listed = sql`${belowCursor}
         AND (older.delegated_from_environment_id IS NULL OR older.delegated_from_thread_id IS NULL${
           delegatedFromEnvironmentIds === undefined || delegatedFromEnvironmentIds.length === 0
             ? sql``
             : sql` OR older.delegated_from_environment_id IN ${sql.in(delegatedFromEnvironmentIds)}`
-        })`;
+        })
+        ${workspaceCondition}`;
       const pageRows =
         limit === 0
           ? []
@@ -16508,6 +16676,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       listIdleAppOwnedChildThreadIds: readOnReader(listIdleAppOwnedChildThreadIds),
       findAppOwnedTaskThreadId: readOnReader(findAppOwnedTaskThreadId),
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),
+      listLiveFamilyEdges: readOnReader(listLiveFamilyEdges),
+      hasOtherLiveThreadUsingWorktree: readOnReader(hasOtherLiveThreadUsingWorktree),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),

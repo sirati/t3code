@@ -16,6 +16,7 @@ import {
   TurnItemId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
+import { isScheduledReminderForkThreadId } from "@t3tools/contracts/scheduledReminderFork";
 import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -149,6 +150,9 @@ import {
   userFacingDispatchErrorMessage,
 } from "./UserFacingErrors.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import * as SessionKeeper from "../provider/SessionKeeper.ts";
+import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
+import { sanitizeCliproxyPinAccount } from "../usage/cliproxyAccountAffinity.ts";
 import { ServerActivation, withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -294,6 +298,11 @@ import {
   isSilentRunForShell,
   SAME_RESET_MS,
 } from "./ProjectionStore.ts";
+import {
+  makeReparentDelegatedTask,
+  type OrchestratorReparentDelegatedTaskInput,
+  type OrchestratorReparentDelegatedTaskResult,
+} from "./OrchestratorSubagentReparent.ts";
 import {
   ProviderAdapterRegistryLookupError,
   ProviderAdapterRegistryV2,
@@ -712,6 +721,10 @@ export interface OrchestratorV2Shape {
       dispatch: OrchestratorV2Shape["dispatch"],
     ) => Effect.Effect<void, E, R>;
   }) => Effect.Effect<void, E | OrchestratorV2Error, R>;
+  /** Moves a local app-owned subagent (and its descendant family root) to another parent thread. */
+  readonly reparentDelegatedTask: (
+    input: OrchestratorReparentDelegatedTaskInput,
+  ) => Effect.Effect<OrchestratorReparentDelegatedTaskResult, OrchestratorV2Error>;
   readonly delegatedTaskResultPending: (
     childThreadId: ThreadId,
     taskId?: NodeId,
@@ -2309,7 +2322,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
+  const sessionKeeper = Option.getOrUndefined(
+    yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
+  );
   const backgroundCompactions = yield* BackgroundCompactions;
+  const pinStore = yield* CliproxyAccountPinStore;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
@@ -3312,8 +3329,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadRecords(threadId, ["subagents"], { subagentIds: source.taskIds })
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))))
         .subagents[0];
-    // An unknown task gives no evidence the question is obsolete.
-    if (task === undefined) return false;
+    // A missing task whose child moved to another parent is obsolete; otherwise keep it.
+    if (task === undefined) {
+      if (source.childThreadId === undefined) return false;
+      const movedChild = yield* projectionStore.getThread(source.childThreadId).pipe(
+        Effect.catchTags({
+          ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+        }),
+        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+      );
+      return movedChild !== null && movedChild.lineage.parentThreadId !== threadId;
+    }
     const childThreadId = task.childThreadId;
     if (["completed", "failed", "cancelled", "interrupted"].includes(task.status)) return true;
     // The linked task's follower withdraws its wake when the request closes there.
@@ -5813,6 +5839,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : command.launchedFrom === undefined
           ? {}
           : { launchedFrom: command.launchedFrom }),
+      ...(command.spawnedBy === undefined ? {} : { spawnedBy: command.spawnedBy }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
       lineage: {
         parentThreadId: null,
@@ -8541,6 +8568,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // deleted or listed under another, whose group may be stale. The source's lock is held here.
     const groupsFork =
       command.sideChat !== true &&
+      command.asSubagent !== true &&
       !sourceDeleted &&
       canShareGroup(sourceProjection.thread) &&
       (yield* serverSettings.getSettings.pipe(Effect.orDie)).threadGroupsEnabled;
@@ -8565,6 +8593,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         targetThreadId: command.targetThreadId,
         ...(command.title === undefined ? {} : { title: command.title }),
         ...(command.sideChat ? { sideChat: true } : {}),
+        ...(command.asSubagent ? { asSubagent: true } : {}),
         ...(group === undefined ? {} : { group }),
         createdBy: command.createdBy,
         creationSource: command.creationSource,
@@ -8595,6 +8624,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: transfer,
     });
+    if (pinStore.getPinnedAccount(command.targetThreadId) === undefined) {
+      const inheritedAccount =
+        pinStore.getBoundAccount(command.sourceThreadId) ??
+        sanitizeCliproxyPinAccount(
+          sourceProviderThread?.nativeMetadata?.cliproxyServingAccountId,
+        ) ??
+        pinStore.getPinnedAccount(command.sourceThreadId);
+      if (inheritedAccount !== undefined) {
+        pinStore.pinThreadAccount(command.targetThreadId, inheritedAccount);
+      }
+    }
   });
 
   const dispatchThreadMergeBack = Effect.fn("orchestrationV2.dispatch.threadMergeBack")(function* (
@@ -11933,12 +11973,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               pendingForkTransfer.sourceThreadId,
               ["runs", "attempts", "providerThreads", "providerTurns", "providerSessions"],
               pendingForkTransfer.sourcePoint.runId === undefined
-                ? { supersededAttemptsOnly: true, providerThreadIds: [], providerTurnIds: [] }
+                ? {
+                    supersededAttemptsOnly: true,
+                    providerThreadIds: [],
+                    providerTurnIds: [],
+                    includeDetachedProviderSessions: true,
+                  }
                 : {
                     forkSource: {
                       point: { type: "run", runId: pendingForkTransfer.sourcePoint.runId },
                       withLaterWork: true,
                     },
+                    includeDetachedProviderSessions: true,
                   },
             )
             .pipe(
@@ -12222,8 +12268,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     // The framing note goes in even when the parent has no activity after the fork point.
+    // Scheduled-reminder forks supply their own prompts and must not get side-chat Q&A framing.
     const sideChatContextHandoff =
-      !sideChatFork || pendingForkTransfer === undefined || sourceProjection === null
+      !sideChatFork ||
+      pendingForkTransfer === undefined ||
+      sourceProjection === null ||
+      isScheduledReminderForkThreadId(command.threadId)
         ? null
         : yield* contextHandoffService
             .prepareSideChatContext({
@@ -21130,7 +21180,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // that run does not settle an open follow-up.
       if (
         existingResultTransfer !== undefined &&
-        (task.id === firstTaskId || task.completedAt !== null)
+        (!isOrchestrationV2WorkActive(task.status) ||
+          task.completedAt !== null ||
+          task.result !== null)
       ) {
         return;
       }
@@ -23478,6 +23530,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchCommandWithReceipt owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
+    if (sessionKeeper?.awaitThreadReattached !== undefined) {
+      if (
+        (command.type === "thread.fork" || command.type === "thread.merge_back") &&
+        command.sourceThreadId !== commandThreadId(command)
+      ) {
+        yield* sessionKeeper.awaitThreadReattached(command.sourceThreadId);
+      }
+      yield* sessionKeeper.awaitThreadReattached(commandThreadId(command));
+    }
     yield* eventSink.flushProviderEvents(commandReadThreadIds(command));
     // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
     // outside the locks its commit takes, so a fork right after a turn starts from that turn.
@@ -23624,6 +23685,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const interruptRunFollowingRestart: OrchestratorV2Shape["interruptRunFollowingRestart"] =
     Effect.fn("Orchestrator.interruptRunFollowingRestart")(function* (command) {
+      if (sessionKeeper?.awaitThreadReattached !== undefined) {
+        yield* sessionKeeper.awaitThreadReattached(command.threadId);
+      }
       return yield* threadDispatch.withLock(
         command.threadId,
         Effect.gen(function* () {
@@ -24510,6 +24574,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const reparentDelegatedTask: OrchestratorV2Shape["reparentDelegatedTask"] =
+    makeReparentDelegatedTask({
+      commandReceipts,
+      eventSink,
+      idAllocator,
+      projectionStore,
+      threadDispatch,
+      runtimeModeCeiling,
+      resolveDriverForProviderInstance: (providerInstanceId) =>
+        providerAdapters.get(providerInstanceId).pipe(
+          Effect.map((adapter) => adapter.driver),
+          Effect.catch(() =>
+            serverSettings.getSettings.pipe(
+              Effect.map(
+                (settings) =>
+                  settings.providerInstances[providerInstanceId]?.driver ??
+                  ProviderDriverKind.make(providerInstanceId),
+              ),
+              Effect.orElseSucceed(() => ProviderDriverKind.make(providerInstanceId)),
+            ),
+          ),
+        ),
+      nextTurnItemOrdinal,
+      providerTurnForRun,
+      syncDelegatedParentTask,
+    });
+
   const shellProjectionError = (cause: unknown) =>
     new OrchestratorProjectionError({ threadId: ThreadId.make("thread:shell"), cause });
 
@@ -24534,6 +24625,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,
+    reparentDelegatedTask,
     delegatedTaskResultPending,
     delegatedWaitState: readDelegatedWaitState,
     interruptRunFollowingRestart,

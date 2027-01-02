@@ -123,6 +123,7 @@ export function SidebarThreadSearchResults({
   onSelect: RowProps["onSelect"];
   onContextMenu: RowProps["onContextMenu"];
   onFileDropThreads: RowProps["onFileDropThreads"];
+  getSentFromLabel?: (thread: EnvironmentThreadShell) => string | null;
 }) {
   const gt = useGT();
   const highlight = useStore(props.highlight);
@@ -155,6 +156,7 @@ export function SidebarThreadSearchResults({
           <SidebarSearchResultRow
             key={threadKey}
             isSettled={props.settledThreadKeys.has(threadKey)}
+            sentFromLabel={props.getSentFromLabel?.(thread) ?? null}
             thread={thread}
             project={props.projectByKey.get(projectKey) ?? null}
             projectIconFallbacks={props.projectIconFallbacksByKey.get(projectKey)}

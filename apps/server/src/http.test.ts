@@ -36,7 +36,10 @@ import {
   MCP_APP_MAX_HTML_BYTES,
 } from "@t3tools/shared/mcpApp";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts/environment";
+import {
+  CLIENT_CAPABILITIES_HEADER,
+  ORCHESTRATION_PROTOCOL_HEADER,
+} from "@t3tools/contracts/environment";
 import { layerOtlpSerialization } from "@t3tools/shared/observability";
 import {
   DESKTOP_READINESS_PROOF_PATH,
@@ -184,6 +187,7 @@ describe("browser API CORS", () => {
             "access-control-request-method": "GET",
             "access-control-request-headers": [
               ORCHESTRATION_PROTOCOL_HEADER,
+              CLIENT_CAPABILITIES_HEADER,
               "authorization",
               "dpop",
             ].join(", "),
@@ -199,6 +203,7 @@ describe("browser API CORS", () => {
           .map((header) => header.trim().toLowerCase()),
       );
       expect(allowedHeaders.has(ORCHESTRATION_PROTOCOL_HEADER)).toBe(true);
+      expect(allowedHeaders.has(CLIENT_CAPABILITIES_HEADER)).toBe(true);
       expect(allowedHeaders.has("authorization")).toBe(true);
       expect(allowedHeaders.has("content-encoding")).toBe(true);
       expect(allowedHeaders.has("dpop")).toBe(true);

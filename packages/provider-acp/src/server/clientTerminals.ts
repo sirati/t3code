@@ -90,10 +90,47 @@ function terminalExitSignal(error: unknown): string | null {
   return message.match(/signal: '([^']+)'/u)?.[1] ?? null;
 }
 
+const DETACHED_EXIT_CODE = 75;
+const NO_SESSION_EXIT_CODE = 125;
+const DETACH_WAIT_GRACE = "3 seconds";
+
 export interface AcpTerminalOutputSnapshot {
   readonly output: string;
   readonly truncated: boolean;
   readonly exitStatus: EffectAcpSchema.TerminalExitStatus | undefined;
+}
+
+export interface AcpClientTerminalSnapshot {
+  readonly terminalId: string;
+  readonly sessionId: string;
+  readonly commandLine: string;
+  readonly socket?: string | null;
+  readonly unit?: string | null;
+  readonly output: string;
+  readonly truncated: boolean;
+  readonly limit: number;
+  readonly exitStatus?: {
+    readonly exitCode: number | null;
+    readonly signal: string | null;
+  };
+  readonly released: boolean;
+}
+
+export interface AcpClientTerminalKeeper {
+  readonly keeperPath: string;
+  readonly socketForTerminal: (terminalId: string) => string;
+  readonly wrapSurvivingCommand?: (input: {
+    readonly command: string;
+    readonly args: ReadonlyArray<string>;
+    readonly env: NodeJS.ProcessEnv;
+    readonly terminalId: string;
+  }) => Effect.Effect<{
+    readonly command: string;
+    readonly args: ReadonlyArray<string>;
+    readonly unit?: string | undefined;
+  }>;
+  readonly stopUnit?: (unit: string) => Effect.Effect<void>;
+  readonly isSocketAlive?: (socket: string) => Promise<boolean>;
 }
 
 interface ManagedAcpTerminal {
@@ -104,6 +141,11 @@ interface ManagedAcpTerminal {
   readonly exit: Deferred.Deferred<EffectAcpSchema.WaitForTerminalExitResponse>;
   readonly kill: Effect.Effect<void>;
   readonly dispose: Effect.Effect<void>;
+  readonly pid?: number | undefined;
+  readonly socket?: string | undefined;
+  readonly unit?: string | null | undefined;
+  readonly launcherExited?: Promise<void> | undefined;
+  detached: boolean;
   exitStatus: EffectAcpSchema.TerminalExitStatus | undefined;
   released: boolean;
 }
@@ -130,6 +172,13 @@ export interface AcpClientTerminals {
     terminalId: string,
   ) => AcpTerminalOutputSnapshot | undefined;
   readonly readCommandLine: (terminalId: string) => string | undefined;
+  readonly hasLiveTerminals: () => boolean;
+  readonly detachLiveNow: () => void;
+  readonly detachAll: Effect.Effect<void>;
+  readonly snapshot: () => ReadonlyArray<AcpClientTerminalSnapshot>;
+  readonly restoreSnapshot: (
+    snapshots: ReadonlyArray<AcpClientTerminalSnapshot>,
+  ) => Effect.Effect<void>;
   readonly disposeAll: Effect.Effect<void>;
 }
 
@@ -144,6 +193,8 @@ export interface AcpClientTerminalsOptions {
     | ((sessionId: string) => NodeJS.ProcessEnv | undefined)
     | undefined;
   readonly forceKillAfter?: Duration.Input | undefined;
+  /** Optional session-keeper bridge so client terminals survive smooth server reloads. */
+  readonly keeper?: AcpClientTerminalKeeper | undefined;
 }
 
 function acpTerminalCommand(input: {
@@ -244,6 +295,94 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
     return Effect.succeed(terminal);
   };
 
+  const attachTerminalProcess = Effect.fnUntraced(function* (params: {
+    readonly terminalId: string;
+    readonly sessionId: string;
+    readonly commandLine: string;
+    readonly buffer: OutputBufferState;
+    readonly child: ChildProcessSpawner.ChildProcessHandle;
+    readonly terminalScope: Scope.Closeable;
+    readonly socket?: string | undefined;
+    readonly unit?: string | null | undefined;
+    readonly released: boolean;
+  }) {
+    const { child, terminalScope, socket, unit } = params;
+    let resolveLauncherExited = () => {};
+    const launcherExited = new Promise<void>((resolve) => {
+      resolveLauncherExited = resolve;
+    });
+    const record: ManagedAcpTerminal = {
+      terminalId: params.terminalId,
+      sessionId: params.sessionId,
+      commandLine: params.commandLine,
+      buffer: params.buffer,
+      exit: yield* Deferred.make<EffectAcpSchema.WaitForTerminalExitResponse>(),
+      // The spawner only applies the command's forceKillAfter on scope close;
+      // an explicit kill must pass it or a SIGTERM-ignoring command never exits.
+      kill: child.kill({ forceKillAfter }).pipe(Effect.ignore),
+      dispose: Scope.close(terminalScope, Exit.void).pipe(Effect.ignore),
+      pid: Number(child.pid),
+      ...(socket === undefined ? {} : { socket }),
+      ...(unit === undefined ? {} : { unit }),
+      launcherExited,
+      detached: false,
+      exitStatus: undefined,
+      released: params.released,
+    };
+    terminals.set(params.terminalId, record);
+
+    const pump = (stream: typeof child.stdout) =>
+      stream.pipe(
+        // Keep each pipe's UTF-8 decoder independent and preserve literal BOMs.
+        Stream.pipeThroughChannel(Channel.decodeText("utf-8", { ignoreBOM: true })),
+        Stream.encodeText,
+        Stream.runForEach((chunk) =>
+          Effect.sync(() => {
+            appendOutput(record.buffer, chunk);
+            enforceTotalOutputLimit();
+          }),
+        ),
+        Effect.ignore,
+      );
+    const stdoutPump = yield* Effect.forkDetach(pump(child.stdout));
+    const stderrPump = yield* Effect.forkDetach(pump(child.stderr));
+    yield* Effect.forkDetach(
+      child.exitCode.pipe(
+        Effect.match({
+          onFailure: (error) => ({ exitCode: null, signal: terminalExitSignal(error) }),
+          onSuccess: (code) => ({ exitCode: Number(code), signal: null }),
+        }),
+        Effect.flatMap((rawStatus) =>
+          Effect.all([Fiber.join(stdoutPump), Fiber.join(stderrPump)], {
+            discard: true,
+          }).pipe(
+            // A background child can inherit the pipes and hold them open indefinitely.
+            Effect.timeoutOption(OUTPUT_DRAIN_GRACE),
+            Effect.andThen(
+              Effect.gen(function* () {
+                resolveLauncherExited();
+                const isKeeperDetach =
+                  record.detached &&
+                  (rawStatus.exitCode === DETACHED_EXIT_CODE || rawStatus.signal === "SIGUSR1");
+                if (isKeeperDetach) return;
+                const status: EffectAcpSchema.TerminalExitStatus =
+                  socket !== undefined && rawStatus.exitCode === NO_SESSION_EXIT_CODE
+                    ? { exitCode: null, signal: null }
+                    : rawStatus;
+                record.exitStatus = status;
+                yield* Deferred.succeed(record.exit, status);
+                if (unit != null && options.keeper?.stopUnit !== undefined) {
+                  yield* options.keeper.stopUnit(unit).pipe(Effect.ignore);
+                }
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+    return record;
+  });
+
   const create: AcpClientTerminals["create"] = (request) =>
     creationPermit.withPermit(
       Effect.uninterruptibleMask((restore) =>
@@ -287,33 +426,64 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
               : undefined;
           const posixShell =
             gitExecutable === undefined ? undefined : gitForWindowsBash(gitExecutable);
-          const terminalScope = yield* Scope.make();
-          const child = yield* restore(
-            spawner
-              .spawn(
-                acpTerminalCommand({
-                  request,
-                  shellCommands: options.shellCommands,
-                  posixShell,
-                  defaultCwd: options.defaultCwd,
-                  environment,
-                  forceKillAfter,
-                }),
-              )
-              .pipe(
-                Effect.provideService(Scope.Scope, terminalScope),
-                Effect.mapError((cause) =>
-                  terminalRequestError(
-                    `Could not start terminal command '${request.command}'.`,
-                    cause,
-                  ),
-                ),
-              ),
-          ).pipe(Effect.onError(() => Scope.close(terminalScope, Exit.void)));
 
           const terminalId = `t3-term-${nextTerminalNumber}`;
           nextTerminalNumber += 1;
-          const record: ManagedAcpTerminal = {
+          const keeper = !isWindows ? options.keeper : undefined;
+          let socket: string | undefined;
+          let unit: string | null | undefined;
+          let spawnCommand: ChildProcess.Command;
+          if (keeper !== undefined) {
+            socket = keeper.socketForTerminal(terminalId);
+            const isShellSource =
+              options.shellCommands === true && (request.args?.length ?? 0) === 0;
+            const innerCommand = isShellSource ? "/bin/sh" : request.command;
+            const innerArgs = isShellSource ? ["-c", request.command] : (request.args ?? []);
+            const serveArgs = ["serve", socket, "--", innerCommand, ...innerArgs];
+            const wrapped =
+              keeper.wrapSurvivingCommand === undefined
+                ? { command: keeper.keeperPath, args: serveArgs, unit: undefined }
+                : yield* keeper.wrapSurvivingCommand({
+                    command: keeper.keeperPath,
+                    args: serveArgs,
+                    env: environment,
+                    terminalId,
+                  });
+            unit = wrapped.unit ?? null;
+            spawnCommand = ChildProcess.make(
+              keeper.keeperPath,
+              ["launch", socket, "--", wrapped.command, ...wrapped.args],
+              {
+                cwd: request.cwd ?? options.defaultCwd,
+                env: environment,
+                forceKillAfter,
+              },
+            );
+          } else {
+            spawnCommand = acpTerminalCommand({
+              request,
+              shellCommands: options.shellCommands,
+              posixShell,
+              defaultCwd: options.defaultCwd,
+              environment,
+              forceKillAfter,
+            });
+          }
+
+          const terminalScope = yield* Scope.make();
+          const child = yield* restore(
+            spawner.spawn(spawnCommand).pipe(
+              Effect.provideService(Scope.Scope, terminalScope),
+              Effect.mapError((cause) =>
+                terminalRequestError(
+                  `Could not start terminal command '${request.command}'.`,
+                  cause,
+                ),
+              ),
+            ),
+          ).pipe(Effect.onError(() => Scope.close(terminalScope, Exit.void)));
+
+          yield* attachTerminalProcess({
             terminalId,
             sessionId: request.sessionId,
             commandLine: [request.command, ...(request.args ?? [])].join(" "),
@@ -327,53 +497,12 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
                 MAX_OUTPUT_BYTE_LIMIT,
               ),
             },
-            exit: yield* Deferred.make<EffectAcpSchema.WaitForTerminalExitResponse>(),
-            // The spawner only applies the command's forceKillAfter on scope close;
-            // an explicit kill must pass it or a SIGTERM-ignoring command never exits.
-            kill: child.kill({ forceKillAfter }).pipe(Effect.ignore),
-            dispose: Scope.close(terminalScope, Exit.void).pipe(Effect.ignore),
-            exitStatus: undefined,
+            child,
+            terminalScope,
+            socket,
+            unit,
             released: false,
-          };
-          terminals.set(terminalId, record);
-
-          const pump = (stream: typeof child.stdout) =>
-            stream.pipe(
-              // Keep each pipe's UTF-8 decoder independent and preserve literal BOMs.
-              Stream.pipeThroughChannel(Channel.decodeText("utf-8", { ignoreBOM: true })),
-              Stream.encodeText,
-              Stream.runForEach((chunk) =>
-                Effect.sync(() => {
-                  appendOutput(record.buffer, chunk);
-                  enforceTotalOutputLimit();
-                }),
-              ),
-              Effect.ignore,
-            );
-          const stdoutPump = yield* Effect.forkDetach(pump(child.stdout));
-          const stderrPump = yield* Effect.forkDetach(pump(child.stderr));
-          yield* Effect.forkDetach(
-            child.exitCode.pipe(
-              Effect.match({
-                onFailure: (error) => ({ exitCode: null, signal: terminalExitSignal(error) }),
-                onSuccess: (code) => ({ exitCode: Number(code), signal: null }),
-              }),
-              Effect.flatMap((status) =>
-                Effect.all([Fiber.join(stdoutPump), Fiber.join(stderrPump)], {
-                  discard: true,
-                }).pipe(
-                  // A background child can inherit the pipes and hold them open indefinitely.
-                  Effect.timeoutOption(OUTPUT_DRAIN_GRACE),
-                  Effect.andThen(
-                    Effect.sync(() => {
-                      record.exitStatus = status;
-                    }),
-                  ),
-                  Effect.andThen(Deferred.succeed(record.exit, status)),
-                ),
-              ),
-            ),
-          );
+          });
           return { terminalId };
         }),
       ),
@@ -428,14 +557,219 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
   const readCommandLine: AcpClientTerminals["readCommandLine"] = (terminalId) =>
     terminals.get(terminalId)?.commandLine;
 
+  const hasLiveTerminals: AcpClientTerminals["hasLiveTerminals"] = () =>
+    Array.from(terminals.values()).some(
+      (terminal) => !terminal.released && terminal.exitStatus === undefined,
+    );
+
+  const detachLiveNow: AcpClientTerminals["detachLiveNow"] = () => {
+    for (const terminal of terminals.values()) {
+      if (
+        terminal.released ||
+        terminal.exitStatus !== undefined ||
+        terminal.socket === undefined ||
+        terminal.pid === undefined ||
+        terminal.detached
+      ) {
+        continue;
+      }
+      terminal.detached = true;
+      try {
+        process.kill(terminal.pid, "SIGUSR1");
+      } catch {
+        // Launcher may already have exited; detachAll handles final cleanup.
+      }
+    }
+  };
+
+  const detachAll: AcpClientTerminals["detachAll"] = Effect.uninterruptible(
+    Effect.gen(function* () {
+      detachLiveNow();
+      yield* Effect.forEach(
+        Array.from(terminals.values()),
+        (terminal) => {
+          if (terminal.detached) {
+            return (
+              terminal.launcherExited === undefined
+                ? Effect.void
+                : Effect.promise(() => terminal.launcherExited!).pipe(
+                    Effect.timeoutOption(DETACH_WAIT_GRACE),
+                    Effect.asVoid,
+                  )
+            ).pipe(Effect.andThen(terminal.dispose));
+          }
+          return Effect.sync(() => {
+            terminal.released = true;
+          }).pipe(Effect.andThen(terminal.dispose), Effect.andThen(Deferred.await(terminal.exit)));
+        },
+        { concurrency: "unbounded", discard: true },
+      );
+    }),
+  );
+
+  const snapshot: AcpClientTerminals["snapshot"] = () => {
+    const result: Array<AcpClientTerminalSnapshot> = [];
+    for (const terminal of terminals.values()) {
+      if (terminal.exitStatus === undefined && terminal.socket === undefined) {
+        continue;
+      }
+      result.push({
+        terminalId: terminal.terminalId,
+        sessionId: terminal.sessionId,
+        commandLine: terminal.commandLine,
+        ...(terminal.socket === undefined ? {} : { socket: terminal.socket }),
+        ...(terminal.unit === undefined ? {} : { unit: terminal.unit }),
+        output: readOutput(terminal.buffer),
+        truncated: terminal.buffer.truncated,
+        limit: terminal.buffer.limit,
+        ...(terminal.exitStatus === undefined
+          ? {}
+          : {
+              exitStatus: {
+                exitCode: terminal.exitStatus.exitCode ?? null,
+                signal: terminal.exitStatus.signal ?? null,
+              },
+            }),
+        released: terminal.released,
+      });
+    }
+    return result;
+  };
+
+  const restoreSnapshot: AcpClientTerminals["restoreSnapshot"] = Effect.fn(
+    "AcpClientTerminals.restoreSnapshot",
+  )(function* (snapshots) {
+    if (snapshots.length === 0) return;
+    const keeper = !isWindows ? options.keeper : undefined;
+    const env = options.environment ?? (yield* HostProcess.Environment);
+    for (const snap of snapshots) {
+      const match = /^t3-term-(\d+)$/.exec(snap.terminalId);
+      if (match !== null) {
+        const parsed = Number(match[1]);
+        if (Number.isSafeInteger(parsed) && parsed >= nextTerminalNumber) {
+          nextTerminalNumber = parsed + 1;
+        }
+      }
+      if (terminals.has(snap.terminalId)) continue;
+      const limit = Math.min(Math.max(1, snap.limit), MAX_OUTPUT_BYTE_LIMIT);
+      const buffer: OutputBufferState = {
+        chunks: [],
+        start: 0,
+        bytes: 0,
+        truncated: snap.truncated,
+        limit,
+      };
+      if (snap.output.length > 0) {
+        appendOutput(buffer, NodeBuffer.Buffer.from(snap.output, "utf8"));
+      }
+      if (snap.exitStatus !== undefined || snap.socket == null || keeper === undefined) {
+        const exitStatus: EffectAcpSchema.TerminalExitStatus = snap.exitStatus ?? {
+          exitCode: null,
+          signal: null,
+        };
+        const exit = yield* Deferred.make<EffectAcpSchema.WaitForTerminalExitResponse>();
+        yield* Deferred.succeed(exit, exitStatus);
+        terminals.set(snap.terminalId, {
+          terminalId: snap.terminalId,
+          sessionId: snap.sessionId,
+          commandLine: snap.commandLine,
+          buffer,
+          exit,
+          kill: Effect.void,
+          dispose: Effect.void,
+          detached: false,
+          exitStatus,
+          released: snap.released,
+        });
+        continue;
+      }
+      const alive =
+        keeper.isSocketAlive === undefined
+          ? true
+          : yield* Effect.promise(() => keeper.isSocketAlive!(snap.socket!));
+      if (!alive) {
+        const exitStatus: EffectAcpSchema.TerminalExitStatus = { exitCode: null, signal: null };
+        const exit = yield* Deferred.make<EffectAcpSchema.WaitForTerminalExitResponse>();
+        yield* Deferred.succeed(exit, exitStatus);
+        terminals.set(snap.terminalId, {
+          terminalId: snap.terminalId,
+          sessionId: snap.sessionId,
+          commandLine: snap.commandLine,
+          buffer,
+          exit,
+          kill: Effect.void,
+          dispose: Effect.void,
+          detached: false,
+          exitStatus,
+          released: snap.released,
+        });
+        continue;
+      }
+      const terminalScope = yield* Scope.make();
+      const child = yield* spawner
+        .spawn(
+          ChildProcess.make(keeper.keeperPath, ["attach", snap.socket], {
+            cwd: options.defaultCwd,
+            env,
+            forceKillAfter,
+          }),
+        )
+        .pipe(
+          Effect.provideService(Scope.Scope, terminalScope),
+          Effect.orElseSucceed(() => undefined),
+        );
+      if (child === undefined) {
+        yield* Scope.close(terminalScope, Exit.void).pipe(Effect.ignore);
+        const exitStatus: EffectAcpSchema.TerminalExitStatus = { exitCode: null, signal: null };
+        const exit = yield* Deferred.make<EffectAcpSchema.WaitForTerminalExitResponse>();
+        yield* Deferred.succeed(exit, exitStatus);
+        terminals.set(snap.terminalId, {
+          terminalId: snap.terminalId,
+          sessionId: snap.sessionId,
+          commandLine: snap.commandLine,
+          buffer,
+          exit,
+          kill: Effect.void,
+          dispose: Effect.void,
+          detached: false,
+          exitStatus,
+          released: snap.released,
+        });
+        continue;
+      }
+      yield* attachTerminalProcess({
+        terminalId: snap.terminalId,
+        sessionId: snap.sessionId,
+        commandLine: snap.commandLine,
+        buffer,
+        child,
+        terminalScope,
+        socket: snap.socket,
+        unit: snap.unit,
+        released: snap.released,
+      });
+    }
+  });
+
   const disposeAll: AcpClientTerminals["disposeAll"] = Effect.uninterruptible(
     Effect.suspend(() =>
       Effect.forEach(
         Array.from(terminals.values()),
-        (terminal) =>
-          Effect.sync(() => {
+        (terminal) => {
+          if (terminal.detached) {
+            return (
+              terminal.launcherExited === undefined
+                ? Effect.void
+                : Effect.promise(() => terminal.launcherExited!).pipe(
+                    Effect.timeoutOption(DETACH_WAIT_GRACE),
+                    Effect.asVoid,
+                  )
+            ).pipe(Effect.andThen(terminal.dispose));
+          }
+          return Effect.sync(() => {
             terminal.released = true;
-          }).pipe(Effect.andThen(terminal.dispose), Effect.andThen(Deferred.await(terminal.exit))),
+          }).pipe(Effect.andThen(terminal.dispose), Effect.andThen(Deferred.await(terminal.exit)));
+        },
         { concurrency: "unbounded", discard: true },
       ).pipe(Effect.andThen(Effect.sync(pruneReleasedSnapshots))),
     ),
@@ -464,6 +798,11 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
     release: logged("terminal/release", release),
     readOutputSnapshot,
     readCommandLine,
+    hasLiveTerminals,
+    detachLiveNow,
+    detachAll,
+    snapshot,
+    restoreSnapshot,
     disposeAll,
   };
 });

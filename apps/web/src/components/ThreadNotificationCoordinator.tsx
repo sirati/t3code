@@ -18,6 +18,7 @@ import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestratio
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import {
   CircleAlertIcon,
@@ -36,6 +37,7 @@ import { resolveThreadOpenRoute } from "../lib/sideChatPane";
 import { isWindowsPlatform, randomUUID } from "../lib/utils";
 import { selectActiveRightPanelSurface, useRightPanelStore } from "../rightPanelStore";
 import { environmentSummaries, environmentUnreachableAtom } from "../state/presentation";
+import { serverEnvironment } from "../state/server";
 import { environmentShell } from "../state/shell";
 import { environmentThreadShells } from "../state/threads";
 import {
@@ -147,12 +149,28 @@ export function startThreadNotifications(
   let notificationSequence = 0;
   let excludedEnvironmentIds: ReadonlySet<EnvironmentId> = new Set();
   let scopedProjectKeys: ReadonlySet<string> | null = null;
+  let messagesResolver: MessageResolver = mSource;
+  let disposed = false;
+  void getMessages().then((resolved) => {
+    if (!disposed) {
+      messagesResolver = resolved;
+    }
+  });
   const inSidebarScope = (
     environmentId: EnvironmentId,
     thread: Pick<EnvironmentThreadShell, "projectId">,
   ) =>
     !excludedEnvironmentIds.has(environmentId) &&
     (scopedProjectKeys === null || scopedProjectKeys.has(`${environmentId}:${thread.projectId}`));
+
+  const openThread = (environmentId: EnvironmentId, threadId: ThreadId) => {
+    const threadRef = { environmentId, threadId };
+    if (revealThreadPopout(threadRef)) return;
+    void router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId, threadId },
+    });
+  };
 
   const activeThread = () =>
     (router.state.matches.at(-1)?.params ?? {}) as {
@@ -692,10 +710,37 @@ export function startThreadNotifications(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
     );
+    const seenForkCacheMissIds = new Set<string>();
+    const unsubscribeForkCacheMiss = registry.subscribe(
+      serverEnvironment.forkCacheMiss({ environmentId, input: {} }),
+      (result) => {
+        const payload = AsyncResult.getOrElse(result, () => null);
+        if (payload === null || seenForkCacheMissIds.has(payload.recordId)) return;
+        seenForkCacheMissIds.add(payload.recordId);
+        if (seenForkCacheMissIds.size > 256) {
+          const oldest = seenForkCacheMissIds.values().next().value;
+          if (oldest !== undefined) seenForkCacheMissIds.delete(oldest);
+        }
+        if (!getClientSettings().inAppNotificationsEnabled) return;
+        const toastId = toastManager.add({
+          type: payload.severity,
+          title: payload.title,
+          description: payload.message,
+          actionProps: {
+            children: messagesResolver(msg("Open fork")),
+            onClick: () => {
+              toastManager.close(toastId);
+              openThread(environmentId, payload.forkThreadId);
+            },
+          },
+        });
+      },
+    );
     entry.unsubscribe = () => {
       unsubscribeShell();
       unsubscribeRequests();
       unsubscribeDelegated();
+      unsubscribeForkCacheMiss();
       entry.gate.clear();
     };
     return entry;
@@ -833,6 +878,7 @@ export function startThreadNotifications(
 
   void nativeNotifications?.setReady(true).catch(() => undefined);
   return () => {
+    disposed = true;
     unsubscribeHydration?.();
     stopNativeEvents?.();
     void nativeNotifications?.setReady(false).catch(() => undefined);

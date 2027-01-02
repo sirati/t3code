@@ -195,6 +195,7 @@ export interface OpenHarnessOptions {
   readonly initialNativeThreadId?: string;
   readonly requireExistingSession?: boolean;
   readonly initialProviderItemIdentityVersion?: 2;
+  readonly initialNativeMetadata?: ProviderAdapter.ProviderAdapterOpenSessionInput["initialNativeMetadata"];
 }
 
 export interface StartTurnOptions {
@@ -426,6 +427,9 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
     ...(options.initialProviderItemIdentityVersion === undefined
       ? {}
       : { initialProviderItemIdentityVersion: options.initialProviderItemIdentityVersion }),
+    ...(options.initialNativeMetadata === undefined
+      ? {}
+      : { initialNativeMetadata: options.initialNativeMetadata }),
   });
 
   const recorded: Array<ProviderAdapter.ProviderAdapterEvent> = [];

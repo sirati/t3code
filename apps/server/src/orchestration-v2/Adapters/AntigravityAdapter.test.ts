@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Tests run the native status fixture on a loopback HTTP server and sqlite step logs.
 import * as NodeHttp from "node:http";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -16,7 +17,10 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2ProviderThread,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -66,7 +70,12 @@ import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
-import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
+import {
+  ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
+  CliproxyAccountPinStore,
+  deriveAntigravityRelayInstanceId,
+  makeCliproxyAccountPinStore,
+} from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as EventSink from "../EventSink.ts";
@@ -422,8 +431,10 @@ interface OpenAgyOptions {
   readonly modelSelection?: ModelSelection;
   readonly models?: AntigravityAdapterOptions["models"];
   readonly initialNativeThreadId?: string;
+  readonly initialNativeMetadata?: OrchestrationV2ProviderThread["nativeMetadata"];
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly onSessionEvent?: AntigravityAdapterOptions["onSessionEvent"];
+  readonly resolveRelayAccount?: AntigravityAdapterOptions["resolveRelayAccount"];
   readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
   readonly enableContinuation?: boolean;
   readonly ensureThread?: boolean;
@@ -475,6 +486,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.supportsNativeGoals ? { supportsNativeGoals: options.supportsNativeGoals } : {}),
     ...(options.onSessionEvent ? { onSessionEvent: options.onSessionEvent } : {}),
+    ...(options.resolveRelayAccount ? { resolveRelayAccount: options.resolveRelayAccount } : {}),
     ...(options.enableContinuation === false
       ? {}
       : {
@@ -555,6 +567,9 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     ...(options.runtimePolicy ? { runtimePolicy: options.runtimePolicy } : {}),
     ...(options.initialNativeThreadId
       ? { initialNativeThreadId: options.initialNativeThreadId }
+      : {}),
+    ...(options.initialNativeMetadata !== undefined
+      ? { initialNativeMetadata: options.initialNativeMetadata }
       : {}),
   });
   const thread = options.ensureThread === false ? undefined : yield* harness.ensureThread();
@@ -1149,6 +1164,163 @@ describe("AntigravityAdapter profile MCP wait", () => {
       assert.isTrue(yield* Deferred.isDone(steerDispatched));
       assert.deepEqual(yield* Fiber.join(first), { stopReason: "cancelled" });
       assert.deepEqual(sent, ["A"]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "does not block steers behind startOrder on a reattached kept session while the adopted prompt is quiet",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const random = yield* SecureRandom.SecureRandom;
+        const profileDirectory = yield* fileSystem.makeTempDirectoryScoped();
+        const providerSessionId = ProviderSessionId.make("provider-session:reattach-steer");
+        const sent: Array<string> = [];
+        const adoptedEntered = yield* Deferred.make<void>();
+        const finishAdopted = yield* Deferred.make<void>();
+        const inner = {
+          prompt: (payload: { prompt: ReadonlyArray<{ text?: string }> }) =>
+            Effect.gen(function* () {
+              const text = payload.prompt[0]?.text ?? "";
+              sent.push(text);
+              if (text === "adopted") {
+                yield* Deferred.succeed(adoptedEntered, undefined);
+                yield* Deferred.await(finishAdopted);
+              }
+              return END_TURN;
+            }),
+          cancel: Effect.void,
+          handleSessionUpdate: () => Effect.void,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const flavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-reattach-steer-test"),
+          random,
+          fileSystem,
+          path,
+          host: undefined as never,
+          selfInvocation: undefined as never,
+          makeRuntime: () => Effect.succeed(inner),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          profileDirectory,
+          isReattaching: (sid) => sid === providerSessionId,
+        });
+        const runtime = yield* flavor.makeRuntime({
+          cwd: profileDirectory,
+          mcpServers: [],
+          session: { providerSessionId, activity: Effect.undefined },
+        } as unknown as Parameters<typeof flavor.makeRuntime>[0]);
+        yield* runtime.handleSessionUpdate(() => Effect.void);
+
+        const adopted = yield* Effect.forkChild(
+          runtime.prompt({ prompt: [{ type: "text", text: "adopted" }] }),
+          { startImmediately: true },
+        );
+        yield* Deferred.await(adoptedEntered);
+        // No session update arrives after reattach; a steer must still reach agy immediately.
+        const steerResult = yield* runtime.prompt({ prompt: [{ type: "text", text: "steer" }] });
+        assert.deepEqual(steerResult, END_TURN);
+        assert.deepEqual(sent, ["adopted", "steer"]);
+
+        yield* Deferred.succeed(finishAdopted, undefined);
+        yield* Fiber.join(adopted);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("skips the workspace-mismatch resume guard when reattaching a live kept session", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const random = yield* SecureRandom.SecureRandom;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const profileDirectory = path.join(root, "profile");
+      const originalWorkspace = path.join(root, "original-repo");
+      const worktreeWorkspace = path.join(root, "worktree");
+      yield* fileSystem.makeDirectory(originalWorkspace, { recursive: true });
+      yield* fileSystem.makeDirectory(worktreeWorkspace, { recursive: true });
+      const conversationsDir = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fileSystem.makeDirectory(conversationsDir, { recursive: true });
+      const resumeSessionId = "11111111-2222-4333-8444-555555555555";
+      const varint = (value: number): number[] => {
+        const bytes: number[] = [];
+        while (value >= 0x80) {
+          bytes.push((value & 0x7f) | 0x80);
+          value = Math.floor(value / 0x80);
+        }
+        return [...bytes, value];
+      };
+      const protoField = (field: number, value: string | Uint8Array) => {
+        const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+        return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
+      };
+      const uri = NodeURL.pathToFileURL(originalWorkspace).href;
+      const blob = Uint8Array.from([
+        ...protoField(1, Uint8Array.from(protoField(1, uri))),
+        ...protoField(6, resumeSessionId),
+        ...protoField(7, uri),
+      ]);
+      const db = new NodeSqlite.DatabaseSync(path.join(conversationsDir, `${resumeSessionId}.db`));
+      try {
+        db.exec("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)");
+        db.prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)").run(
+          "main",
+          blob,
+        );
+      } finally {
+        db.close();
+      }
+
+      const providerSessionId = ProviderSessionId.make("provider-session:reattach-workspace");
+      let startCalls = 0;
+      const inner = {
+        start: () =>
+          Effect.sync(() => {
+            startCalls += 1;
+            return {
+              sessionId: resumeSessionId,
+              initializeResult: defaultAcpInitializeResult,
+              sessionSetupResult: { sessionId: resumeSessionId },
+            };
+          }),
+      } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+      const makeFlavor = (reattaching: boolean) =>
+        makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-reattach-ws-test"),
+          random,
+          fileSystem,
+          path,
+          host: undefined as never,
+          selfInvocation: undefined as never,
+          makeRuntime: () => Effect.succeed(inner),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          profileDirectory,
+          isReattaching: () => reattaching,
+        });
+
+      // Fresh cold resume in a moved worktree still rejects so the adapter starts fresh.
+      const coldRuntime = yield* makeFlavor(false).makeRuntime({
+        cwd: worktreeWorkspace,
+        resumeSessionId,
+        mcpServers: [],
+        session: { providerSessionId, activity: Effect.undefined },
+      } as unknown as Parameters<AcpAdapterFlavor["makeRuntime"]>[0]);
+      const coldExit = yield* Effect.exit(coldRuntime.start());
+      assert.isTrue(Exit.isFailure(coldExit));
+      assert.strictEqual(startCalls, 0);
+
+      // Live reattachment skips the workspace check and attaches in place.
+      const keptRuntime = yield* makeFlavor(true).makeRuntime({
+        cwd: worktreeWorkspace,
+        resumeSessionId,
+        mcpServers: [],
+        session: { providerSessionId, activity: Effect.undefined },
+      } as unknown as Parameters<AcpAdapterFlavor["makeRuntime"]>[0]);
+      const started = yield* keptRuntime.start();
+      assert.strictEqual(started.sessionId, resumeSessionId);
+      assert.strictEqual(startCalls, 1);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });
@@ -2005,6 +2177,8 @@ describe("AntigravityAdapter work after the prompt ends", () => {
           inputTokens: 385,
           cachedInputTokens: 350,
           cacheCreationTokens: 0,
+          firstStepInputTokens: 110,
+          firstStepCachedInputTokens: 100,
           outputTokens: 20,
           reasoningTokens: 8,
         },
@@ -2027,7 +2201,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
         agy.harness
           .turnItems(turn)
           .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId)?.status;
-      // The command still runs in agy; its own exit settles the row.
+      // The command still runs in agy; keep the live session pinned until its own exit settles the row.
       assert.equal(commandStatus(), "running");
       // Its exit may never be reported, so it must not pin the session or block worktree switches.
       assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
@@ -2271,6 +2445,8 @@ describe("AntigravityAdapter work after the prompt ends", () => {
           inputTokens: 275,
           cachedInputTokens: 250,
           cacheCreationTokens: 0,
+          firstStepInputTokens: 110,
+          firstStepCachedInputTokens: 100,
           outputTokens: 14,
           reasoningTokens: 5,
         },
@@ -3942,6 +4118,8 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
           inputTokens: 110,
           cachedInputTokens: 100,
           cacheCreationTokens: 0,
+          firstStepInputTokens: 110,
+          firstStepCachedInputTokens: 100,
           outputTokens: 8,
           reasoningTokens: 3,
         });
@@ -3969,6 +4147,8 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
           inputTokens: 220,
           cachedInputTokens: 200,
           cacheCreationTokens: 0,
+          firstStepInputTokens: 220,
+          firstStepCachedInputTokens: 200,
           outputTokens: 10,
           reasoningTokens: 4,
         });
@@ -4016,6 +4196,8 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
           inputTokens: 440,
           cachedInputTokens: 400,
           cacheCreationTokens: 0,
+          firstStepInputTokens: 440,
+          firstStepCachedInputTokens: 400,
           outputTokens: 12,
           reasoningTokens: 6,
         });
@@ -5012,4 +5194,608 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
       }).pipe(Effect.provide(layerSession)),
   );
+
+  describe("post-settle continuation outcome checks", () => {
+    const QUOTA_ERROR_STEP =
+      "RESOURCE_EXHAUSTED (code 429): Exhausted quota. Details: [map[reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2030-01-01T00:00:00Z]]";
+
+    it.effect(
+      "fails a post-settle continuation promptly with usage_limit when the error step lands before the continuation turn starts",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-cont-quota-immediate-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            {
+              profileDirectory: profile.dir,
+              onFollowUpPrompt: ({ send }) =>
+                send(u.msg("Resumed cleanly.")).pipe(
+                  Effect.andThen(send(AGY_USAGE)),
+                  Effect.as(END_TURN),
+                ),
+            },
+          );
+
+          const t1 = yield* agy.thread.turn("start background job");
+          assert.equal(t1.terminal.status, "completed");
+
+          // Background job finishes and wakes agy, which writes step_type=17 and emits the quota
+          // banner before T3 starts the continuation turn.
+          yield* agy.send(u.cmdDone(agy.command));
+          yield* profile.appendStep(101, 3, "[Message] background task finished");
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 1);
+
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("Background task completed.", agy.continuation);
+          yield* TestClock.adjust("3 seconds");
+          const contTerminal = yield* cont.awaitTerminal();
+          assert.equal(contTerminal.status, "failed");
+          assert.equal(contTerminal.failure?.class, "usage_limit");
+          assert.equal(contTerminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+          assert.equal(contTerminal.threadDisposition, "reusable");
+
+          // A later wake on the condemned runtime must not offer another continuation.
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 1);
+
+          // Auto-resume starts a fresh runtime and completes cleanly.
+          yield* profile.writePlannerStep(5);
+          const resumed = yield* agy.thread.turn("Continue where you left off.");
+          assert.equal(resumed.terminal.status, "completed");
+          assert.equal(agy.spawnCount(), 2);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "fails a post-settle continuation with usage_limit when quota is exhausted mid-continuation, while letting a slow clean reply finish",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-cont-quota-mid-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            { profileDirectory: profile.dir },
+          );
+
+          yield* agy.thread.turn("start job");
+          yield* agy.send(u.cmdDone(agy.command));
+          assert.lengthOf(agy.offers, 1);
+
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("Background task completed.", agy.continuation);
+
+          // A slow open reply with no error step must stay open past the 3s early probe.
+          yield* agy.send(u.msg("Working on the result..."));
+          yield* TestClock.adjust("10 seconds");
+
+          // Now the next planner call inside the continuation hits quota with no usage_update.
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          yield* TestClock.adjust("3 seconds");
+
+          const contTerminal = yield* cont.awaitTerminal();
+          assert.equal(contTerminal.status, "failed");
+          assert.equal(contTerminal.failure?.class, "usage_limit");
+          assert.equal(contTerminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "does not offer a phantom post-settle continuation after a usage_limit turn condemns the runtime",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-condemned-no-cont-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openAgyHarness({
+            profileDirectory: profile.dir,
+            runtime: {
+              onPrompt: Effect.fn("quotaFail.onPrompt")(function* (_payload, _opts, ctrl) {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_bg",
+                  kind: "execute",
+                  title: "sleep 60",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "sleep 60", IsDaemon: true, WaitMsBeforeAsync: 500 },
+                } as EffectAcpSchema.SessionUpdate);
+                yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+                yield* ctrl.emitSessionUpdate(
+                  u.msg("\n⚠ You have exhausted your quota on this model.\n"),
+                );
+                return END_TURN;
+              }),
+            },
+          });
+
+          const t1 = yield* agy.thread.turn("run job");
+          assert.equal(t1.terminal.status, "failed");
+          assert.equal(t1.terminal.failure?.class, "usage_limit");
+
+          // Late background completion + wake from the old process must not overwrite the failed run.
+          yield* agy.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_bg",
+            status: "completed",
+          } as EffectAcpSchema.SessionUpdate);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 0);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "fails a deferred-finalize prompt turn when a post-settle wake hits quota before the turn closes",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-deferred-prompt-quota-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { WaitMsBeforeAsync: 10000 },
+            { profileDirectory: profile.dir },
+          );
+
+          const t1 = yield* agy.thread.startTurn("run awaited command");
+          yield* agy.awaitPromptSettled();
+
+          // The awaited command finishes inside the same turn, then agy's wake hits quota.
+          yield* agy.send(u.cmdDone(agy.command));
+          yield* profile.appendStep(101, 3, "[Message] command completed");
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          yield* TestClock.adjust("3 seconds");
+
+          const terminal = yield* t1.awaitTerminal();
+          assert.equal(terminal.status, "failed");
+          assert.equal(terminal.failure?.class, "usage_limit");
+          assert.equal(terminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect.each([
+      { label: "running planner step", kind: "running_planner" as const },
+      { label: "planner step with pending tool calls", kind: "planner_tool_call" as const },
+      {
+        label: "auto-compaction checkpoint after planner response",
+        kind: "auto_compaction" as const,
+      },
+    ])(
+      "keeps a post-settle continuation open past 3s after intermediate usage_update on $label",
+      ({ kind }) =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-cont-in-progress-");
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            {
+              profileDirectory: profile.dir,
+              beforeFirstPromptEnds: profile.writePlannerStep(1, { status: 3 }),
+            },
+          );
+
+          const t1 = yield* agy.thread.turn("start background job");
+          assert.equal(t1.terminal.status, "completed");
+
+          yield* agy.send(u.cmdDone(agy.command));
+          assert.lengthOf(agy.offers, 1);
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("Background task completed.", agy.continuation);
+
+          yield* profile.appendStep(101, 3, "[Message] background task finished");
+          if (kind === "running_planner") {
+            yield* profile.writePlannerStep(3, { status: 2 });
+          } else if (kind === "planner_tool_call") {
+            yield* profile.writePlannerStep(3, { status: 3, withToolCall: true });
+          } else {
+            yield* profile.writePlannerStep(3, { status: 3 });
+            yield* profile.appendStep(23, 3, "Summary.");
+          }
+          yield* agy.send(u.msg("Working on the wake..."));
+          yield* agy.send(AGY_USAGE);
+          yield* TestClock.adjust("5 seconds");
+          yield* Effect.yieldNow;
+
+          const contTurnId = yield* cont.providerTurnId;
+          assert.isUndefined(
+            agy.harness
+              .eventsOf("provider_turn.updated")
+              .find(
+                (e) => e.providerTurn.id === contTurnId && e.providerTurn.status === "completed",
+              ),
+          );
+
+          yield* agy.send(u.msg("Final continuation answer."));
+          yield* profile.writePlannerStep(5, { status: 3 });
+          yield* agy.send(AGY_USAGE);
+          yield* TestClock.adjust("3 seconds");
+          assert.equal((yield* cont.awaitTerminal()).status, "completed");
+          assert.include(agy.harness.assistantText(cont), "Final continuation answer.");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "keeps a normal settled prompt open after promptSettledWithBackgroundWork while a waited command runs",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-settled-no-detach-");
+          const agy = yield* openRunningCommand(
+            { WaitMsBeforeAsync: 10000 },
+            {
+              profileDirectory: profile.dir,
+              beforeFirstPromptEnds: profile.writePlannerStep(0, { status: 3 }),
+            },
+          );
+
+          const turn = yield* agy.thread.startTurn("chart");
+          yield* agy.awaitPromptSettled();
+          yield* Queue.take(agy.promptSettledWithBackgroundWork);
+          yield* TestClock.adjust("15 seconds");
+          yield* Effect.yieldNow;
+
+          const turnId = yield* turn.providerTurnId;
+          assert.isUndefined(
+            agy.harness
+              .eventsOf("provider_turn.updated")
+              .find((e) => e.providerTurn.id === turnId && e.providerTurn.status === "completed"),
+          );
+
+          yield* agy.send(u.cmdDone(agy.command));
+          yield* agy.send(u.msg("Here is the chart."));
+          yield* profile.writePlannerStep(1, { status: 3 });
+          yield* agy.send(AGY_USAGE);
+          yield* TestClock.adjust("3 seconds");
+          assert.equal((yield* turn.awaitTerminal()).status, "completed");
+          assert.include(agy.harness.assistantText(turn), "Here is the chart.");
+          assert.lengthOf(agy.offers, 0);
+        }).pipe(Effect.provide(layerSession)),
+    );
+  });
+
+  describe("AntigravityAdapter CLIProxy per-runtime relay instance and account resolver", () => {
+    it.effect(
+      "assigns a fresh relayInstance per runtime, passes session context to resolveRelayAccount, and unregisters on dispose",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-agy-relay-resolver");
+          const seenRuntimeInstances: Array<string | undefined> = [];
+          const seenLookups: Array<{
+            readonly relayInstance?: string | undefined;
+            readonly acpSessionId?: string | undefined;
+            readonly profileMcpLogFile?: string | undefined;
+          }> = [];
+          const profile = yield* makeAgyProfile("t3-agy-relay-resolver-");
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const agy = yield* openAgyHarness({
+                threadId,
+                profileDirectory: profile.dir,
+                resolveRelayAccount: (lookup) => {
+                  seenLookups.push({
+                    relayInstance: lookup.relayInstance,
+                    acpSessionId: lookup.acpSessionId,
+                    profileMcpLogFile: lookup.profileMcpLogFile,
+                  });
+                  return Effect.succeed(
+                    lookup.relayInstance && lookup.acpSessionId
+                      ? `auth-${lookup.relayInstance}`
+                      : undefined,
+                  );
+                },
+                runtime: (_index, runtimeInput) => {
+                  seenRuntimeInstances.push(runtimeInput.relayInstance);
+                  return { sessionId: "cascade-live-42" };
+                },
+              });
+              yield* agy.thread.turn("hello");
+              const resolved = yield* pinStore.resolveBoundAccount(threadId);
+              assert.isDefined(seenRuntimeInstances[0]);
+              assert.equal(resolved, `auth-${seenRuntimeInstances[0]}`);
+              assert.deepEqual(seenLookups, [
+                {
+                  relayInstance: seenRuntimeInstances[0],
+                  acpSessionId: "cascade-live-42",
+                  profileMcpLogFile: seenLookups[0]?.profileMcpLogFile,
+                },
+              ]);
+              assert.isDefined(seenLookups[0]?.profileMcpLogFile);
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, pinStore)),
+          );
+
+          // After scope close, the live resolver is unregistered (no new lookup calls).
+          const countBefore = seenLookups.length;
+          yield* pinStore.resolveBoundAccount(threadId);
+          assert.equal(seenLookups.length, countBefore);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "persists and reuses stable relayInstance and serving account across non-keeper respawns while isolating fresh sessions and forks",
+      () =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make("thread-agy-relay-persist");
+          const forkThreadId = ThreadId.make("thread-agy-relay-fork");
+          const directForkThreadId = ThreadId.make("thread-agy-relay-direct-fork");
+          const freshThreadId = ThreadId.make("thread-agy-relay-fresh");
+          const persistedSessionId = "cascade-persist-1";
+          const legacySessionId = "cascade-legacy-9";
+
+          // 1. Initial turn persists cliproxyRelayInstanceId + cliproxyServingAccountId on providerThread.nativeMetadata.
+          let firstRelayInstance: string | undefined;
+          let persistedMetadata: OrchestrationV2ProviderThread["nativeMetadata"] = null;
+          const initialPinStore = makeCliproxyAccountPinStore();
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const spawns: Array<{
+                readonly relayInstance?: string | undefined;
+                readonly pinAccount?: string | undefined;
+              }> = [];
+              const agy = yield* openAgyHarness({
+                threadId,
+                resolveRelayAccount: () => Effect.succeed("auth-serving-1@example.com"),
+                runtime: (_index, runtimeInput) => {
+                  spawns.push({
+                    relayInstance: runtimeInput.relayInstance,
+                    pinAccount: runtimeInput.pinAccount,
+                  });
+                  return { sessionId: persistedSessionId };
+                },
+              });
+              yield* agy.thread.turn("turn 1");
+              firstRelayInstance = spawns[0]?.relayInstance;
+              assert.isString(firstRelayInstance);
+              assert.isUndefined(spawns[0]?.pinAccount);
+              persistedMetadata = agy.thread.currentProviderThread().nativeMetadata;
+              assert.equal(persistedMetadata?.cliproxyRelayInstanceId, firstRelayInstance);
+              assert.equal(
+                persistedMetadata?.cliproxyServingAccountId,
+                "auth-serving-1@example.com",
+              );
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, initialPinStore)),
+          );
+
+          // 2. Respawn with a fresh empty CliproxyAccountPinStore (simulating T3 server restart / non-keeper respawn):
+          // reuses persisted relayInstance AND passes soft /account/<lastServingAccount> affinity,
+          // then updates cliproxyServingAccountId if CLIProxyAPI fails over to another account.
+          let updatedMetadata: OrchestrationV2ProviderThread["nativeMetadata"] = null;
+          let resumedProviderThread: OrchestrationV2ProviderThread | undefined;
+          const restartedPinStore = makeCliproxyAccountPinStore();
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const spawns: Array<{
+                readonly relayInstance?: string | undefined;
+                readonly pinAccount?: string | undefined;
+              }> = [];
+              const agy = yield* openAgyHarness({
+                threadId,
+                initialNativeThreadId: persistedSessionId,
+                initialNativeMetadata: persistedMetadata,
+                resolveRelayAccount: () => Effect.succeed("auth-failover-2@example.com"),
+                runtime: (_index, runtimeInput) => {
+                  spawns.push({
+                    relayInstance: runtimeInput.relayInstance,
+                    pinAccount: runtimeInput.pinAccount,
+                  });
+                  return {
+                    sessionId: persistedSessionId,
+                    initializeResult: agyInit(undefined, {
+                      agentCapabilities: {
+                        loadSession: true,
+                        sessionCapabilities: { resume: {}, fork: {} },
+                        promptCapabilities: { image: true, audio: false, embeddedContext: true },
+                      },
+                    }),
+                    onResumeSession: (id) => Effect.succeed(agyStartResult(id)),
+                    onForkSession: () => Effect.succeed(agyStartResult("cascade-direct-fork-1")),
+                  };
+                },
+              });
+              yield* agy.thread.turn("turn 2 after restart");
+              assert.deepEqual(spawns, [
+                {
+                  relayInstance: firstRelayInstance,
+                  pinAccount: "auth-serving-1@example.com",
+                },
+              ]);
+              resumedProviderThread = agy.thread.currentProviderThread();
+              updatedMetadata = resumedProviderThread.nativeMetadata;
+              assert.equal(updatedMetadata?.cliproxyRelayInstanceId, firstRelayInstance);
+              assert.equal(
+                updatedMetadata?.cliproxyServingAccountId,
+                "auth-failover-2@example.com",
+              );
+
+              // Direct fork on the parent's live session gets a distinct relayInstance while retaining soft account affinity.
+              const directFork = yield* agy.harness.session.forkThread({
+                sourceProviderThread: resumedProviderThread,
+                targetThreadId: directForkThreadId,
+              });
+              assert.equal(
+                directFork.nativeMetadata?.cliproxyRelayInstanceId,
+                deriveAntigravityRelayInstanceId("cascade-direct-fork-1"),
+              );
+              assert.notEqual(
+                directFork.nativeMetadata?.cliproxyRelayInstanceId,
+                firstRelayInstance,
+              );
+              assert.equal(
+                directFork.nativeMetadata?.cliproxyServingAccountId,
+                "auth-failover-2@example.com",
+              );
+              assert.equal(
+                restartedPinStore.getPinnedAccount(directForkThreadId),
+                "auth-failover-2@example.com",
+              );
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, restartedPinStore)),
+          );
+
+          // 3. Legacy session resume without persisted metadata derives a deterministic relayInstance and probes serving account pre-spawn.
+          const expectedLegacyRelay = deriveAntigravityRelayInstanceId(legacySessionId);
+          assert.isString(expectedLegacyRelay);
+          for (const attempt of [1, 2]) {
+            const legacyPinStore = makeCliproxyAccountPinStore();
+            const legacySpawns: Array<{
+              readonly relayInstance?: string | undefined;
+              readonly pinAccount?: string | undefined;
+            }> = [];
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const agy = yield* openAgyHarness({
+                  threadId: ThreadId.make(`thread-agy-legacy-${attempt}`),
+                  initialNativeThreadId: legacySessionId,
+                  resolveRelayAccount: (lookup) =>
+                    Effect.succeed(
+                      lookup.relayInstance === expectedLegacyRelay &&
+                        lookup.acpSessionId === legacySessionId
+                        ? "auth-legacy-probed@example.com"
+                        : undefined,
+                    ),
+                  runtime: (_index, runtimeInput) => {
+                    legacySpawns.push({
+                      relayInstance: runtimeInput.relayInstance,
+                      pinAccount: runtimeInput.pinAccount,
+                    });
+                    return {
+                      sessionId: legacySessionId,
+                      onResumeSession: (id) => Effect.succeed(agyStartResult(id)),
+                    };
+                  },
+                });
+                yield* agy.thread.turn(`legacy respawn ${attempt}`);
+                assert.deepEqual(legacySpawns, [
+                  {
+                    relayInstance: expectedLegacyRelay,
+                    pinAccount: "auth-legacy-probed@example.com",
+                  },
+                ]);
+              }).pipe(Effect.provideService(CliproxyAccountPinStore, legacyPinStore)),
+            );
+          }
+
+          // 4. Fresh session and dedicated-session native fork get brand-new relayInstance IDs (never parent's),
+          // while the fork still spawns with soft parent account affinity.
+          const forkPinStore = makeCliproxyAccountPinStore();
+          forkPinStore.pinThreadAccount(forkThreadId, "auth-failover-2@example.com");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const forkSpawns: Array<{
+                readonly relayInstance?: string | undefined;
+                readonly pinAccount?: string | undefined;
+              }> = [];
+              const forkHarness = yield* openAgyHarness({
+                threadId: forkThreadId,
+                ensureThread: false,
+                runtime: (_index, runtimeInput) => {
+                  forkSpawns.push({
+                    relayInstance: runtimeInput.relayInstance,
+                    pinAccount: runtimeInput.pinAccount,
+                  });
+                  return {
+                    sessionId: "cascade-dedicated-fork-2",
+                    initializeResult: agyInit(undefined, {
+                      agentCapabilities: {
+                        loadSession: true,
+                        sessionCapabilities: { resume: {}, fork: {} },
+                        promptCapabilities: { image: true, audio: false, embeddedContext: true },
+                      },
+                    }),
+                    onForkSession: () => Effect.succeed(agyStartResult("cascade-dedicated-fork-2")),
+                  };
+                },
+              });
+              const forked = yield* forkHarness.harness.session.forkThread({
+                sourceProviderThread: resumedProviderThread!,
+                targetThreadId: forkThreadId,
+              });
+              assert.equal(forkSpawns.length, 1);
+              assert.isString(forkSpawns[0]?.relayInstance);
+              assert.notEqual(forkSpawns[0]?.relayInstance, firstRelayInstance);
+              assert.equal(forkSpawns[0]?.pinAccount, "auth-failover-2@example.com");
+              assert.equal(
+                forked.nativeMetadata?.cliproxyRelayInstanceId,
+                forkSpawns[0]?.relayInstance,
+              );
+              assert.equal(
+                forked.nativeMetadata?.cliproxyServingAccountId,
+                "auth-failover-2@example.com",
+              );
+
+              const freshSpawns: Array<string | undefined> = [];
+              yield* openAgyHarness({
+                threadId: freshThreadId,
+                runtime: (_index, runtimeInput) => {
+                  freshSpawns.push(runtimeInput.relayInstance);
+                  return { sessionId: "cascade-fresh-3" };
+                },
+              });
+              assert.isString(freshSpawns[0]);
+              assert.notEqual(freshSpawns[0], firstRelayInstance);
+              assert.notEqual(freshSpawns[0], forkSpawns[0]?.relayInstance);
+              assert.notEqual(freshSpawns[0], expectedLegacyRelay);
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, forkPinStore)),
+          );
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "reuses relayInstance and serving account when recycling the runtime after Stop",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-agy-relay-stop-recycle");
+          const spawns: Array<{
+            readonly relayInstance?: string | undefined;
+            readonly pinAccount?: string | undefined;
+          }> = [];
+          const promptStarted = yield* Deferred.make<void>();
+          const promptCancelled = yield* Deferred.make<void>();
+          let promptCount = 0;
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const agy = yield* openAgyHarness({
+                threadId,
+                resolveRelayAccount: () => Effect.succeed("auth-stay-1@example.com"),
+                runtime: (_index, runtimeInput) => {
+                  spawns.push({
+                    relayInstance: runtimeInput.relayInstance,
+                    pinAccount: runtimeInput.pinAccount,
+                  });
+                  return {
+                    sessionId: SESSION_ID,
+                    onResumeSession: (id) => Effect.succeed(agyStartResult(id)),
+                    onCancel: () =>
+                      Deferred.succeed(promptCancelled, undefined).pipe(Effect.asVoid),
+                    onPrompt: Effect.fn("relayStopRecycle.onPrompt")(function* () {
+                      promptCount += 1;
+                      if (promptCount === 2) {
+                        yield* Deferred.succeed(promptStarted, undefined);
+                        yield* Deferred.await(promptCancelled);
+                        return { stopReason: "cancelled" as const };
+                      }
+                      return END_TURN;
+                    }),
+                  };
+                },
+              });
+
+              // Turn 1 settles and records serving account.
+              yield* agy.thread.turn("turn 1");
+              // Turn 2 is interrupted with runtime restart requested, then Turn 3 respawns agy.
+              const turn2 = yield* agy.thread.startTurn("turn 2");
+              yield* Deferred.await(promptStarted);
+              yield* turn2.interrupt({ requestRuntimeRestart: true });
+              assert.equal((yield* turn2.awaitTerminal()).status, "interrupted");
+              assert.equal((yield* agy.thread.turn("turn 3")).terminal.status, "completed");
+
+              assert.equal(spawns.length, 2);
+              assert.isString(spawns[0]?.relayInstance);
+              assert.equal(spawns[1]?.relayInstance, spawns[0]?.relayInstance);
+              assert.equal(spawns[1]?.pinAccount, "auth-stay-1@example.com");
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, pinStore)),
+          );
+        }).pipe(Effect.provide(layerSession)),
+    );
+  });
 });

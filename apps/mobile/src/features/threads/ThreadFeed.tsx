@@ -491,6 +491,13 @@ export interface ThreadFeedHistoryControls {
   readonly hasDeferredTurnWork: boolean;
 }
 
+export interface ThreadSpawnerLink {
+  readonly title: string;
+  readonly environmentLabel?: string;
+  readonly targetEnvironmentId: EnvironmentId | null;
+  readonly targetThreadId: ThreadId | null;
+}
+
 export interface ThreadFeedProps {
   readonly childThreadInputs?: ThreadFeedDisplay["childThreadInputs"];
   readonly activeAgentCount?: number;
@@ -536,6 +543,7 @@ export interface ThreadFeedProps {
   readonly fitShortFeedToViewport?: boolean;
   readonly contentBottomInset?: number;
   readonly historyControls?: ThreadFeedHistoryControls;
+  readonly spawnerLink?: ThreadSpawnerLink | null;
   readonly contentMaxWidth?: number;
   readonly contentSideInsets?: { readonly left: number; readonly right: number };
   readonly layoutVariant?: LayoutVariant;
@@ -5658,6 +5666,26 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                 {props.historyControls ? (
                   <ThreadFeedLoadEarlierControl {...props.historyControls} />
                 ) : null}
+                {props.spawnerLink ? (
+                  <ThreadSpawnerDivider
+                    link={props.spawnerLink}
+                    iconColor={iconSubtleColor}
+                    onOpen={
+                      props.spawnerLink.targetEnvironmentId !== null &&
+                      props.spawnerLink.targetThreadId !== null
+                        ? () => {
+                            void Haptics.selectionAsync();
+                            openThreadLink(
+                              scopeThreadRef(
+                                props.spawnerLink!.targetEnvironmentId!,
+                                props.spawnerLink!.targetThreadId!,
+                              ),
+                            );
+                          }
+                        : undefined
+                    }
+                  />
+                ) : null}
               </>
             }
             ListFooterComponent={
@@ -5739,6 +5767,40 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     </PresentationSource>
   );
 });
+
+function ThreadSpawnerDivider(props: {
+  readonly link: ThreadSpawnerLink;
+  readonly iconColor: ColorValue;
+  readonly onOpen?: (() => void) | undefined;
+}) {
+  const gt = useGT();
+  const detail = props.link.environmentLabel
+    ? gt`${{ title: props.link.title }} on ${{ environment: props.link.environmentLabel }}`
+    : props.link.title;
+  return (
+    <ThreadContextDivider
+      label={gt({
+        context: "divider label; the spawning thread title follows as a link",
+      })`Spawned by`}
+      icon="robot"
+      iconColor={props.iconColor}
+    >
+      {props.onOpen ? (
+        <Pressable
+          accessibilityRole="link"
+          accessibilityLabel={gt`Open spawning thread`}
+          hitSlop={8}
+          className="shrink active:opacity-70"
+          onPress={props.onOpen}
+        >
+          <Text className="font-t3-medium text-xs text-foreground underline">{detail}</Text>
+        </Pressable>
+      ) : (
+        <Text className="shrink text-xs text-foreground-muted">{detail}</Text>
+      )}
+    </ThreadContextDivider>
+  );
+}
 
 function ThreadFeedGapControl(props: { loading?: boolean; onLoad: () => Promise<unknown> }) {
   const gt = useGT();

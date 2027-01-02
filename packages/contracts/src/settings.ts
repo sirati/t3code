@@ -1,3 +1,10 @@
+import {
+  DEFAULT_WORKSPACE_PROFILE,
+  DEFAULT_WORKSPACE_PROFILE_ID,
+  T3WorkspaceProfileId,
+  T3WorkspaceProfiles,
+  type T3WorkspaceProfile,
+} from "./workspaceProfiles.ts";
 import { ReadAloudPreference } from "./readAloud.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
@@ -82,6 +89,16 @@ import {
   McpServerProjectOverrides,
   McpServers,
 } from "./agentTools.ts";
+import {
+  DEFAULT_THREAD_VIEW_ID,
+  MailboxQueueDeferrals,
+  SyncedSettingUpdatedAt,
+  type MailboxQueueDeferral,
+  ThreadViewId,
+  ThreadViews,
+  type ThreadView,
+} from "./threadViews.ts";
+import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -660,6 +677,16 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   sidebarThreadSortOrder: SidebarThreadSortOrder.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_THREAD_SORT_ORDER)),
+  ),
+  activeThreadViewId: ThreadViewId.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_THREAD_VIEW_ID)),
+  ),
+  /** Device-local active workspace selection (never synced across devices). */
+  activeWorkspaceId: Schema.NullOr(T3WorkspaceProfileId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  activeWorkspaceIdByEnvironment: Schema.Record(TrimmedNonEmptyString, T3WorkspaceProfileId).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
   timestampFormat: TimestampFormat.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_TIMESTAMP_FORMAT)),
@@ -1850,6 +1877,38 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** User-defined sidebar/mobile thread views synced across clients. */
+  threadViews: ThreadViews.pipe(
+    Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<ThreadView>)),
+  ),
+  /** Monotonic ISO timestamp of the last `threadViews` update for cross-environment sync. */
+  threadViewsUpdatedAt: Schema.NullOr(SyncedSettingUpdatedAt).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Mailbox queue deferrals shared across views and synced across clients. */
+  mailboxQueueDeferrals: MailboxQueueDeferrals.pipe(
+    Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<MailboxQueueDeferral>)),
+  ),
+  /** Monotonic ISO timestamp of the last `mailboxQueueDeferrals` update for cross-environment sync. */
+  mailboxQueueDeferralsUpdatedAt: Schema.NullOr(SyncedSettingUpdatedAt).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Workspace profiles for this environment. Single-workspace setups default to `[DEFAULT_WORKSPACE_PROFILE]`. */
+  workspaces: T3WorkspaceProfiles.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed([DEFAULT_WORKSPACE_PROFILE] as ReadonlyArray<T3WorkspaceProfile>),
+    ),
+  ),
+  /** Workspace profile assigned to this environment (used as fallback and for vanilla clients). */
+  defaultWorkspaceId: T3WorkspaceProfileId.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_WORKSPACE_PROFILE_ID)),
+  ),
+  /** Monotonic ISO timestamp of the latest synced workspace / per-workspace views update. */
+  workspacesUpdatedAt: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Run scheduled thread reminders in an isolated cache-preserving fork before notifying main. */
+  forkScheduledReminders: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_FORK_SCHEDULED_REMINDERS)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2583,6 +2642,14 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ projectId: ProjectId, name: McpServerName, server: McpServerProjectOverride }),
   ),
   disabledSkills: Schema.optionalKey(DisabledSkills),
+  threadViews: Schema.optionalKey(ThreadViews),
+  threadViewsUpdatedAt: Schema.optionalKey(Schema.NullOr(SyncedSettingUpdatedAt)),
+  mailboxQueueDeferrals: Schema.optionalKey(MailboxQueueDeferrals),
+  mailboxQueueDeferralsUpdatedAt: Schema.optionalKey(Schema.NullOr(SyncedSettingUpdatedAt)),
+  workspaces: Schema.optionalKey(T3WorkspaceProfiles),
+  defaultWorkspaceId: Schema.optionalKey(T3WorkspaceProfileId),
+  workspacesUpdatedAt: Schema.optionalKey(Schema.String),
+  forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

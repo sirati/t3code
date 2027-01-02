@@ -4,6 +4,7 @@ import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import type { ThreadToolOverrides } from "@t3tools/contracts/agentTools";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import {
   CommandId,
   ProjectId,
@@ -24,6 +25,7 @@ import type {
   OrchestrationV2LinkOrigin,
   OrchestrationV2LinkedSender,
   OrchestrationV2ThreadReference,
+  OrchestrationV2ThreadSpawner,
   OrchestrationV2ProviderThreadNativeMetadata,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadLaunchInput,
@@ -84,6 +86,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -155,8 +158,16 @@ export interface ThreadLaunchInput {
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The thread whose agent asked for this launch. */
   readonly launchedFrom?: OrchestrationV2ThreadReference;
+  /** The agent thread that spawned this top-level thread. */
+  readonly spawnedBy?: OrchestrationV2ThreadSpawner;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
+  /** Spawning thread whose workspace affinity this top-level thread inherits. */
+  readonly callerThreadId?: ThreadId | undefined;
+  /** Explicit user workspace ownership recorded immediately after thread commit (`null` uses default concrete workspace). */
+  readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
+  /** Caller records explicit workspace ownership itself. */
+  readonly skipWorkspaceAffinity?: boolean | undefined;
 }
 
 type PreparationInput = Pick<
@@ -411,6 +422,9 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
+  );
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
   const launchBranch = (strategy: ThreadLaunchWorkspaceStrategy, workspaceRoot: string) =>
     strategy.type === "root" && strategy.branch === undefined
@@ -1814,6 +1828,7 @@ const make = Effect.gen(function* () {
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
               ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
+              ...(input.spawnedBy === undefined ? {} : { spawnedBy: input.spawnedBy }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
@@ -1847,6 +1862,58 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(verificationError));
       if (committedThread?.projectId !== input.projectId) {
         return yield* verificationError("Project identity changed.");
+      }
+      if (
+        workspaceProfiles !== undefined &&
+        input.skipWorkspaceAffinity !== true &&
+        input.workflowRun === undefined &&
+        input.delegatedFrom === undefined
+      ) {
+        if (input.workspaceProfileId !== undefined) {
+          if (Option.isNone(launchReceipt) && claimed.replayed !== true) {
+            yield* workspaceProfiles
+              .recordThreadCreated({
+                threadId,
+                workspaceProfileId: input.workspaceProfileId ?? undefined,
+                group: input.group ?? null,
+                reuseExistingThread: input.reuseExistingThread,
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.interrupt
+                    : Effect.logWarning(
+                        "Failed to record workspace ownership onto launched thread",
+                        {
+                          threadId,
+                          workspaceProfileId: input.workspaceProfileId,
+                          cause,
+                        },
+                      ),
+                ),
+              );
+          }
+        } else if (input.reuseExistingThread !== true) {
+          const sourceThreadId =
+            input.callerThreadId ?? input.initialMessage?.senderThreadId ?? null;
+          yield* workspaceProfiles
+            .inheritThreadWorkspaces({
+              sourceThreadId,
+              targetThreadId: threadId,
+              group: input.group ?? null,
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Failed to inherit workspace affinity onto launched thread", {
+                      sourceThreadId,
+                      targetThreadId: threadId,
+                      cause,
+                    }),
+              ),
+            );
+        }
       }
       let runId: RunId | null = null;
       let messageSequence: number | undefined;

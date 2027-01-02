@@ -233,6 +233,7 @@ interface ProcessTableRow {
   readonly pid: number;
   readonly ppid: number;
   readonly pgid: number;
+  readonly command?: string | undefined;
 }
 
 interface WebProbeCacheEntry {
@@ -502,6 +503,52 @@ const isServerSpawnedChild = (
   parentPid !== null &&
   (parentPid === serverPid || (launcherPid !== undefined && parentPid === launcherPid));
 
+const basenameOf = (rawPath: string): string => {
+  const trimmed = rawPath.trim();
+  const slashIndex = trimmed.lastIndexOf("/");
+  return slashIndex >= 0 ? trimmed.slice(slashIndex + 1) : trimmed;
+};
+
+const isSessionKeeperBinaryName = (name: string): boolean =>
+  name === "t3-session-keeper" || name === ".t3-session-keeper-wrapped";
+
+const parseProcCmdline = (raw: string): ReadonlyArray<string> => {
+  if (raw.length === 0) return [];
+  const parts = raw.split("\0");
+  while (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+  return parts;
+};
+
+const isSessionKeeperServeProc = (comm: string | null, cmdlineRaw: string | null): boolean => {
+  if (cmdlineRaw === null || cmdlineRaw.length === 0) return false;
+  const argv = parseProcCmdline(cmdlineRaw);
+  if (argv[1] !== "serve") return false;
+  if (isSessionKeeperBinaryName(basenameOf(argv[0] ?? ""))) return true;
+  const commTrimmed = comm?.trim() ?? "";
+  // Linux truncates /proc/<pid>/comm to 15 chars ("t3-session-keep").
+  return commTrimmed === "t3-session-keep" || commTrimmed === "t3-session-keeper";
+};
+
+const isSessionKeeperServeCommand = (command: string): boolean => {
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return false;
+  const tokens = trimmed.split(/\s+/);
+  if (
+    tokens.length >= 2 &&
+    isSessionKeeperBinaryName(basenameOf(tokens[0]!)) &&
+    tokens[1] === "serve"
+  ) {
+    return true;
+  }
+  if (!trimmed.startsWith("/")) return false;
+  const beforeDoubleDash = trimmed.split(" -- ", 1)[0] ?? trimmed;
+  const match =
+    /^(\/[^\0"']*\/)(?:\.t3-session-keeper-wrapped|t3-session-keeper)\s+serve(?:\s|$)/.exec(
+      beforeDoubleDash,
+    );
+  return match !== null && !/\s(?:-|\/)/.test(match[1]!);
+};
+
 /**
  * Reads the parent pid and process group from `/proc/<pid>/stat`, whose command field can hold
  * spaces.
@@ -525,6 +572,7 @@ interface PsEnvironmentRow {
   readonly owner: string | undefined;
   readonly parent: number;
   readonly group: number;
+  readonly command: string;
   readonly threadId: ThreadId | null;
   readonly mcpServer: boolean;
   readonly isDevTools: boolean;
@@ -539,14 +587,16 @@ const parsePsEnvironmentRows = (raw: string): ReadonlyMap<number, PsEnvironmentR
   for (const line of raw.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s(.*)$/.exec(line);
     if (!match) continue;
-    const value = AGENT_THREAD_ASSIGNMENT.exec(match[4]!)?.[1];
-    const isDevTools = DEVTOOLS_PORT_ARGUMENT.test(match[4]!);
+    const command = match[4]!;
+    const value = AGENT_THREAD_ASSIGNMENT.exec(command)?.[1];
+    const isDevTools = DEVTOOLS_PORT_ARGUMENT.test(command);
     rows.set(Number(match[1]), {
       parent: Number(match[2]),
       group: Number(match[3]),
-      owner: value ? parseListenerOwner(match[4]!) : undefined,
+      command,
+      owner: value ? parseListenerOwner(command) : undefined,
       threadId: value && !isDevTools ? ThreadId.make(value) : null,
-      mcpServer: AGENT_MCP_SERVER_ASSIGNMENT.test(match[4]!),
+      mcpServer: AGENT_MCP_SERVER_ASSIGNMENT.test(command),
       isDevTools,
     });
   }
@@ -633,9 +683,14 @@ export const agentCommandsInGroup = (
 const parseProcessTable = (raw: string): ReadonlyMap<number, ProcessTableRow> => {
   const rows = new Map<number, ProcessTableRow>();
   for (const line of raw.split("\n")) {
-    const [pid, ppid, pgid] = line.trim().split(/\s+/).map(Number);
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)(?:\s+(.*))?$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const pgid = Number(match[3]);
+    const command = match[4]?.trim();
     if (Number.isInteger(pid) && Number.isInteger(ppid) && Number.isInteger(pgid)) {
-      rows.set(pid!, { pid: pid!, ppid: ppid!, pgid: pgid! });
+      rows.set(pid, { pid, ppid, pgid, ...(command ? { command } : {}) });
     }
   }
   return rows;
@@ -669,8 +724,8 @@ const agentJobAncestors = (
 /**
  * The process group stopping `pid` signals. Shells with job control and agent tool shells give
  * every job its own group, so the group is the job. Null when the group also holds this server,
- * a direct child of it or its process launcher (agent CLIs and terminal shells), or one of its
- * ancestors.
+ * a direct child of it, its process launcher, or a `t3-session-keeper serve` process (agent CLIs
+ * and terminal shells), or one of its ancestors.
  */
 export const stoppableProcessGroup = (
   table: ReadonlyMap<number, ProcessTableRow>,
@@ -689,10 +744,15 @@ export const stoppableProcessGroup = (
   ) {
     guarded.add(parent);
   }
+  const isKeeperServeRow = (row: ProcessTableRow | undefined): boolean =>
+    row?.command !== undefined && isSessionKeeperServeCommand(row.command);
   for (const row of table.values()) {
     if (
       row.pgid === group &&
-      (guarded.has(row.pid) || isServerSpawnedChild(row.ppid, serverPid, launcherPid))
+      (guarded.has(row.pid) ||
+        isServerSpawnedChild(row.ppid, serverPid, launcherPid) ||
+        isKeeperServeRow(row) ||
+        isKeeperServeRow(table.get(row.ppid)))
     ) {
       return null;
     }
@@ -782,6 +842,30 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     const cached = yield* Ref.get(agentThreadsRef);
     const unread = pids.filter((pid) => !cached.has(pid));
     const launcherPid = unread.length === 0 ? undefined : yield* processLauncher.currentPid;
+    const keeperServeByPid = new Map<number, boolean>();
+    const isSessionKeeperServePid = Effect.fnUntraced(function* (candidatePid: number | null) {
+      if (candidatePid === null || candidatePid <= 1) return false;
+      const cachedKeeper = keeperServeByPid.get(candidatePid);
+      if (cachedKeeper !== undefined) return cachedKeeper;
+      const cmdline = yield* fileSystem
+        .readFileString(`/proc/${candidatePid}/cmdline`)
+        .pipe(Effect.orElseSucceed(() => null));
+      let result = isSessionKeeperServeProc(null, cmdline);
+      if (!result && cmdline !== null && parseProcCmdline(cmdline)[1] === "serve") {
+        const comm = yield* fileSystem
+          .readFileString(`/proc/${candidatePid}/comm`)
+          .pipe(Effect.orElseSucceed(() => null));
+        result = isSessionKeeperServeProc(comm, cmdline);
+      }
+      keeperServeByPid.set(candidatePid, result);
+      return result;
+    });
+    const isProcAgentCliParent = Effect.fnUntraced(function* (parentPid: number | null) {
+      return (
+        isServerSpawnedChild(parentPid, process.pid, launcherPid) ||
+        (yield* isSessionKeeperServePid(parentPid))
+      );
+    });
     const readProcListener = Effect.fnUntraced(function* (pid: number) {
       const environ = yield* fileSystem.readFileString(`/proc/${pid}/environ`).pipe(
         Effect.tapError(noteOutOfFiles),
@@ -802,12 +886,13 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       const readAgentCli = Effect.fnUntraced(function* (cliPid: number, mcpServer = false) {
         const stat = yield* readStat(cliPid);
         const leader = stat === null || stat.group === cliPid ? stat : yield* readStat(stat.group);
-        return {
-          stat,
-          isAgentCli:
-            isServerSpawnedChild(stat?.parent ?? null, process.pid, launcherPid) ||
-            (!mcpServer && isServerSpawnedChild(leader?.parent ?? null, process.pid, launcherPid)),
-        };
+        const isAgentCli =
+          (yield* isProcAgentCliParent(stat?.parent ?? null)) ||
+          (!mcpServer &&
+            leader !== null &&
+            leader.parent !== stat?.parent &&
+            (yield* isProcAgentCliParent(leader.parent)));
+        return { stat, isAgentCli };
       });
       const mcpServer = hasEnvironMcpServer(environ);
       const { stat, isAgentCli } = yield* readAgentCli(pid, mcpServer);
@@ -928,16 +1013,67 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       const starterLeaderParents = yield* readParents([
         ...new Set([...starters.values()].flatMap((row) => (row.pgid === row.pid ? [] : row.pgid))),
       ]);
+      const keeperCandidatePids = new Set<number>();
+      const addKeeperCandidate = (candidate: number | null) => {
+        if (
+          candidate !== null &&
+          candidate > 1 &&
+          !isServerSpawnedChild(candidate, process.pid, launcherPid) &&
+          !rows.has(candidate)
+        ) {
+          keeperCandidatePids.add(candidate);
+        }
+      };
+      for (const [pid, { parent, group, threadId, mcpServer }] of rows) {
+        if (threadId === null) continue;
+        const groupParent = leaderParent(group);
+        if (
+          isServerSpawnedChild(parent, process.pid, launcherPid) ||
+          isServerSpawnedChild(groupParent, process.pid, launcherPid)
+        ) {
+          continue;
+        }
+        addKeeperCandidate(parent);
+        addKeeperCandidate(groupParent);
+        if (mcpServer && group === pid) {
+          const starter = starters.get(parent);
+          if (starter !== undefined) {
+            const starterGroupParent = starterLeaderParents.get(starter.pgid) ?? null;
+            if (
+              !isServerSpawnedChild(starter.ppid, process.pid, launcherPid) &&
+              !isServerSpawnedChild(starterGroupParent, process.pid, launcherPid)
+            ) {
+              addKeeperCandidate(starter.ppid);
+              addKeeperCandidate(starterGroupParent);
+            }
+          }
+        }
+      }
+      const keeperCandidateCommands =
+        keeperCandidatePids.size === 0
+          ? new Map<number, string>()
+          : yield* ps([
+              "-ww",
+              "-o",
+              "pid=,command=",
+              "-p",
+              [...keeperCandidatePids].join(","),
+            ]).pipe(
+              Effect.map((result) => parsePsCommandLines(result.stdout)),
+              Effect.orElseSucceed(() => new Map<number, string>()),
+            );
+      const isPsAgentCliParent = (parentPid: number | null): boolean => {
+        if (isServerSpawnedChild(parentPid, process.pid, launcherPid)) return true;
+        if (parentPid === null || parentPid <= 1) return false;
+        const command = rows.get(parentPid)?.command ?? keeperCandidateCommands.get(parentPid);
+        return command !== undefined && isSessionKeeperServeCommand(command);
+      };
       const startedByAgentCli = (parent: number) => {
         const starter = starters.get(parent);
         return (
           starter !== undefined &&
-          (isServerSpawnedChild(starter.ppid, process.pid, launcherPid) ||
-            isServerSpawnedChild(
-              starterLeaderParents.get(starter.pgid) ?? null,
-              process.pid,
-              launcherPid,
-            ))
+          (isPsAgentCliParent(starter.ppid) ||
+            isPsAgentCliParent(starterLeaderParents.get(starter.pgid) ?? null))
         );
       };
       return new Map<number, AgentListener | null>(
@@ -949,9 +1085,8 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
                 threadId,
                 owner,
                 isAgentCli:
-                  isServerSpawnedChild(parent, process.pid, launcherPid) ||
-                  (!mcpServer &&
-                    isServerSpawnedChild(leaderParent(group), process.pid, launcherPid)) ||
+                  isPsAgentCliParent(parent) ||
+                  (!mcpServer && isPsAgentCliParent(leaderParent(group))) ||
                   (mcpServer && group === pid && startedByAgentCli(parent)),
               },
         ]),
@@ -1793,7 +1928,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   const readProcessTable = Effect.suspend(() =>
     processRunner.run({
       command: "ps",
-      args: ["-A", "-o", "pid=,ppid=,pgid="],
+      args: ["-A", "-ww", "-o", "pid=,ppid=,pgid=,command="],
       timeout: Duration.millis(PS_TIMEOUT_MS),
       maxOutputBytes: PS_MAX_OUTPUT_BYTES,
     }),

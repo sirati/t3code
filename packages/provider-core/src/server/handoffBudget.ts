@@ -11,6 +11,7 @@ import {
   withMessageSenderNote,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntime";
+import { isHumanOnlyExcludedFromProviderContextItem } from "@t3tools/contracts/scheduledReminderFork";
 import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 
 import * as Config from "effect/Config";
@@ -204,6 +205,7 @@ const isCompactionCommand = (message: OrchestrationV2HistoricalMessage): boolean
 export function historicalMessage(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2HistoricalMessage | null {
+  if (isHumanOnlyExcludedFromProviderContextItem(item)) return null;
   let text: string;
   const sentMessage =
     item.type === "dynamic_tool" && item.status === "completed"

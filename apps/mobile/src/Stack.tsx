@@ -142,6 +142,7 @@ import { SettingsDiffsRouteScreen } from "./features/settings/SettingsDiffsRoute
 import { SettingsFollowUpRouteScreen } from "./features/settings/SettingsFollowUpRouteScreen";
 import { SettingsLinkEnvironmentRouteScreen } from "./features/settings/SettingsLinkEnvironmentRouteScreen";
 import { SettingsLanguageRouteScreen } from "./features/settings/SettingsLanguageRouteScreen";
+import { SettingsWorkspacesRouteScreen } from "./features/settings/SettingsWorkspacesRouteScreen";
 import {
   SettingsEnvironmentMaintenanceRouteScreen,
   SettingsThreadsRouteScreen,
@@ -251,6 +252,7 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsAppearance: msg("Appearance"),
   SettingsProjectGrouping: msg("General"),
   SettingsOrganization: msg("General"),
+  SettingsWorkspaces: msg("Workspaces"),
   SettingsLanguage: msg("Language"),
   SettingsProjectOverview: msg("Projects"),
   SettingsKeyboard: msg("Keyboard"),
@@ -486,6 +488,11 @@ const SETTINGS_SCREENS = {
   SettingsOrganization: createNativeStackScreen({
     screen: SettingsProjectGroupingRouteScreen,
     linking: { path: "settings/organization", alias: ["settings/general"] },
+    options: settingsPage(),
+  }),
+  SettingsWorkspaces: createNativeStackScreen({
+    screen: SettingsWorkspacesRouteScreen,
+    linking: "settings/workspaces",
     options: settingsPage(),
   }),
   SettingsLanguage: createNativeStackScreen({

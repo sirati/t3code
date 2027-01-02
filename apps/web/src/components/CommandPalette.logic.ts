@@ -85,7 +85,7 @@ export function browseInputEndPaddingClass(input: {
   return "*:data-[slot=autocomplete-input]:pr-24!";
 }
 
-export type SearchOverlayMode = "command" | "files" | "content";
+export type SearchOverlayMode = "command" | "files" | "content" | "threads";
 
 export interface WorkspaceFolderPickerTarget {
   readonly thread: ScopedThreadRef;
@@ -238,6 +238,18 @@ export interface CommandPaletteItem {
   /** Thread rows rank by this, with use history, instead of by `searchTerms`. */
   readonly threadSearch?: ThreadSearchSubject;
   readonly threadRef?: ScopedThreadRef;
+  /** Canonical `${environmentId}:${projectId}` key for view-scoped ranking. */
+  readonly projectKey?: string;
+  /** True for archived thread search entries (heavily penalized in quick search). */
+  readonly archived?: boolean;
+  /** True when the thread belongs to another workspace (ranked below active workspace threads). */
+  readonly otherWorkspace?: boolean;
+  /** Compact origin indicator (strictly `"Sent from <Name>"`, never including "workspace"). */
+  readonly sentFromLabel?: string | null;
+  /** ISO timestamp of the thread's last interaction (`latestRun?.completedAt ?? updatedAt`). */
+  readonly lastInteractionAt?: string | null;
+  /** True when the thread is settled and older than 1 week since its last interaction (renders dimmed in quick search). */
+  readonly staleSettled?: boolean;
   /** Shown in place of the description when the match is not in the title. */
   readonly matchHint?: SearchMatchHint;
   readonly icon: ReactNode;
@@ -537,6 +549,9 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
         kind: "action" as const,
         value: `thread:${thread.environmentId}:${thread.id}`,
         threadRef: { environmentId: thread.environmentId, threadId: thread.id },
+        projectKey: `${thread.environmentId}:${thread.projectId}`,
+        ...(thread.archivedAt !== null ? { archived: true } : {}),
+        lastInteractionAt: thread.latestRun?.completedAt ?? thread.updatedAt,
         searchTerms: [thread.title],
         // The shell itself keys the subject cache, so a copy would rebuild it every time.
         threadSearch: threadSearchSubject(

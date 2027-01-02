@@ -84,12 +84,22 @@ export function WorkspaceToolbar(props: {
   }, [workspace, selectedTab, props.sidebar, panes.primarySidebarVisible, togglePrimarySidebar]);
   const rememberSearch = useRememberThreadSearch();
   const lastNativeQueryRef = useRef(tab.query);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes externally selected recent searches into the native UISearchBar
+  const wasSearchOpenRef = useRef(tab.searchMode !== "resting");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes externally selected recent searches or external search close into the native UISearchBar
   useEffect(() => {
-    if (selectedTab !== "threads" || tab.query === lastNativeQueryRef.current) return;
-    lastNativeQueryRef.current = tab.query;
-    searchRef.current?.setText(tab.query);
-  }, [selectedTab, tab.query]);
+    const isSearchOpen = tab.searchMode !== "resting";
+    if (selectedTab === "threads" && tab.query !== lastNativeQueryRef.current) {
+      lastNativeQueryRef.current = tab.query;
+      searchRef.current?.setText(tab.query);
+    }
+    if (wasSearchOpenRef.current && !isSearchOpen) {
+      lastNativeQueryRef.current = "";
+      searchRef.current?.setText("");
+      searchRef.current?.cancelSearch();
+      searchRef.current?.blur();
+    }
+    wasSearchOpenRef.current = isSearchOpen;
+  }, [selectedTab, tab.query, tab.searchMode]);
   const focusSearch = () => {
     if (!isTabActive(selectedTab)) return false;
     if (duoSearch || !NATIVE_LIQUID_GLASS_SUPPORTED) enterSearch();
@@ -99,6 +109,7 @@ export function WorkspaceToolbar(props: {
   const cancelSearch = () => {
     if (selectedTab === "threads") rememberSearch(tab.query);
     lastNativeQueryRef.current = "";
+    wasSearchOpenRef.current = false;
     workspace.cancelSearch(selectedTab);
   };
   const searchFocused = () =>

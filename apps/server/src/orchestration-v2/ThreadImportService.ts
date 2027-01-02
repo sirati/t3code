@@ -17,6 +17,7 @@ import {
   type OrchestratorMcpThreadImportResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -32,6 +33,7 @@ import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ImportedHistory from "./importedHistory.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 const IMPORT_EVENT_PREFIX = "thread-import:v1";
 const MAX_KEPT_FAILURES = 100;
@@ -137,6 +139,9 @@ const make = Effect.gen(function* () {
     ThreadId,
     { readonly upload: string | undefined; readonly failure: OrchestratorMcpFailure }
   >();
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
+  );
 
   const historyEvents = (
     threadId: ThreadId,
@@ -278,6 +283,24 @@ const make = Effect.gen(function* () {
     }
     if (workspace?.commit !== undefined) {
       yield* workspace.commit;
+    }
+    if (landed === null && workspaceProfiles !== undefined) {
+      yield* workspaceProfiles
+        .inheritThreadWorkspaces({
+          sourceThreadId: null,
+          targetThreadId: threadId,
+          group: input.group ?? null,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Failed to record workspace affinity onto imported thread", {
+                  targetThreadId: threadId,
+                  cause,
+                }),
+          ),
+        );
     }
     const runId = yield* startContinuation(threadId, input);
     return { threadId, projectId: input.projectId, created: landed === null, runId };

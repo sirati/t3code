@@ -1,12 +1,14 @@
 import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import { isEverythingWorkspaceId } from "@t3tools/contracts/workspaceProfiles";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 
 import { mSource, msg } from "gt-react-native";
 
-import { ENVIRONMENT_MACHINE_SYMBOLS } from "../../components/EnvironmentMachineSymbol";
+import { ENVIRONMENT_MACHINE_SYMBOLS } from "../../components/environment-machine-symbols";
 import type { AppBarMenuItem } from "../../components/ui/AppBar.types";
 import type { MessageResolver } from "../../i18n/messages";
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
@@ -46,10 +48,29 @@ export interface HomeListFilterMenuProject {
   readonly offline?: boolean | undefined;
 }
 
+export interface HomeListFilterMenuView {
+  readonly id: string;
+  readonly name: string;
+  readonly mailbox: boolean;
+}
+
+export interface HomeListFilterMenuWorkspace {
+  readonly id: T3WorkspaceProfileId;
+  readonly name: string;
+}
+
 export function buildHomeListFilterMenuItems(
   props: {
     readonly environments: ReadonlyArray<HomeListFilterMenuEnvironment>;
     readonly projects: ReadonlyArray<HomeListFilterMenuProject>;
+    readonly views?: ReadonlyArray<HomeListFilterMenuView>;
+    readonly activeViewId?: string;
+    readonly onSelectView?: (viewId: string) => void;
+    readonly onManageViews?: () => void;
+    readonly workspaces?: ReadonlyArray<HomeListFilterMenuWorkspace>;
+    readonly activeWorkspaceId?: T3WorkspaceProfileId;
+    readonly onSelectWorkspace?: (workspaceId: T3WorkspaceProfileId) => void;
+    readonly onManageWorkspaces?: () => void;
     readonly selectedEnvironmentId: EnvironmentId | null;
     readonly selectedProjectKey: string | null;
     readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
@@ -58,7 +79,67 @@ export function buildHomeListFilterMenuItems(
   },
   resolve: MessageResolver = mSource,
 ): AppBarMenuItem[] {
+  const concreteWorkspaceCount =
+    props.workspaces?.filter((workspace) => !isEverythingWorkspaceId(workspace.id)).length ?? 0;
+  const showWorkspacesMenu =
+    props.workspaces !== undefined &&
+    props.onSelectWorkspace !== undefined &&
+    (concreteWorkspaceCount > 1 || isEverythingWorkspaceId(props.activeWorkspaceId));
   const items: AppBarMenuItem[] = [
+    ...(showWorkspacesMenu && props.workspaces
+      ? [
+          {
+            id: "workspaces",
+            title: resolve(msg({ context: "filter menu heading" })`Workspace`),
+            items: [
+              ...props.workspaces.map((workspace) => ({
+                id: `workspace:${workspace.id}`,
+                title: workspace.name,
+                icon: "square.grid.2x2" as const,
+                selected: props.activeWorkspaceId === workspace.id,
+                onPress: () => props.onSelectWorkspace?.(workspace.id),
+              })),
+              ...(props.onManageWorkspaces
+                ? [
+                    {
+                      id: "workspace:manage",
+                      title: resolve(msg("Manage workspaces…")),
+                      icon: "gearshape" as const,
+                      onPress: props.onManageWorkspaces,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        ]
+      : []),
+    ...(props.views && props.views.length > 0 && props.onSelectView
+      ? [
+          {
+            id: "views",
+            title: resolve(msg({ context: "filter menu heading" })`View`),
+            items: [
+              ...props.views.map((view) => ({
+                id: `view:${view.id}`,
+                title: view.name,
+                icon: view.mailbox ? ("envelope.badge" as const) : ("square.grid.2x2" as const),
+                selected: props.activeViewId === view.id,
+                onPress: () => props.onSelectView?.(view.id),
+              })),
+              ...(props.onManageViews
+                ? [
+                    {
+                      id: "view:manage",
+                      title: resolve(msg("Manage views…")),
+                      icon: "plus" as const,
+                      onPress: props.onManageViews,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        ]
+      : []),
     ...(props.onSelectThreads
       ? [
           {

@@ -31,7 +31,9 @@ import {
   BearerConnectionTarget,
   ConnectionBlockedError,
   ConnectionTransientError,
+  PrimaryConnectionTarget,
 } from "./model.ts";
+import { canUpgradeLeaseToQuic } from "./quicRoutePolicy.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
@@ -860,6 +862,238 @@ describe("parallel QUIC + HTTP reconnect", () => {
           httpBaseUrl: QUIC_LOCAL_HTTP,
         });
         expect(connectedUrls).toEqual([REMOTE_HTTP, QUIC_LOCAL_HTTP]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "resolves WebTransport QUIC on non-loopback PrimaryConnectionTarget while skipping loopback",
+    () =>
+      Effect.gen(function* () {
+        const wtTunnelKey = `wt:papa.example.ts.net:3773:${"e".repeat(64)}`;
+        const descriptorWithWt: ExecutionEnvironmentDescriptor = {
+          ...DESCRIPTOR,
+          capabilities: {
+            ...DESCRIPTOR.capabilities,
+            quicTransport: {
+              ...DESCRIPTOR.capabilities.quicTransport!,
+              webTransportFingerprintSha256: "e".repeat(64),
+              quicRpcStreams: true,
+            },
+          },
+        };
+        const gatewayCalls: Array<string> = [];
+        const httpClient = HttpClient.make((req) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              req,
+              new Response(encodeDescriptor(descriptorWithWt), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            ),
+          ),
+        );
+
+        const { layer } = makeTestLayers({
+          httpClient,
+          descriptor: descriptorWithWt,
+          quicGateway: {
+            resolvePinned: () => Effect.succeedNone,
+            resolve: ({ httpBaseUrl, wsBaseUrl }) => {
+              gatewayCalls.push(httpBaseUrl);
+              return Effect.succeedSome({
+                httpBaseUrl,
+                wsBaseUrl,
+                tunnelKey: wtTunnelKey,
+                quicRpcStreams: true,
+              });
+            },
+          },
+          quicRpcTransport: {
+            available: true,
+            openStream: () => Effect.succeed(1),
+            closeStream: () => Effect.void,
+            subscribeEvents: () => () => {},
+          },
+        });
+
+        const remotePrimaryEntry: ConnectionCatalogEntry = {
+          target: new PrimaryConnectionTarget({
+            environmentId: ENVIRONMENT_ID,
+            label: "Papa",
+            httpBaseUrl: REMOTE_HTTP,
+            wsBaseUrl: REMOTE_WS,
+          }),
+          profile: Option.none(),
+          enabled: true,
+          pinned: false,
+        };
+        const loopbackPrimaryEntry: ConnectionCatalogEntry = {
+          target: new PrimaryConnectionTarget({
+            environmentId: ENVIRONMENT_ID,
+            label: "Local",
+            httpBaseUrl: "http://127.0.0.1:3773",
+            wsBaseUrl: "ws://127.0.0.1:3773",
+          }),
+          profile: Option.none(),
+          enabled: true,
+          pinned: false,
+        };
+
+        const { remotePrepared, loopbackPrepared } = yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          return {
+            remotePrepared: yield* resolver
+              .prepare(remotePrimaryEntry)
+              .pipe(Effect.flatMap(ConnectionResolver.withTicket)),
+            loopbackPrepared: yield* resolver
+              .prepare(loopbackPrimaryEntry)
+              .pipe(Effect.flatMap(ConnectionResolver.withTicket)),
+          };
+        }).pipe(Effect.provide(layer));
+
+        expect(gatewayCalls).toEqual([REMOTE_HTTP]);
+        expect(remotePrepared.httpBaseUrl).toBe(REMOTE_HTTP);
+        expect(remotePrepared.quicRpc).toEqual({
+          tunnelKey: wtTunnelKey,
+          httpBaseUrl: REMOTE_HTTP,
+        });
+        expect(canUpgradeLeaseToQuic(remotePrepared)).toBe(false);
+        expect(loopbackPrepared.quicRpc).toBeUndefined();
+        expect(canUpgradeLeaseToQuic(loopbackPrepared)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "supervisor upgrades a non-loopback PrimaryConnectionTarget to WebTransport without loopback URL loop",
+    () =>
+      Effect.gen(function* () {
+        let wtReady = false;
+        const wtTunnelKey = `wt:papa.example.ts.net:3773:${"e".repeat(64)}`;
+        const primaryEntry: ConnectionCatalogEntry = {
+          target: new PrimaryConnectionTarget({
+            environmentId: ENVIRONMENT_ID,
+            label: "Papa",
+            httpBaseUrl: REMOTE_HTTP,
+            wsBaseUrl: REMOTE_WS,
+          }),
+          profile: Option.none(),
+          enabled: true,
+          pinned: false,
+        };
+        const descriptorWithWt: ExecutionEnvironmentDescriptor = {
+          ...DESCRIPTOR,
+          capabilities: {
+            ...DESCRIPTOR.capabilities,
+            quicTransport: {
+              ...DESCRIPTOR.capabilities.quicTransport!,
+              webTransportFingerprintSha256: "e".repeat(64),
+              quicRpcStreams: true,
+            },
+          },
+        };
+
+        const makeDummySession = (): RpcSession.RpcSession =>
+          ({
+            ready: Effect.void,
+            closed: Effect.never,
+            probe: Effect.void,
+            inboundFrames: Effect.succeed(1),
+            awaitingReply: Effect.succeed(false),
+            initialConfig: Effect.never,
+            client: {} as RpcSession.RpcSession["client"],
+            subscribeServerConfig: () => Stream.empty,
+          }) as unknown as RpcSession.RpcSession;
+
+        let connectAttempts = 0;
+        const upgraded = yield* Deferred.make<void>();
+        const driver = ConnectionDriver.ConnectionDriver.of({
+          connect: (_entry, reportProgress) =>
+            Effect.gen(function* () {
+              connectAttempts += 1;
+              const prepared = {
+                environmentId: ENVIRONMENT_ID,
+                label: "Papa",
+                httpBaseUrl: REMOTE_HTTP,
+                socketUrl: `${REMOTE_WS}/ws`,
+                httpAuthorization: null,
+                target: primaryEntry.target,
+                descriptor: descriptorWithWt,
+                ...(wtReady
+                  ? { quicRpc: { tunnelKey: wtTunnelKey, httpBaseUrl: REMOTE_HTTP } }
+                  : {}),
+              };
+              const session = makeDummySession();
+              yield* reportProgress({ stage: "opening", prepared });
+              yield* reportProgress({ stage: "synchronizing", prepared, session });
+              return { prepared, session, refusedRouteIds: [] };
+            }),
+          preflight: () => Effect.succeed("ready"),
+          checkHost: () => Effect.succeed("answered"),
+        });
+
+        const supervisorLayer = Layer.mergeAll(
+          Layer.succeed(ConnectionDriver.ConnectionDriver, driver),
+          Connectivity.layer({ status: Effect.succeed("online"), changes: Stream.empty }),
+          ConnectionWakeups.layer({ changes: Stream.empty }),
+          Layer.succeed(ClientCapabilities.QuicTunnelGateway, {
+            resolvePinned: () =>
+              Effect.sync(() =>
+                wtReady
+                  ? Option.some({
+                      httpBaseUrl: REMOTE_HTTP,
+                      wsBaseUrl: REMOTE_WS,
+                      tunnelKey: wtTunnelKey,
+                      quicRpcStreams: true,
+                    })
+                  : Option.none(),
+              ),
+            resolve: () => Effect.succeedNone,
+          }),
+        );
+
+        const supervisor = yield* EnvironmentSupervisor.make(primaryEntry, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(supervisorLayer));
+
+        const initialConnected = yield* Deferred.make<void>();
+        yield* SubscriptionRef.changes(supervisor.state).pipe(
+          Stream.runForEach((st) =>
+            st.phase === "connected"
+              ? Deferred.succeed(initialConnected, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* SubscriptionRef.changes(supervisor.prepared).pipe(
+          Stream.runForEach((value) =>
+            Option.exists(value, (p) => p.quicRpc?.tunnelKey === wtTunnelKey)
+              ? Deferred.succeed(upgraded, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+        yield* Deferred.await(initialConnected);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect(
+          Option.getOrNull(yield* SubscriptionRef.get(supervisor.prepared))?.quicRpc,
+        ).toBeUndefined();
+
+        wtReady = true;
+        yield* TestClock.adjust("4 seconds");
+        yield* Deferred.await(upgraded);
+
+        // Advance past another periodic better-route tick to verify zero re-upgrade loops.
+        yield* TestClock.adjust("2 minutes");
+        const finalPrepared = Option.getOrNull(yield* SubscriptionRef.get(supervisor.prepared));
+        expect(finalPrepared?.httpBaseUrl).toBe(REMOTE_HTTP);
+        expect(finalPrepared?.quicRpc).toEqual({
+          tunnelKey: wtTunnelKey,
+          httpBaseUrl: REMOTE_HTTP,
+        });
+        expect(connectAttempts).toBe(2);
       }).pipe(Effect.scoped),
   );
 });

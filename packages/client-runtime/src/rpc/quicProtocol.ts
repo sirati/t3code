@@ -5,6 +5,7 @@ import {
 import {
   classifyRpcLane,
   QUIC_RPC_STREAM_PATH,
+  QUIC_RPC_TICKET_HEADER,
   type QuicRpcLane,
   type QuicRpcStreamEvent,
 } from "@t3tools/contracts/quicTransport";
@@ -378,6 +379,25 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
         }
         const authorization = options.connection.httpAuthorization;
         if (authorization === null) {
+          if (options.transport.resolveCookieRpcTicket !== undefined) {
+            const ticketResult = yield* options.transport
+              .resolveCookieRpcTicket(
+                options.connection.quicRpc?.httpBaseUrl ?? options.connection.httpBaseUrl,
+              )
+              .pipe(Effect.result);
+            if (ticketResult._tag === "Failure") {
+              const cause = ticketResult.failure.cause as { readonly status?: unknown } | undefined;
+              const status = typeof cause?.status === "number" ? cause.status : undefined;
+              if (status === 401 || status === 403) {
+                yield* notifyDisconnect();
+              }
+              return yield* makeRpcDefectError(
+                `Could not resolve cookie RPC ticket for QUIC RPC request: ${ticketResult.failure.message}`,
+                ticketResult.failure,
+              );
+            }
+            headers[QUIC_RPC_TICKET_HEADER] = ticketResult.success;
+          }
           return headers;
         }
         if (authorization._tag === "Bearer") {

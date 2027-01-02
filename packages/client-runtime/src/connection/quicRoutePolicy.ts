@@ -383,11 +383,16 @@ export const resolveBearerWithQuic = Effect.fnUntraced(function* <A = PreparedCo
   return yield* failFromProbeError(raced.http.failure);
 });
 
+export function isQuicActive(prepared: PreparedConnection): boolean {
+  return isLoopbackHttpBaseUrl(prepared.httpBaseUrl) || prepared.quicRpc !== undefined;
+}
+
 export function canUpgradeLeaseToQuic(prepared: PreparedConnection): boolean {
   return (
-    prepared.target._tag === "BearerConnectionTarget" &&
+    (prepared.target._tag === "BearerConnectionTarget" ||
+      prepared.target._tag === "PrimaryConnectionTarget") &&
     prepared.descriptor?.capabilities.quicTransport !== undefined &&
-    !isLoopbackHttpBaseUrl(prepared.httpBaseUrl)
+    !isQuicActive(prepared)
   );
 }
 
@@ -413,11 +418,23 @@ export const checkQuicUpgrade = Effect.fnUntraced(function* <S>(input: {
   const activeRoute = connectionRoutes(input.latest).find(
     (route) => connectionRouteId(route.target) === activeId,
   );
-  if (
-    activeRoute === undefined ||
-    Option.isNone(activeRoute.profile) ||
-    activeRoute.profile.value._tag !== "BearerConnectionProfile"
-  ) {
+  if (activeRoute === undefined) {
+    return;
+  }
+  const endpoint =
+    activeRoute.target._tag === "PrimaryConnectionTarget"
+      ? {
+          httpBaseUrl: activeRoute.target.httpBaseUrl,
+          wsBaseUrl: activeRoute.target.wsBaseUrl,
+        }
+      : Option.isSome(activeRoute.profile) &&
+          activeRoute.profile.value._tag === "BearerConnectionProfile"
+        ? {
+            httpBaseUrl: activeRoute.profile.value.httpBaseUrl,
+            wsBaseUrl: activeRoute.profile.value.wsBaseUrl,
+          }
+        : null;
+  if (endpoint === null) {
     return;
   }
   const upgradeKey = `${activeId}\0quic`;
@@ -431,17 +448,12 @@ export const checkQuicUpgrade = Effect.fnUntraced(function* <S>(input: {
   ) {
     return;
   }
-  const profile = activeRoute.profile.value;
   const probe =
     input.quicGateway.resolvePinned !== undefined
-      ? input.quicGateway.resolvePinned({
-          httpBaseUrl: profile.httpBaseUrl,
-          wsBaseUrl: profile.wsBaseUrl,
-        })
-      : input.quicGateway.resolve({
-          httpBaseUrl: profile.httpBaseUrl,
-          wsBaseUrl: profile.wsBaseUrl,
-        });
+      ? input.quicGateway
+          .resolvePinned(endpoint)
+          .pipe(Effect.filterOrElse(Option.isSome, () => input.quicGateway.resolve(endpoint)))
+      : input.quicGateway.resolve(endpoint);
   const tunneled = yield* probe;
   yield* Ref.update(input.silentRoutes, (previous) => {
     if (previous.generation !== silent.generation) return previous;

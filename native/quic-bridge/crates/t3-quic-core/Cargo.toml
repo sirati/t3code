@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
+http.workspace = true
 oxbulk-core.workspace = true
 quinn.workspace = true
 quinn-bulk.workspace = true
@@ -21,4 +22,8 @@ serde_json.workspace = true
 sha2.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
+url.workspace = true
+web-transport-proto.workspace = true

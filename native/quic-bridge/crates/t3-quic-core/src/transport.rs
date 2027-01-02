@@ -26,12 +26,16 @@ use rand::RngCore;
 use rustls::crypto::CryptoProvider;
 
 use crate::bulk_dcid::{BulkDcidRegistration, ObservedClientConfig, ObservedServerConfig};
-use crate::tls::{PinnedFingerprintVerifier, ServerTlsIdentity};
+use crate::tls::{
+    AlpnCertResolver, PinnedFingerprintVerifier, ServerTlsIdentity, WebTransportCertManager,
+};
 
 /// Primary ALPN supporting interactive streams + HTTP/1.1 parallel bulk offload.
 pub const DEFAULT_ALPN: &str = "t3-quic/2";
 /// Legacy ALPN kept for backwards compatibility with older T3 QUIC clients (raw TCP pipe).
 pub const LEGACY_ALPN: &str = "t3-quic/1";
+/// HTTP/3 WebTransport ALPN for plain browser clients on the shared UDP port.
+pub const WEBTRANSPORT_ALPN: &str = "h3";
 /// Dedicated ALPN for `quinn-bulk` DATAGRAM + GF(2^8) MDS FEC sidecar connections.
 pub const BULK_ALPN: &str = "t3-quic-bulk/1";
 /// 4-byte initial DCID prefix used to route incoming connections to `BulkTransportConfig`
@@ -137,8 +141,9 @@ pub fn build_interactive_transport_config() -> TransportConfig {
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(4 * 1024 * 1024);
     // Support dozens/hundreds of simultaneous logical RPC streams (actions, reads, threads,
-    // terminals, subscriptions) without blocking on MAX_STREAMS.
+    // terminals, subscriptions) and HTTP/3 control/QPACK unidirectional streams.
     transport.max_concurrent_bidi_streams(1024u32.into());
+    transport.max_concurrent_uni_streams(256u32.into());
     transport
 }
 
@@ -153,16 +158,28 @@ pub fn build_interactive_client_config(
     Ok(cfg)
 }
 
-/// Interactive QUIC server config accepting both `primary_alpn` (`t3-quic/2`) and `t3-quic/1`.
+/// Interactive QUIC server config accepting `primary_alpn` (`t3-quic/2`), `t3-quic/1`,
+/// and HTTP/3 WebTransport (`h3`) via ALPN-based certificate selection.
 pub fn build_interactive_server_config(
     identity: &ServerTlsIdentity,
+    wt_certs: Arc<WebTransportCertManager>,
     primary_alpn: &str,
 ) -> Result<ServerConfig, String> {
     let mut alpns = vec![primary_alpn.as_bytes().to_vec()];
-    if primary_alpn != LEGACY_ALPN {
-        alpns.push(LEGACY_ALPN.as_bytes().to_vec());
+    for alpn in [LEGACY_ALPN, WEBTRANSPORT_ALPN] {
+        if !alpns.iter().any(|a| a == alpn.as_bytes()) {
+            alpns.push(alpn.as_bytes().to_vec());
+        }
     }
-    let tls = build_server_tls(identity, alpns)?;
+    let provider = default_crypto_provider();
+    let resolver = AlpnCertResolver::new(identity, wt_certs, &provider)?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("TLS 1.3 server config error: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(resolver));
+    tls.alpn_protocols = alpns;
+    tls.max_early_data_size = u32::MAX;
     flaky_build_server_config(tls, Arc::new(build_interactive_transport_config()))
         .map_err(|e| format!("interactive QUIC server config error: {e}"))
 }
@@ -242,6 +259,10 @@ mod tests {
         );
         assert!(
             dbg.contains("max_concurrent_bidi_streams: 1024"),
+            "unexpected debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("max_concurrent_uni_streams: 256"),
             "unexpected debug: {dbg}"
         );
     }

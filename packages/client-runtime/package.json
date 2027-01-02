@@ -152,6 +152,7 @@
     "./connection": "./src/connection/index.ts",
     "./connection/quic-gateway": "./src/connection/quicGateway.ts",
     "./connection/quic-telemetry": "./src/connection/quicTelemetry.ts",
+    "./connection/webtransport-quic": "./src/connection/webTransportQuic.ts",
     "./authorization": "./src/authorization/index.ts",
     "./connect-device-notices": "./src/connectDeviceNotices.ts",
     "./host-pressure-dismissals": "./src/hostPressureDismissals.ts",

@@ -1,6 +1,7 @@
-import type {
-  DesktopQuicTelemetrySample,
-  DesktopQuicTunnelStatus,
+import {
+  WEBTRANSPORT_ALPN,
+  type DesktopQuicTelemetrySample,
+  type DesktopQuicTunnelStatus,
 } from "@t3tools/contracts/quicTransport";
 
 const LEGACY_ALPN = "t3-quic/1" as const;
@@ -51,6 +52,10 @@ export interface TimeDomain {
 
 export function isLegacyQuicSession(tunnel: DesktopQuicTunnelStatus | null): boolean {
   return tunnel?.negotiatedAlpn === LEGACY_ALPN;
+}
+
+export function isWebTransportQuicSession(tunnel: DesktopQuicTunnelStatus | null): boolean {
+  return tunnel?.negotiatedAlpn === WEBTRANSPORT_ALPN;
 }
 
 export function formatBytes(bytes: number): string {

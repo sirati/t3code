@@ -2,6 +2,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
 import {
   QUIC_RPC_STREAM_PATH,
+  QUIC_RPC_TICKET_HEADER,
   type QuicRpcStreamEvent,
   type QuicRpcStreamOpenRequest,
 } from "@t3tools/contracts/quicTransport";
@@ -381,6 +382,73 @@ describe("makeProtocolQuicStreams", () => {
         yield* Effect.yieldNow;
         yield* Effect.yieldNow;
         expect(fake.closedStreamIds).toContain(stream2Id);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "attaches x-t3-rpc-ticket for cookie-backed sessions and triggers onDisconnect on 401 ticket failure",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeQuicTransport();
+        let rejectTicket = false;
+        const disconnected = yield* Deferred.make<void>();
+        const cookieConnection: PreparedConnection = {
+          ...PREPARED_QUIC_CONNECTION,
+          httpBaseUrl: "https://papa.example.ts.net",
+          httpAuthorization: null,
+        };
+        const transportWithCookieTicket: ClientCapabilities.QuicRpcTransportService = {
+          ...fake.transport,
+          resolveCookieRpcTicket: (httpBaseUrl) =>
+            rejectTicket
+              ? Effect.fail(
+                  new ClientCapabilities.QuicRpcTransportError({
+                    message: "Unauthorized",
+                    cause: { status: 401 },
+                  }),
+                )
+              : Effect.succeed(`ticket-for-${httpBaseUrl}`),
+        };
+
+        const protocolLayer = Layer.effect(
+          RpcClient.Protocol,
+          makeProtocolQuicStreams({
+            connection: cookieConnection,
+            tunnelKey: TUNNEL_KEY,
+            transport: transportWithCookieTicket,
+            signer: Option.none(),
+            remoteAuthorization: Option.none(),
+            hooks: {
+              onConnect: Effect.void,
+              onDisconnect: Deferred.succeed(disconnected, undefined).pipe(Effect.asVoid),
+            },
+          }),
+        );
+
+        const protocolContext = yield* Layer.build(protocolLayer);
+        const client = yield* RpcClient.make(TestRpcGroup).pipe(Effect.provide(protocolContext));
+
+        const probeFiber = yield* Effect.forkChild(client[WS_METHODS.serverProbe]({}));
+        yield* fake.awaitOpenedCount(1);
+        const stream = fake.opened[0]!;
+        expect(stream.request.headers[QUIC_RPC_TICKET_HEADER]).toBe(
+          "ticket-for-https://papa.example.ts.net",
+        );
+        expect(stream.request.headers.authorization).toBeUndefined();
+
+        fake.emit({ kind: "open", streamId: stream.streamId, status: 200 });
+        fake.emitNdjson(stream.streamId, {
+          _tag: "Exit",
+          requestId: stream.decodedBody.id,
+          exit: { _tag: "Success", value: { ok: true } },
+        });
+        fake.emit({ kind: "end", streamId: stream.streamId });
+        expect(yield* Fiber.join(probeFiber)).toEqual({ ok: true });
+
+        rejectTicket = true;
+        const failExit = yield* Effect.exit(client[WS_METHODS.serverProbe]({}));
+        expect(Exit.isFailure(failExit)).toBe(true);
+        yield* Deferred.await(disconnected);
       }).pipe(Effect.scoped),
   );
 });

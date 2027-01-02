@@ -608,23 +608,40 @@ export function LocalEnvironmentRow({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const prepared = usePreparedConnection(environment.environmentId);
+  const quicConnectivity = useEndpointQuicConnectivity({
+    routes: connectionRoutes(environment.entry),
+    preparedHttpBaseUrl: prepared._tag === "Some" ? prepared.value.httpBaseUrl : null,
+  });
   return (
     <EnvironmentRow
       kind={resolveEnvironmentMachineKind(environment.serverConfig)}
       label={environment.label}
       subtitle={
-        <>
-          <EnvironmentTransportLabel environment={environment} />
-          {" · "}
-          {connectionStatusTitle(environment.connection, m)}
-          {environment.serverConfig
-            ? ` · ${
-                environment.connection.phase === "connected"
-                  ? environment.serverConfig.environment.serverVersion
-                  : gt`Last known host version ${{ version: environment.serverConfig.environment.serverVersion }}`
-              }`
-            : ""}
-        </>
+        <span className="flex min-w-0 items-center gap-1">
+          <span className="min-w-0 truncate">
+            <EnvironmentTransportLabel environment={environment} />
+            {" · "}
+            {connectionStatusTitle(environment.connection, m)}
+            {environment.serverConfig
+              ? ` · ${
+                  environment.connection.phase === "connected"
+                    ? environment.serverConfig.environment.serverVersion
+                    : gt`Last known host version ${{ version: environment.serverConfig.environment.serverVersion }}`
+                }`
+              : ""}
+          </span>
+          <EndpointQuicConnectivityToggle
+            environmentId={environment.environmentId}
+            connectivity={quicConnectivity}
+          />
+        </span>
+      }
+      detail={
+        <EndpointQuicConnectivityPanel
+          environmentId={environment.environmentId}
+          connectivity={quicConnectivity}
+        />
       }
     >
       {environment.entry.target._tag === "PrimaryConnectionTarget" ? (

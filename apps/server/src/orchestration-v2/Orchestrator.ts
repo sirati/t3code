@@ -10425,8 +10425,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         target !== undefined &&
         (target.status === "completed" ||
+          target.status === "waiting" ||
           (dispatchMode.type === "restart_active" && !isActiveRun(target)) ||
-          ((target.status === "running" || target.status === "waiting") &&
+          (target.status === "running" &&
             turn !== undefined &&
             (turn.status === "completed" ||
               (dispatchMode.type === "restart_active" &&
@@ -10861,17 +10862,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             .get(target.providerInstanceId)
             .pipe(mapDispatchError(command));
           const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
-          yield* commandPolicy
-            .decideSteeringExecution({
-              commandId: command.commandId,
-              threadId: command.threadId,
-              providerInstanceId: target.providerInstanceId,
-              capabilities,
-            })
-            .pipe(mapDispatchError(command));
-          yield* ensureSteeringMessage(command, command);
-          steerWhenReadyRunId = target.id;
-          dispatchMode = { type: "queue_after_active" };
+          if (
+            !capabilities.turns.supportsActiveSteering &&
+            providerSwitchWaitsForTurn(capabilities.turns)
+          ) {
+            dispatchMode = { type: "queue_after_active" };
+          } else {
+            yield* commandPolicy
+              .decideSteeringExecution({
+                commandId: command.commandId,
+                threadId: command.threadId,
+                providerInstanceId: target.providerInstanceId,
+                capabilities,
+              })
+              .pipe(mapDispatchError(command));
+            yield* ensureSteeringMessage(command, command);
+            steerWhenReadyRunId = target.id;
+            dispatchMode = { type: "queue_after_active" };
+          }
         }
       }
     }

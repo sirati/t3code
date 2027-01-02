@@ -3635,6 +3635,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       readonly detail: string;
     }
   >();
+  // Remember repositories whose untracked directory roots already exceed REVIEW_UNTRACKED_MAX_FILES
+  // so repeated review previews do not re-expand massive untracked trees every few seconds.
+  const untrackedTooManyCache = new Map<
+    string,
+    { readonly dirSignature: string; readonly expiresAt: number }
+  >();
   // Bumped when status sees a cwd's untracked roots change. `keptSince` is the generation since which
   // no root was removed, so a listing that overlapped a removal cannot store a stale failure.
   const untrackedRootsGenerations = new Map<

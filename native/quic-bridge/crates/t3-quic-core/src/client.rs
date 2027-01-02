@@ -37,12 +37,12 @@ use crate::channel_pool::{
     SessionPooledChannelMap, evict_pooled_channel, shutdown_pooled_channels,
 };
 use crate::http_proxy::{
-    DirectDownloadProgress, DirectDownloadProgressSnapshot, DirectFileDownloadResult,
-    QuicClientSession, ReconnectPrefetchCache, ReconnectPrefetchRequest, STREAM_KIND_CONTROL,
-    SessionRefreshFn, bridge_quic_and_tcp_metered, bridge_tcp_to_direct,
-    client_download_file_to_path_with_progress, client_read_reconnect_prefetch,
-    client_read_rpc_stream_chunk, client_read_rpc_stream_head, client_write_reconnect_prefetch,
-    client_write_rpc_stream_req, handle_client_tcp_v2,
+    DirectDownloadProgress, DirectDownloadProgressSnapshot, DirectFileDownloadOptions,
+    DirectFileDownloadResult, QuicClientSession, ReconnectPrefetchCache, ReconnectPrefetchRequest,
+    STREAM_KIND_CONTROL, SessionRefreshFn, bridge_quic_and_tcp_metered, bridge_tcp_to_direct,
+    client_download_file_to_path, client_read_reconnect_prefetch, client_read_rpc_stream_chunk,
+    client_read_rpc_stream_head, client_write_reconnect_prefetch, client_write_rpc_stream_req,
+    handle_client_tcp_v2,
 };
 use crate::preview_video::{
     PreviewVideoMetricsAtomic, PreviewVideoMetricsSnapshot, PreviewVideoRouter,
@@ -58,6 +58,7 @@ use crate::transport::{
     DEFAULT_ALPN, LEGACY_ALPN, build_bulk_client_config, build_bulk_client_tls,
     build_endpoint_config, build_interactive_client_config, build_interactive_client_tls,
 };
+use crate::update_profile::{TransferProfile, TransferProfileStore};
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3_500;
 const BULK_SIDECAR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -291,6 +292,7 @@ struct SessionHandle {
     video_router: Option<Arc<PreviewVideoRouter>>,
     semantic_metrics: Arc<SemanticMetricsAtomic>,
     pooled_channels: SessionPooledChannelMap,
+    socket: Arc<AdaptiveRedundancySocket>,
 }
 
 enum TunnelActorMsg {
@@ -393,6 +395,7 @@ pub struct QuicClientManager {
     next_rpc_stream_id: Arc<AtomicU64>,
     active_rpc_streams: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     active_pooled_requests: ActivePooledRequestMap,
+    profile_store: Arc<TransferProfileStore>,
 }
 
 impl QuicClientManager {
@@ -400,10 +403,12 @@ impl QuicClientManager {
     pub fn spawn(handle: &tokio::runtime::Handle) -> Self {
         let (tx, rx) = mpsc::channel(128);
         let rpc_event_callback: SharedRpcEventCallback = Arc::new(std::sync::RwLock::new(None));
+        let profile_store = Arc::new(TransferProfileStore::default());
         handle.spawn(run_manager_actor(
             tx.clone(),
             rx,
             Arc::clone(&rpc_event_callback),
+            Arc::clone(&profile_store),
         ));
         Self {
             tx,
@@ -412,6 +417,7 @@ impl QuicClientManager {
             next_rpc_stream_id: Arc::new(AtomicU64::new(1)),
             active_rpc_streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
             active_pooled_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            profile_store,
         }
     }
 
@@ -419,6 +425,17 @@ impl QuicClientManager {
         if let Ok(mut guard) = self.rpc_event_callback.write() {
             *guard = cb;
         }
+    }
+
+    /// Retrieve and remove the last recorded client transfer profile for `transfer_id`
+    /// (populated on both completed and failed Android APK transfers).
+    pub fn take_transfer_profile(&self, transfer_id: &str) -> Option<TransferProfile> {
+        self.profile_store.take(transfer_id)
+    }
+
+    /// Inspect without removing a recorded client transfer profile for `transfer_id`.
+    pub fn peek_transfer_profile(&self, transfer_id: &str) -> Option<TransferProfile> {
+        self.profile_store.peek(transfer_id)
     }
 
     pub async fn ensure_tunnel(
@@ -843,14 +860,27 @@ impl QuicClientManager {
         tunnel_key: Option<String>,
         remote_host: Option<String>,
         op_name: &str,
-    ) -> Result<(quinn::Connection, Arc<BulkPlane>, Arc<SemanticMetricsAtomic>), String> {
+    ) -> Result<
+        (
+            quinn::Connection,
+            Arc<BulkPlane>,
+            Arc<SemanticMetricsAtomic>,
+            Arc<AdaptiveRedundancySocket>,
+        ),
+        String,
+    > {
         let deadline = tokio::time::Instant::now() + BULK_SIDECAR_CONNECT_TIMEOUT;
         loop {
             let session = self
                 .resolve_session(tunnel_key.clone(), remote_host.clone(), None)
                 .await?;
             if let Some(bulk) = session.bulk.filter(|b| b.is_alive()) {
-                return Ok((session.conn, bulk, session.semantic_metrics));
+                return Ok((
+                    session.conn,
+                    bulk,
+                    session.semantic_metrics,
+                    session.socket,
+                ));
             }
             if !session.is_v2 {
                 return Err(format!(
@@ -885,18 +915,22 @@ impl QuicClientManager {
             key: req.dest_path.clone(),
             entry: Arc::clone(&progress),
         };
-        let (conn, bulk, semantic_metrics) = self
+        let (conn, bulk, semantic_metrics, socket) = self
             .resolve_bulk_session(req.tunnel_key, req.remote_host, "direct file download")
             .await?;
         let dest = PathBuf::from(&req.dest_path);
-        let result = client_download_file_to_path_with_progress(
+        let result = client_download_file_to_path(
             &conn,
             &bulk,
             req.path,
             req.headers,
             &dest,
             BulkPriority(req.priority.min(2)),
-            Some(progress),
+            DirectFileDownloadOptions {
+                progress: Some(progress),
+                socket: Some(socket),
+                profile_store: Some(Arc::clone(&self.profile_store)),
+            },
         )
         .await?;
         semantic_metrics.record_bytes(TransportClass::BulkFile, 0, result.bytes_written);
@@ -1200,6 +1234,7 @@ async fn spawn_tunnel(
     disabled_classes: Arc<DisabledClassesAtomic>,
     ticket_store: TunnelTicketStore,
     rpc_event_callback: SharedRpcEventCallback,
+    profile_store: Arc<TransferProfileStore>,
 ) -> Result<ManagedTunnel, String> {
     let direct_fallback_addr = req
         .direct_fallback_addr
@@ -1418,6 +1453,7 @@ async fn spawn_tunnel(
     let accept_video_metrics = Arc::clone(&video_metrics);
     let accept_disabled_classes = Arc::clone(&disabled_classes);
     let accept_prefetch_cache = Arc::clone(&prefetch_cache);
+    let accept_profile_store = Arc::clone(&profile_store);
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _peer)) = tcp_listener.accept().await else {
@@ -1428,6 +1464,7 @@ async fn spawn_tunnel(
             let vid = Arc::clone(&accept_video_metrics);
             let dis = Arc::clone(&accept_disabled_classes);
             let pcache = Arc::clone(&accept_prefetch_cache);
+            let pstore = Arc::clone(&accept_profile_store);
             tokio::spawn(async move {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if tx
@@ -1474,6 +1511,7 @@ async fn spawn_tunnel(
                                 is_v2: s.is_v2,
                                 bulk: s.bulk,
                                 video_router: s.video_router,
+                                socket: Some(s.socket),
                             })
                         })
                     });
@@ -1487,6 +1525,8 @@ async fn spawn_tunnel(
                         direct_fallback_addr,
                         Some(pcache),
                         Some(refresh_session),
+                        Some(session.socket),
+                        Some(pstore),
                         tcp,
                     )
                     .await;
@@ -1861,6 +1901,7 @@ async fn spawn_tunnel(
                                     video_router: current_video_router.clone(),
                                     semantic_metrics: Arc::clone(&actor_semantic_metrics),
                                     pooled_channels: Arc::clone(&current_pooled_channels),
+                                    socket: Arc::clone(&current_socket),
                                 }));
                             } else if backing_off {
                                 let _ = reply.send(Err(last_reconnect_error
@@ -1960,6 +2001,7 @@ async fn spawn_tunnel(
                                             video_router: current_video_router.clone(),
                                             semantic_metrics: Arc::clone(&actor_semantic_metrics),
                                             pooled_channels: Arc::clone(&current_pooled_channels),
+                                            socket: Arc::clone(&current_socket),
                                         }));
                                     }
                                     Err(err) => {
@@ -1984,6 +2026,7 @@ async fn spawn_tunnel(
                                                 pooled_channels: Arc::clone(
                                                     &current_pooled_channels,
                                                 ),
+                                                socket: Arc::clone(&current_socket),
                                             }));
                                         } else {
                                             let _ = reply.send(Err(err));
@@ -2069,6 +2112,7 @@ async fn run_manager_actor(
     self_tx: mpsc::Sender<ManagerMsg>,
     mut rx: mpsc::Receiver<ManagerMsg>,
     rpc_event_callback: SharedRpcEventCallback,
+    profile_store: Arc<TransferProfileStore>,
 ) {
     let mut tunnels: HashMap<String, ManagedTunnel> = HashMap::new();
     let mut in_flight_spawns: HashMap<String, (u64, Vec<EnsureReply>)> = HashMap::new();
@@ -2152,6 +2196,7 @@ async fn run_manager_actor(
                 let spawn_tx = self_tx.clone();
                 let spawn_disabled = Arc::clone(&disabled_classes);
                 let spawn_cb = Arc::clone(&rpc_event_callback);
+                let spawn_profile_store = Arc::clone(&profile_store);
                 let spawn_mode = default_mode;
                 tokio::spawn(async move {
                     let outcome = spawn_tunnel(
@@ -2161,6 +2206,7 @@ async fn run_manager_actor(
                         spawn_disabled,
                         ticket_store,
                         spawn_cb,
+                        spawn_profile_store,
                     )
                     .await;
                     let _ = spawn_tx

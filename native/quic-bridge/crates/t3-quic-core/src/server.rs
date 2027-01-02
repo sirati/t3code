@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use quinn_bulk::CcTelemetryBridge;
 use quinn_flaky::{AdaptiveRedundancySocket, spawn_quinn_loss_feeder};
 use serde::Serialize;
 use tokio::net::TcpStream;
@@ -44,6 +45,7 @@ pub struct UpstreamConnector {
     upstream_rx: watch::Receiver<SocketAddr>,
     detached_rx: watch::Receiver<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    profile_token_rx: watch::Receiver<Option<String>>,
 }
 
 impl UpstreamConnector {
@@ -52,11 +54,26 @@ impl UpstreamConnector {
         detached_rx: watch::Receiver<bool>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
+        let (_tx, profile_token_rx) = watch::channel(None);
+        Self::with_profile_token(upstream_rx, detached_rx, shutdown_rx, profile_token_rx)
+    }
+
+    pub fn with_profile_token(
+        upstream_rx: watch::Receiver<SocketAddr>,
+        detached_rx: watch::Receiver<bool>,
+        shutdown_rx: watch::Receiver<bool>,
+        profile_token_rx: watch::Receiver<Option<String>>,
+    ) -> Self {
         Self {
             upstream_rx,
             detached_rx,
             shutdown_rx,
+            profile_token_rx,
         }
+    }
+
+    pub fn server_profile_token(&self) -> Option<String> {
+        self.profile_token_rx.borrow().clone()
     }
 
     pub fn current_addr(&self) -> SocketAddr {
@@ -273,6 +290,7 @@ pub struct QuicServerHandle {
     upstream_tx: watch::Sender<SocketAddr>,
     detached_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
+    profile_token_tx: watch::Sender<Option<String>>,
 }
 
 impl QuicServerHandle {
@@ -286,6 +304,13 @@ impl QuicServerHandle {
 
     pub fn set_detached(&self, detached: bool) {
         let _ = self.detached_tx.send(detached);
+    }
+
+    pub fn set_server_profile_token(&self, token: Option<String>) {
+        let normalized = token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let _ = self.profile_token_tx.send(normalized);
     }
 
     pub fn set_redundancy_mode(&self, mode: RedundancyMode) {
@@ -327,7 +352,10 @@ struct BulkSessionRegistry {
 }
 
 impl BulkSessionRegistry {
-    fn spawn(server_metrics: Arc<BulkMetricsAtomic>) -> Self {
+    fn spawn(
+        server_metrics: Arc<BulkMetricsAtomic>,
+        bulk_cc_bridge: Option<Arc<CcTelemetryBridge>>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<RegistryMsg>(256);
         tokio::spawn(async move {
             let mut sessions: HashMap<[u8; 16], RegisteredSession> = HashMap::new();
@@ -367,6 +395,7 @@ impl BulkSessionRegistry {
                         let rtt = bulk_conn.rtt();
                         let plane = Arc::new(BulkPlane::new_server(
                             bulk_conn,
+                            bulk_cc_bridge.clone(),
                             rtt,
                             effective,
                             Arc::clone(&server_metrics),
@@ -451,7 +480,7 @@ pub fn start_quic_server(
 
     let interactive_server_cfg =
         build_interactive_server_config(&identity, Arc::clone(&wt_certs), &alpn)?;
-    let (bulk_server_cfg, _bulk_cc_bridge) = build_bulk_server_config(&identity, &socket)?;
+    let (bulk_server_cfg, bulk_cc_bridge) = build_bulk_server_config(&identity, &socket)?;
     let bulk_server_cfg = Arc::new(bulk_server_cfg);
 
     let runtime =
@@ -481,9 +510,19 @@ pub fn start_quic_server(
     let (upstream_tx, upstream_rx) = watch::channel(initial_upstream);
     let (detached_tx, detached_rx) = watch::channel(false);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let upstream_connector = UpstreamConnector::new(upstream_rx, detached_rx, shutdown_rx.clone());
+    let initial_profile_token = std::env::var("T3CODE_QUIC_SERVER_PROFILE_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (profile_token_tx, profile_token_rx) = watch::channel(initial_profile_token);
+    let upstream_connector = UpstreamConnector::with_profile_token(
+        upstream_rx,
+        detached_rx,
+        shutdown_rx.clone(),
+        profile_token_rx,
+    );
     let server_metrics = Arc::new(BulkMetricsAtomic::default());
-    let registry = BulkSessionRegistry::spawn(server_metrics);
+    let registry = BulkSessionRegistry::spawn(server_metrics, Some(bulk_cc_bridge));
 
     let wt_rotator_certs = Arc::clone(&wt_certs);
     let mut wt_rotator_shutdown = shutdown_rx.clone();
@@ -579,7 +618,7 @@ pub fn start_quic_server(
                                 Err(_) => return,
                             },
                         };
-                        let _feeder = spawn_quinn_loss_feeder(conn.clone(), sock_clone);
+                        let _feeder = spawn_quinn_loss_feeder(conn.clone(), Arc::clone(&sock_clone));
                         let is_legacy = negotiated.as_deref() == Some(LEGACY_ALPN);
 
                         if is_legacy {
@@ -640,12 +679,16 @@ pub fn start_quic_server(
                                 STREAM_KIND_HTTP_BULK => {
                                     let conn_upstream = connector.clone();
                                     let bulk = bulk_rx.borrow().clone();
+                                    let primary_conn = conn.clone();
+                                    let flaky_sock = Arc::clone(&sock_clone);
                                     tokio::spawn(async move {
                                         handle_server_http_bulk_stream(
                                             send,
                                             recv,
                                             conn_upstream,
                                             bulk,
+                                            Some(primary_conn),
+                                            Some(flaky_sock),
                                         )
                                         .await;
                                     });
@@ -653,12 +696,16 @@ pub fn start_quic_server(
                                 STREAM_KIND_DIRECT_FILE => {
                                     let conn_upstream = connector.clone();
                                     let bulk = bulk_rx.borrow().clone();
+                                    let primary_conn = conn.clone();
+                                    let flaky_sock = Arc::clone(&sock_clone);
                                     tokio::spawn(async move {
                                         handle_server_direct_file_stream(
                                             send,
                                             recv,
                                             conn_upstream,
                                             bulk,
+                                            Some(primary_conn),
+                                            Some(flaky_sock),
                                         )
                                         .await;
                                     });
@@ -764,6 +811,7 @@ pub fn start_quic_server(
         upstream_tx,
         detached_tx,
         shutdown_tx,
+        profile_token_tx,
     })
 }
 

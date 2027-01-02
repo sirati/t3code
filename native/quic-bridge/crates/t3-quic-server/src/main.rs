@@ -15,6 +15,14 @@ use tokio::sync::{mpsc, watch};
 const DETACH_GRACE_PERIOD: Duration = Duration::from_secs(60);
 const CONTROL_PROTOCOL_VERSION: u32 = 2;
 const SHUTDOWN_WAIT_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+const SERVER_PROFILE_TOKEN_ENV: &str = "T3CODE_QUIC_SERVER_PROFILE_TOKEN";
+
+fn read_server_profile_token_from_env() -> Option<String> {
+    std::env::var(SERVER_PROFILE_TOKEN_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 #[cfg(unix)]
 const ATTACH_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -102,6 +110,12 @@ enum ControlCommand {
         upstream: String,
         #[serde(default)]
         redundancy: Option<RedundancyMode>,
+        #[serde(
+            default,
+            rename = "serverProfileToken",
+            skip_serializing_if = "Option::is_none"
+        )]
+        server_profile_token: Option<String>,
     },
     SetUpstream {
         upstream: String,
@@ -390,6 +404,7 @@ async fn connect_or_replace_existing(
     sock_path: &Path,
     upstream: SocketAddr,
     mode: RedundancyMode,
+    server_profile_token: Option<String>,
     expected_binary_hash: &str,
     cfg: ReplaceConfig<'_>,
 ) -> ConnectAction {
@@ -407,6 +422,7 @@ async fn connect_or_replace_existing(
     let attach = ControlCommand::Attach {
         upstream: upstream.to_string(),
         redundancy: Some(mode),
+        server_profile_token,
     };
     let Ok(mut line) = serde_json::to_string(&attach) else {
         return ConnectAction::NoExistingDaemon;
@@ -516,12 +532,14 @@ async fn try_reattach_existing(
     sock_path: &Path,
     upstream: SocketAddr,
     mode: RedundancyMode,
+    server_profile_token: Option<String>,
     expected_binary_hash: &str,
 ) -> ReattachOutcome {
     let (parsed, mut reader, mut write_half) = match connect_or_replace_existing(
         sock_path,
         upstream,
         mode,
+        server_profile_token,
         expected_binary_hash,
         ReplaceConfig::default(),
     )
@@ -759,6 +777,7 @@ async fn run_server(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("invalid --upstream address '{upstream_raw}': {e}"))?;
 
     let binary_hash = current_binary_hash();
+    let server_profile_token = read_server_profile_token_from_env();
 
     // If a live QUIC bridge daemon is already running from a prior T3 server update handover,
     // reattach when its binary hash matches or replace it cleanly when upgrading binaries.
@@ -767,7 +786,15 @@ async fn run_server(args: &[String]) -> Result<(), String> {
     if let Some(ref sock_path) = control_socket
         && sock_path.exists()
     {
-        match try_reattach_existing(sock_path, upstream_addr, mode, &binary_hash).await {
+        match try_reattach_existing(
+            sock_path,
+            upstream_addr,
+            mode,
+            server_profile_token.clone(),
+            &binary_hash,
+        )
+        .await
+        {
             ReattachOutcome::Reattached => return Ok(()),
             ReattachOutcome::Replaced => {
                 replaced_existing = true;
@@ -787,6 +814,7 @@ async fn run_server(args: &[String]) -> Result<(), String> {
     .await?;
     let mut wt_fp_rx = handle.wt_fingerprint_rx.clone();
     let initial_wt_fp = wt_fp_rx.borrow_and_update().clone();
+    handle.set_server_profile_token(server_profile_token);
     emit_event(&ready_event(
         &handle.ready,
         &initial_wt_fp,
@@ -910,7 +938,12 @@ async fn run_server(args: &[String]) -> Result<(), String> {
                 match cmd {
                     DaemonCommand::Control { cmd: ControlCommand::Status, .. } => {}
                     DaemonCommand::Control {
-                        cmd: ControlCommand::Attach { upstream, redundancy },
+                        cmd:
+                            ControlCommand::Attach {
+                                upstream,
+                                redundancy,
+                                server_profile_token,
+                            },
                         ..
                     } => {
                         if let Ok(addr) = upstream.parse::<SocketAddr>() {
@@ -919,6 +952,7 @@ async fn run_server(args: &[String]) -> Result<(), String> {
                         if let Some(m) = redundancy {
                             handle.set_redundancy_mode(m);
                         }
+                        handle.set_server_profile_token(server_profile_token);
                         detached = false;
                         handle.set_detached(false);
                     }
@@ -1154,10 +1188,12 @@ mod tests {
             spawn_in_process_daemon(dir.path(), &sock_path, &hash, true).await;
 
         let new_upstream: SocketAddr = "127.0.0.1:4567".parse().unwrap();
+        let token = "deadbeef".repeat(8);
         let action = connect_or_replace_existing(
             &sock_path,
             new_upstream,
             RedundancyMode::Auto,
+            Some(token.clone()),
             &hash,
             ReplaceConfig::default(),
         )
@@ -1200,9 +1236,14 @@ mod tests {
             .unwrap();
         write_half.flush().await.unwrap();
         let seen = daemon_task.await.unwrap();
-        assert!(seen.iter().any(
-            |c| matches!(c, ControlCommand::Attach { upstream, .. } if upstream == "127.0.0.1:4567")
-        ));
+        assert!(seen.iter().any(|c| matches!(
+            c,
+            ControlCommand::Attach {
+                upstream,
+                server_profile_token,
+                ..
+            } if upstream == "127.0.0.1:4567" && server_profile_token.as_deref() == Some(token.as_str())
+        )));
         assert!(!seen.iter().any(|c| matches!(c, ControlCommand::Replace)));
     }
 
@@ -1219,6 +1260,7 @@ mod tests {
             &sock_path,
             "127.0.0.1:5678".parse().unwrap(),
             RedundancyMode::Auto,
+            None,
             &new_hash,
             fast_replace_config(EXPECTED_BRIDGE_BINARY_NAME),
         )
@@ -1315,6 +1357,7 @@ mod tests {
             &sock_path,
             "127.0.0.1:6789".parse().unwrap(),
             RedundancyMode::Auto,
+            None,
             &"f".repeat(64),
             fast_replace_config(EXPECTED_BRIDGE_BINARY_NAME),
         )
@@ -1459,6 +1502,7 @@ mod tests {
             &sock_path,
             "127.0.0.1:7890".parse().unwrap(),
             RedundancyMode::Auto,
+            None,
             &"d".repeat(64),
             fast_replace_config(&exe_name),
         )
@@ -1484,6 +1528,7 @@ mod tests {
             &sock_path,
             "127.0.0.1:7891".parse().unwrap(),
             RedundancyMode::Auto,
+            None,
             &"e".repeat(64),
             fast_replace_config("unrelated-expected-binary"),
         )
@@ -1496,5 +1541,45 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn attach_command_round_trips_server_profile_token_and_accepts_legacy_json() {
+        let with_token = ControlCommand::Attach {
+            upstream: "127.0.0.1:3773".to_string(),
+            redundancy: Some(RedundancyMode::Auto),
+            server_profile_token: Some("abc123token".to_string()),
+        };
+        let encoded = serde_json::to_string(&with_token).unwrap();
+        assert!(encoded.contains("\"serverProfileToken\":\"abc123token\""));
+        let decoded: ControlCommand = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            ControlCommand::Attach {
+                upstream,
+                redundancy,
+                server_profile_token,
+            } => {
+                assert_eq!(upstream, "127.0.0.1:3773");
+                assert!(matches!(redundancy, Some(RedundancyMode::Auto)));
+                assert_eq!(server_profile_token.as_deref(), Some("abc123token"));
+            }
+            other => panic!("expected Attach, got {other:?}"),
+        }
+
+        // Backward-compatibility: legacy Attach payload without serverProfileToken.
+        let legacy: ControlCommand =
+            serde_json::from_str(r#"{"type":"attach","upstream":"127.0.0.1:3773"}"#).unwrap();
+        match legacy {
+            ControlCommand::Attach {
+                upstream,
+                redundancy,
+                server_profile_token,
+            } => {
+                assert_eq!(upstream, "127.0.0.1:3773");
+                assert!(redundancy.is_none());
+                assert!(server_profile_token.is_none());
+            }
+            other => panic!("expected Attach, got {other:?}"),
+        }
     }
 }

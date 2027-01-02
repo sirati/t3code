@@ -12,4 +12,5 @@ pub mod server;
 pub mod telemetry;
 pub mod tls;
 pub mod transport;
+pub mod update_profile;
 pub mod webtransport;

@@ -11,6 +11,7 @@
     "./agentFeedback": "./src/agentFeedback.ts",
     "./agentSessions": "./src/agentSessions.ts",
     "./agentTools": "./src/agentTools.ts",
+    "./androidUpdateProfile": "./src/androidUpdateProfile.ts",
     "./applicationEvent": "./src/applicationEvent.ts",
     "./assets": "./src/assets.ts",
     "./assistantCitations": "./src/assistantCitations.ts",

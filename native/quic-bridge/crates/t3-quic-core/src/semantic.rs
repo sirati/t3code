@@ -16,6 +16,16 @@ pub const HEADER_RPC_LANE: &str = "x-t3-rpc-lane";
 pub const HEADER_CHANNEL_ID: &str = "x-t3-channel-id";
 pub const HEADER_CHANNEL_SCOPE: &str = "x-t3-channel-scope";
 pub const HEADER_CHANNEL_PURPOSE: &str = "x-t3-channel-purpose";
+pub const HEADER_UPDATE_TRANSFER_ID: &str = "x-t3-update-transfer-id";
+pub const HEADER_QUIC_SERVER_PROFILE: &str = "x-t3-quic-server-profile";
+pub const HEADER_QUIC_SERVER_PROFILE_TOKEN: &str = "x-t3-quic-server-profile-token";
+pub const HEADER_QUIC_PROXY: &str = "x-t3-quic-proxy";
+
+/// Returns true only for Android APK self-update download paths.
+pub fn is_android_apk_update_path(path: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or(path);
+    clean == "/api/mobile/android/apk" || clean == "/android.apk"
+}
 
 /// Number of [`TransportClass`] variants; per-class arrays are indexed by `to_wire_byte()`.
 pub const TRANSPORT_CLASS_COUNT: usize = 7;

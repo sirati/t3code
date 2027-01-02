@@ -3897,6 +3897,13 @@ export const OrchestrationV2Command = Schema.Union([
     launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+    /** Only the server sets this, to attach a server-managed worker thread under a parent's subagent tree. */
+    subagentParent: Schema.optional(
+      Schema.Struct({
+        parentThreadId: ThreadId,
+        rootThreadId: ThreadId,
+      }),
+    ),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({

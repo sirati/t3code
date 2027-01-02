@@ -14,6 +14,7 @@ import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedB
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as RcMap from "effect/RcMap";
 import * as Semaphore from "effect/Semaphore";
 import * as Result from "effect/Result";
@@ -29,6 +30,7 @@ import {
   failEnvironmentInternal,
   failEnvironmentInvalidRequest,
   failEnvironmentNotFound,
+  requireAnyEnvironmentScope,
   requireEnvironmentScope,
 } from "../auth/http.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -45,6 +47,7 @@ import {
   OLDER_THREAD_USER_TURN_LIMIT,
   type DeferredWorkMode,
 } from "./threadHistoryPaging.ts";
+import * as EmergencyService from "./EmergencyService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -85,6 +88,7 @@ export const layer = HttpApiBuilder.group(
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const emergencyServiceOption = yield* Effect.serviceOption(EmergencyService.EmergencyService);
     const digest = yield* Digest.Digest;
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
@@ -298,6 +302,57 @@ export const layer = HttpApiBuilder.group(
           if (result.kind === "unavailable")
             return yield* failEnvironmentInvalidRequest("thread_not_sendable");
           return result.receipt;
+        }),
+      )
+      .handle(
+        "triggerEmergency",
+        Effect.fn("environment.orchestration.triggerEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadNotifyScope);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value
+            .trigger(args.params.threadId, args.payload)
+            .pipe(
+              Effect.catchTags({
+                EmergencyThreadNotFoundError: () => failEnvironmentNotFound("thread_not_found"),
+              }),
+            );
+        }),
+      )
+      .handle(
+        "ackEmergency",
+        Effect.fn("environment.orchestration.ackEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadNotifyScope);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value
+            .acknowledge(args.params.emergencyId, args.payload)
+            .pipe(
+              Effect.catchTags({
+                EmergencyNotFoundError: () => failEnvironmentNotFound("emergency_not_found"),
+                EmergencyForbiddenError: (error) =>
+                  failEnvironmentInternal("orchestration_emergency_failed", error),
+              }),
+            );
+        }),
+      )
+      .handle(
+        "getEmergency",
+        Effect.fn("environment.orchestration.getEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireAnyEnvironmentScope([AuthThreadNotifyScope, AuthOrchestrationReadScope]);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value.getStatus(args.params.emergencyId).pipe(
+            Effect.catchTags({
+              EmergencyNotFoundError: () => failEnvironmentNotFound("emergency_not_found"),
+            }),
+          );
         }),
       )
       .handle(

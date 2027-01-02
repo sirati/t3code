@@ -202,6 +202,8 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
+  /** Set when the calling thread has an active unacknowledged emergency (owning thread or worker). */
+  readonly emergencyActive?: boolean | undefined;
 }
 
 /** The thread whose agent is calling: one here, or a linked environment's calling through its link. */
@@ -270,6 +272,13 @@ export const captainsOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope === undefined || scope.capabilities.has("captain");
+};
+
+/** `McpSchema.EnabledWhen` for emergency acknowledgment tools, visible only to threads handling an active emergency. */
+export const emergencyActiveOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.emergencyActive === true;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

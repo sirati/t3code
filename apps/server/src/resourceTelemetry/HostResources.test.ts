@@ -840,6 +840,29 @@ describe("HostResources pressure on Linux", () => {
     ),
   );
 
+  it.effect(
+    "suppresses severe agents-slice PSI spikes when the slice is uncapped and the host has memory headroom",
+    () =>
+      Effect.gen(function* () {
+        expect((yield* readPressure).memory).toBe("none");
+        expect((yield* readPressure).memory).toBe("severe");
+      }).pipe(
+        Effect.provide(
+          pressured({
+            "/proc/meminfo": [
+              "MemTotal: 95000000 kB\nMemAvailable: 60000000 kB\n",
+              "MemTotal: 95000000 kB\nMemAvailable: 8000000 kB\n",
+            ],
+            "/sys/fs/cgroup/agents/memory.pressure": ["full avg10=28.00\n"],
+            "/sys/fs/cgroup/agents/memory.high": ["max\n"],
+            "/sys/fs/cgroup/agents/memory.max": ["max\n"],
+            "/sys/fs/cgroup/memory.high": ["max\n"],
+            "/sys/fs/cgroup/memory.max": ["max\n"],
+          }),
+        ),
+      ),
+  );
+
   it.effect("leaves reclaimable file cache and slab out of an agent's memory", () =>
     Effect.gen(function* () {
       const pressure = yield* readPressure;

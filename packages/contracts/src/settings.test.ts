@@ -25,6 +25,8 @@ import {
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const decodeServerSettingsTyped = Schema.decodeSync(ServerSettings);
+const decodeServerSettingsPatchTyped = Schema.decodeSync(ServerSettingsPatch);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
 const decodeProviderInstanceEnvironment = Schema.decodeSync(ProviderInstanceEnvironment);
 // The environment variable shape builds released before secret references decode.
@@ -403,3 +405,14 @@ it.each(["chatgpt", "openai"])(
     expect(settings.speechCorrectionWord).toBe("correct");
   },
 );
+
+describe("ServerSettings forkScheduledReminders", () => {
+  it("defaults forkScheduledReminders to true and decodes patches", () => {
+    const decoded = decodeServerSettingsTyped({});
+    expect(decoded.forkScheduledReminders).toBe(true);
+    const patch = decodeServerSettingsPatchTyped({
+      forkScheduledReminders: false,
+    });
+    expect(patch).toEqual({ forkScheduledReminders: false });
+  });
+});

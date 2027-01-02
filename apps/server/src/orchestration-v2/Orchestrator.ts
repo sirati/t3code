@@ -16,6 +16,7 @@ import {
   TurnItemId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
+import { isScheduledReminderForkThreadId } from "@t3tools/contracts/scheduledReminderFork";
 import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -12267,8 +12268,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     // The framing note goes in even when the parent has no activity after the fork point.
+    // Scheduled-reminder forks supply their own prompts and must not get side-chat Q&A framing.
     const sideChatContextHandoff =
-      !sideChatFork || pendingForkTransfer === undefined || sourceProjection === null
+      !sideChatFork ||
+      pendingForkTransfer === undefined ||
+      sourceProjection === null ||
+      isScheduledReminderForkThreadId(command.threadId)
         ? null
         : yield* contextHandoffService
             .prepareSideChatContext({

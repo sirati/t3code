@@ -98,6 +98,7 @@ import {
   ThreadViews,
   type ThreadView,
 } from "./threadViews.ts";
+import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -1904,6 +1905,10 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Monotonic ISO timestamp of the latest synced workspace / per-workspace views update. */
   workspacesUpdatedAt: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Run scheduled thread reminders in an isolated cache-preserving fork before notifying main. */
+  forkScheduledReminders: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_FORK_SCHEDULED_REMINDERS)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2644,6 +2649,7 @@ export const ServerSettingsPatch = Schema.Struct({
   workspaces: Schema.optionalKey(T3WorkspaceProfiles),
   defaultWorkspaceId: Schema.optionalKey(T3WorkspaceProfileId),
   workspacesUpdatedAt: Schema.optionalKey(Schema.String),
+  forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

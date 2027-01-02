@@ -11,6 +11,7 @@ type HeldSend = {
   readonly followUp?: ActiveTurnComposerAction;
   /** The approvals shown when Send was tapped during dictation. */
   readonly approvals?: Approvals | undefined;
+  readonly stayInThread?: boolean;
 };
 const NO_APPROVALS: Approvals = [];
 type PasteState = {
@@ -70,12 +71,16 @@ function createPasteQueue() {
         finish(1, success);
       };
     },
-    afterDictation: (followUp?: ActiveTurnComposerAction, approvals: Approvals = NO_APPROVALS) => {
+    afterDictation: (
+      followUp?: ActiveTurnComposerAction,
+      approvals: Approvals = NO_APPROVALS,
+      stayInThread?: boolean,
+    ) => {
       // An accepted paste can start and fail entirely between the tap and transcription.
       const previousFailures = failures;
       return () => {
         if (failures !== previousFailures) return;
-        held = { followUp, approvals };
+        held = stayInThread ? { followUp, approvals, stayInThread: true } : { followUp, approvals };
         update();
       };
     },
@@ -87,9 +92,9 @@ function createPasteQueue() {
         missingImages += delta;
       } else if (delta < 0) finish(-delta, true);
     },
-    deferSend: (followUp?: ActiveTurnComposerAction) => {
+    deferSend: (followUp?: ActiveTurnComposerAction, stayInThread?: boolean) => {
       if (!pending) return false;
-      held = { followUp };
+      held = stayInThread ? { followUp, stayInThread: true } : { followUp };
       return true;
     },
     take: (send: HeldSend) => {
@@ -116,7 +121,7 @@ export function useSubmitAfterNativeImages(props: {
   /** Approvals a send would decline now. */
   readonly approvals?: Approvals | undefined;
   readonly onPasteImages: (uris: ReadonlyArray<string>) => Promise<boolean>;
-  readonly onSubmit: (followUp?: ActiveTurnComposerAction) => void;
+  readonly onSubmit: (followUp?: ActiveTurnComposerAction, stayInThread?: boolean) => void;
 }) {
   const { draftKey } = props;
   const generation = props.readResetGeneration();
@@ -131,7 +136,8 @@ export function useSubmitAfterNativeImages(props: {
   const sendReleased = useEffectEvent((send: HeldSend) => {
     if (generation !== props.readResetGeneration() || !queue.take(send)) return;
     if (send.approvals && hasNewApproval(send.approvals, props.approvals ?? NO_APPROVALS)) return;
-    props.onSubmit(send.followUp);
+    if (send.stayInThread) props.onSubmit(send.followUp, true);
+    else props.onSubmit(send.followUp);
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- submit from the render containing both the transcript and imported paste
   useEffect(() => {

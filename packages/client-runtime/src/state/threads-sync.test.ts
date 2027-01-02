@@ -39,6 +39,9 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
@@ -64,8 +67,10 @@ import { MAX_AUTO_CONTINUE_HISTORY_PAGES } from "./threadHistoryMerge.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
 import * as EnvironmentThreads from "./environmentThreads.ts";
 import { makeEnvironmentThreadState, saveLatestThreadPage } from "./environmentThreads.ts";
+import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import { isThreadCatchingUp, resolveThreadSyncPhase } from "./threadState.ts";
 import {
+  createEnvironmentThreadStateAtoms,
   EMPTY_ENVIRONMENT_THREAD_STATE,
   type EnvironmentThreadState,
   type ThreadSnapshotLoadResult,
@@ -138,12 +143,15 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   readonly httpSnapshot?: ThreadSnapshotLoadResult;
   /** Answers per load call; the last one repeats. Overrides `httpSnapshot`. */
   readonly httpSnapshots?: readonly ThreadSnapshotLoadResult[];
+  /** Custom snapshot loader by threadId; overrides `httpSnapshots` and `httpSnapshot`. */
+  readonly loadSnapshot?: (threadId: ThreadId) => Effect.Effect<ThreadSnapshotLoadResult>;
   /** The test sends the completion marker itself instead of the fake server sending it first. */
   readonly completionMarker?: boolean;
   readonly connected?: boolean;
   readonly resumeCache?: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]>;
   readonly loadCached?: ReturnType<Persistence.EnvironmentCacheStore["Service"]["loadThread"]>;
   readonly saveThread?: Persistence.EnvironmentCacheStore["Service"]["saveThread"];
+  readonly saveThreadIfNewer?: Persistence.EnvironmentCacheStore["Service"]["saveThreadIfNewer"];
   readonly historyPaging?: "enabled" | "no-http" | "no-controller";
   readonly socketSnapshots?: true;
   readonly initialConfig?: Effect.Effect<object>;
@@ -226,15 +234,20 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   const snapshotLoader = ThreadSnapshotLoader.ThreadSnapshotLoader.of({
     load: (_prepared, threadId) =>
       Ref.updateAndGet(loaderCalls, (count) => count + 1).pipe(
-        Effect.map((count) =>
-          threadId === THREAD_ID
-            ? (options?.httpSnapshots?.[Math.min(count, options.httpSnapshots.length) - 1] ??
-              options?.httpSnapshot ??
-              ({ _tag: "unavailable" } satisfies ThreadSnapshotLoadResult))
-            : ({ _tag: "unavailable" } satisfies ThreadSnapshotLoadResult),
+        Effect.flatMap((count) =>
+          options?.loadSnapshot !== undefined
+            ? options.loadSnapshot(threadId)
+            : Effect.succeed(
+                threadId === THREAD_ID
+                  ? (options?.httpSnapshots?.[Math.min(count, options.httpSnapshots.length) - 1] ??
+                      options?.httpSnapshot ??
+                      ({ _tag: "unavailable" } satisfies ThreadSnapshotLoadResult))
+                  : ({ _tag: "unavailable" } satisfies ThreadSnapshotLoadResult),
+              ),
         ),
       ),
   });
+  const cacheLoads = yield* Ref.make(0);
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: TARGET,
     state: supervisorState,
@@ -248,34 +261,41 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     loadShell: () => Effect.succeedNone,
     saveShell: () => Effect.void,
     loadThread: (_environmentId, threadId) =>
-      options?.loadCached ??
-      Effect.succeed(
-        threadId === THREAD_ID && options?.cached !== undefined
-          ? Option.some({
-              snapshotSequence: CACHED_SNAPSHOT_SEQUENCE,
-              projection: options.cached,
-              ...(options.cachedHistory === undefined
-                ? {}
-                : {
-                    historyCursor: options.cachedHistory.historyCursor,
-                    hasMoreHistory: options.cachedHistory.hasMoreHistory,
-                    ...(options.cachedHistory.latestLocalTurnOrdinal === undefined
+      Ref.update(cacheLoads, (count) => count + 1).pipe(
+        Effect.andThen(
+          options?.loadCached ??
+            Effect.succeed(
+              threadId === THREAD_ID && options?.cached !== undefined
+                ? Option.some({
+                    snapshotSequence: CACHED_SNAPSHOT_SEQUENCE,
+                    projection: options.cached,
+                    ...(options.cachedHistory === undefined
                       ? {}
                       : {
-                          latestLocalTurnOrdinal: options.cachedHistory.latestLocalTurnOrdinal,
+                          historyCursor: options.cachedHistory.historyCursor,
+                          hasMoreHistory: options.cachedHistory.hasMoreHistory,
+                          ...(options.cachedHistory.latestLocalTurnOrdinal === undefined
+                            ? {}
+                            : {
+                                latestLocalTurnOrdinal:
+                                  options.cachedHistory.latestLocalTurnOrdinal,
+                              }),
                         }),
-                  }),
-            })
-          : Option.none(),
+                  })
+                : Option.none(),
+            ),
+        ),
       ),
     saveThread: (environmentId, thread) =>
       Ref.update(savedThreads, (current) => [...current, thread]).pipe(
         Effect.andThen(options?.saveThread?.(environmentId, thread) ?? Effect.void),
       ),
-    saveThreadIfNewer: (_environmentId, thread, wanted) =>
-      wanted()
-        ? Ref.update(backgroundSaves, (current) => [...current, thread]).pipe(Effect.as(true))
-        : Effect.succeed(false),
+    saveThreadIfNewer: (environmentId, thread, wanted) =>
+      options?.saveThreadIfNewer !== undefined
+        ? options.saveThreadIfNewer(environmentId, thread, wanted)
+        : wanted()
+          ? Ref.update(backgroundSaves, (current) => [...current, thread]).pipe(Effect.as(true))
+          : Effect.succeed(false),
     removeThread: (_environmentId, threadId) =>
       Ref.update(removedThreads, (current) => [...current, threadId]),
     loadServerConfig: () => Effect.succeedNone,
@@ -341,6 +361,32 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
       ),
     /** The service over this harness's connection, as the one registered environment. */
+    threadsWithRegistry: Effect.gen(function* () {
+      const entries = yield* SubscriptionRef.make(new Map([[TARGET.environmentId, {}]]));
+      const registry = {
+        entries,
+        run: (_environmentId: EnvironmentId, effect: Effect.Effect<unknown>) =>
+          Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        followStream: (_environmentId: EnvironmentId, stream: Stream.Stream<unknown>) =>
+          Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"];
+      const layer = EnvironmentThreads.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry),
+            Layer.succeed(Persistence.EnvironmentCacheStore, cache),
+            Layer.succeed(ThreadSnapshotLoader.ThreadSnapshotLoader, snapshotLoader),
+            Layer.succeed(ThreadHistoryController.ThreadHistoryController, historyController),
+          ),
+        ),
+      );
+      const context = yield* Layer.build(layer);
+      return {
+        threads: Context.get(context, EnvironmentThreads.EnvironmentThreads),
+        entries,
+        layer,
+      };
+    }),
     threads: Effect.gen(function* () {
       const entries = yield* SubscriptionRef.make(new Map([[TARGET.environmentId, {}]]));
       const registry = {
@@ -377,6 +423,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
       );
       return Context.get(context, EnvironmentThreads.EnvironmentThreads);
     }),
+    cacheLoads,
     backgroundSaves,
     inputs,
     observed,
@@ -2255,79 +2302,449 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
-  it.effect("saves a finished thread's latest page unless someone is reading the thread", () =>
-    Effect.gen(function* () {
-      const latestPage: ThreadSnapshotLoadResult = {
-        _tag: "present",
-        snapshot: {
-          snapshotSequence: 11,
-          projection: {
-            ...BASE_PROJECTION,
-            thread: { ...BASE_PROJECTION.thread, title: "Latest page" },
+  it.effect(
+    "skips saveLatestPage while a live reader is mounted, and refreshes stale idle resumes when unmounted",
+    () =>
+      Effect.gen(function* () {
+        const latestPage: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 11,
+            projection: {
+              ...BASE_PROJECTION,
+              thread: { ...BASE_PROJECTION.thread, title: "Latest page" },
+            },
           },
-        },
-        history: { historyCursor: "opaque-cursor", hasMoreHistory: true },
-      };
-      const harness = yield* makeHarness({
-        cached: BASE_PROJECTION,
-        socketSnapshots: true,
-        httpSnapshot: latestPage,
-      });
-      yield* awaitSubscriptionCount(harness, 1);
-      const ref = { environmentId: TARGET.environmentId, threadId: THREAD_ID };
-      const threads = yield* harness.threads;
+          history: { historyCursor: "opaque-cursor", hasMoreHistory: true },
+        };
+        const harness = yield* makeHarness({ socketSnapshots: true, httpSnapshot: latestPage });
+        yield* awaitSubscriptionCount(harness, 1);
+        const ref = { environmentId: TARGET.environmentId, threadId: THREAD_ID };
+        const threads = yield* harness.threads;
 
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const live = yield* Deferred.make<void>();
-          yield* threads.changes(ref).pipe(
-            Stream.filter((value) => value.status === "live"),
-            Stream.runForEach(() => Deferred.succeed(live, undefined)),
-            Effect.forkScoped,
-          );
-          yield* Deferred.await(live);
-          const loads = yield* Ref.get(harness.loaderCalls);
-          yield* threads.saveLatestPage(ref);
-          expect(yield* Ref.get(harness.loaderCalls)).toBe(loads);
-        }),
-      );
+        // While a live reader is actively mounted (`activeSyncs`), skip as "held".
+        const liveSeen = yield* Deferred.make<void>();
+        const reader = yield* threads.changes(ref).pipe(
+          Stream.runForEach((value) =>
+            value.status === "live" ? Deferred.succeed(liveSeen, undefined) : Effect.void,
+          ),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(liveSeen);
+        const subscriptions = yield* SubscriptionRef.get(harness.subscriptionCount);
+        const loads = yield* Ref.get(harness.loaderCalls);
+        expect(yield* threads.saveLatestPage(ref)).toBe("held");
+        expect(yield* threads.prefetchLatestPage(ref)).toBe("held");
+        expect(yield* Ref.get(harness.loaderCalls)).toBe(loads);
 
-      // The turn finishes just after the reader leaves, inside the resume TTL. The next open
-      // paints it before the server answers.
-      const subscriptions = yield* SubscriptionRef.get(harness.subscriptionCount);
-      yield* threads.saveLatestPage(ref);
-      const reopened = yield* threads.changes(ref).pipe(Stream.runHead);
-      expect(Option.getOrThrow(Option.getOrThrow(reopened).data).thread.title).toBe("Latest page");
-      expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(subscriptions);
-      expect(yield* Ref.get(harness.backgroundSaves)).toMatchObject([
-        {
-          snapshotSequence: 11,
-          historyCursor: "opaque-cursor",
-          hasMoreHistory: true,
-          projection: { thread: { title: "Latest page" } },
-        },
-      ]);
+        // Once the reader unmounts (leaving an idle unmounted resume entry), a newer turn refreshes
+        // both the idle resume snapshot in place and the disk copy without opening a subscription.
+        yield* Fiber.interrupt(reader);
+        expect(yield* threads.saveLatestPage(ref)).toBe("saved");
+        expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(subscriptions);
+        expect(Option.getOrNull(threads.peekWarmState(ref)!.data)?.thread.title).toBe(
+          "Latest page",
+        );
+        expect(yield* Ref.get(harness.backgroundSaves)).toMatchObject([
+          {
+            snapshotSequence: 11,
+            historyCursor: "opaque-cursor",
+            hasMoreHistory: true,
+            projection: { thread: { title: "Latest page" } },
+          },
+        ]);
 
-      // A reader that opens while the page is on its way keeps the saved copy to itself.
-      yield* harness.saveLatestThreadPage(() => false);
-      expect(yield* Ref.get(harness.backgroundSaves)).toHaveLength(1);
+        // A reader that opens while the page is on its way keeps the saved copy to itself.
+        yield* harness.saveLatestThreadPage(() => false);
+        expect(yield* Ref.get(harness.backgroundSaves)).toHaveLength(1);
 
-      // The shell can list a finished thread over HTTP before the socket is ready.
-      yield* SubscriptionRef.set(harness.supervisorSession, Option.none());
-      const early = yield* harness
-        .saveLatestThreadPage(() => true)
-        .pipe(Effect.forkChild({ startImmediately: true }));
-      yield* harness.replaceSession;
-      yield* Fiber.join(early);
-      expect(yield* Ref.get(harness.backgroundSaves)).toHaveLength(2);
+        // The shell can list a finished thread over HTTP before the socket is ready.
+        yield* SubscriptionRef.set(harness.supervisorSession, Option.none());
+        const early = yield* harness
+          .saveLatestThreadPage(() => true)
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* harness.replaceSession;
+        expect(yield* Fiber.join(early)).toBe("saved");
+        expect(yield* Ref.get(harness.backgroundSaves)).toHaveLength(2);
 
-      // A server that does not page snapshots would answer with the whole thread.
-      const unpaged = yield* makeHarness({ httpSnapshot: latestPage, completionMarker: true });
-      yield* awaitSubscriptionCount(unpaged, 1);
-      const unpagedLoads = yield* Ref.get(unpaged.loaderCalls);
-      yield* unpaged.saveLatestThreadPage(() => true);
-      expect(yield* Ref.get(unpaged.loaderCalls)).toBe(unpagedLoads);
-    }),
+        // A server that does not page snapshots would answer with the whole thread.
+        const unpaged = yield* makeHarness({ httpSnapshot: latestPage, completionMarker: true });
+        yield* awaitSubscriptionCount(unpaged, 1);
+        const unpagedLoads = yield* Ref.get(unpaged.loaderCalls);
+        expect(yield* unpaged.saveLatestThreadPage(() => true)).toBe("unsupported");
+        expect(yield* Ref.get(unpaged.loaderCalls)).toBe(unpagedLoads);
+      }),
+  );
+
+  it.effect(
+    "prefetchLatestPage warms in-memory resumes for synchronous Frame 0 open without disk decode or WS cold snapshot",
+    () =>
+      Effect.gen(function* () {
+        const activeSubagent: OrchestrationV2Subagent = {
+          id: NodeId.make("sub-active"),
+          threadId: THREAD_ID,
+          runId: null,
+          parentNodeId: NodeId.make("parent-node"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("opencode"),
+          providerInstanceId: ProviderInstanceId.make("opencode"),
+          providerThreadId: null,
+          childThreadId: ThreadId.make("thread:child"),
+          nativeTaskRef: null,
+          prompt: "Research",
+          title: "Worker",
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: v2Now,
+          completedAt: null,
+          updatedAt: v2Now,
+        };
+        const latestPage: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 19,
+            projection: {
+              ...BASE_PROJECTION,
+              thread: { ...BASE_PROJECTION.thread, title: "Prefetched warm" },
+              subagents: [activeSubagent],
+            },
+          },
+          history: { historyCursor: "warm-cursor", hasMoreHistory: true },
+        };
+        const harness = yield* makeHarness({ socketSnapshots: true, httpSnapshot: latestPage });
+        yield* awaitSubscriptionCount(harness, 1);
+        const { threads, layer } = yield* harness.threadsWithRegistry;
+        const ref = { environmentId: TARGET.environmentId, threadId: THREAD_ID };
+
+        const subscriptionsBefore = yield* SubscriptionRef.get(harness.subscriptionCount);
+        const cacheLoadsBefore = yield* Ref.get(harness.cacheLoads);
+        expect(yield* threads.prefetchLatestPage(ref)).toBe("saved");
+        expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(subscriptionsBefore);
+
+        const warm = threads.peekWarmState(ref);
+        expect(warm?.status).toBe("cached");
+        expect(warm?.sequence).toBe(19);
+        expect(Option.getOrNull(warm!.data)?.thread.title).toBe("Prefetched warm");
+
+        // Opening via createEnvironmentThreadStateAtoms yields the warm snapshot synchronously on Frame 0.
+        const atomRegistry = AtomRegistry.make();
+        const atomRuntime = Atom.runtime(
+          Layer.succeed(EnvironmentThreads.EnvironmentThreads, threads),
+        );
+        const atoms = createEnvironmentThreadStateAtoms(atomRuntime);
+        // Prime the runtime context so Frame 0 read mirrors an already-running app.
+        expect(AsyncResult.isSuccess(atomRegistry.get(atomRuntime))).toBe(true);
+        const stateAtom = atoms.stateAtom(ref.environmentId, ref.threadId);
+        const firstRead = atomRegistry.get(stateAtom);
+        expect(AsyncResult.isSuccess(firstRead)).toBe(true);
+        const frameZero = AsyncResult.getOrElse(firstRead, () => EMPTY_ENVIRONMENT_THREAD_STATE);
+        expect(frameZero.status).toBe("cached");
+        expect(frameZero.sequence).toBe(19);
+        expect(Option.getOrNull(frameZero.data)?.thread.title).toBe("Prefetched warm");
+
+        // Live sync resumes via afterSequence instead of reading disk or forcing a cold WS snapshot.
+        const live = yield* threads.changes(ref).pipe(
+          Stream.filter((value) => value.status === "live"),
+          Stream.runHead,
+        );
+        expect(Option.isSome(live)).toBe(true);
+        expect(yield* Ref.get(harness.cacheLoads)).toBe(cacheLoadsBefore);
+        expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(19);
+        atomRegistry.dispose();
+        void layer;
+      }),
+  );
+
+  it.effect(
+    "prefetchLatestPage refreshes an idle unmounted resume on a newer turn without regressing sequence",
+    () =>
+      Effect.gen(function* () {
+        const turn1: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 10,
+            projection: {
+              ...BASE_PROJECTION,
+              thread: { ...BASE_PROJECTION.thread, title: "Turn 1" },
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const turn2: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 15,
+            projection: {
+              ...BASE_PROJECTION,
+              thread: { ...BASE_PROJECTION.thread, title: "Turn 2" },
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const stale: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 12,
+            projection: {
+              ...BASE_PROJECTION,
+              thread: { ...BASE_PROJECTION.thread, title: "Stale" },
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const harness = yield* makeHarness({
+          socketSnapshots: true,
+          httpSnapshots: [turn1, turn2, stale],
+        });
+        yield* awaitSubscriptionCount(harness, 1);
+        const threads = yield* harness.threads;
+        const ref = { environmentId: TARGET.environmentId, threadId: THREAD_ID };
+
+        expect(yield* threads.prefetchLatestPage(ref)).toBe("saved");
+        expect(Option.getOrNull(threads.peekWarmState(ref)!.data)?.thread.title).toBe("Turn 1");
+
+        // New turn arrives while idle unmounted resume is still warm -> replaces in place.
+        expect(yield* threads.prefetchLatestPage(ref)).toBe("saved");
+        expect(threads.peekWarmState(ref)?.sequence).toBe(15);
+        expect(Option.getOrNull(threads.peekWarmState(ref)!.data)?.thread.title).toBe("Turn 2");
+
+        // Strictly older snapshot never regresses sequence.
+        expect(yield* threads.prefetchLatestPage(ref)).toBe("already-fresh");
+        expect(threads.peekWarmState(ref)?.sequence).toBe(15);
+        expect(Option.getOrNull(threads.peekWarmState(ref)!.data)?.thread.title).toBe("Turn 2");
+      }),
+  );
+
+  it.effect(
+    "slow or oversized disk persistence does not stall sequential prefetching of targets #1 -> #2 -> #3 into RAM",
+    () =>
+      Effect.gen(function* () {
+        const persistGate = yield* Deferred.make<void>();
+        const persistedIds = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
+        const t1 = ThreadId.make("thread-pref-1");
+        const t2 = ThreadId.make("thread-pref-2");
+        const t3 = ThreadId.make("thread-pref-3");
+        const pageFor = (id: ThreadId, seq: number): ThreadSnapshotLoadResult => ({
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: seq,
+            projection: {
+              ...BASE_PROJECTION,
+              thread: { ...BASE_PROJECTION.thread, id, title: `Title ${id}` },
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        });
+        const harness = yield* makeHarness({
+          socketSnapshots: true,
+          loadSnapshot: (id) =>
+            Effect.succeed(
+              id === t1 ? pageFor(t1, 1) : id === t2 ? pageFor(t2, 2) : pageFor(t3, 3),
+            ),
+          saveThreadIfNewer: (_envId, snap, wanted) =>
+            Effect.gen(function* () {
+              // Simulate slow disk encode / mobile scroll-idle blocking disk writes.
+              yield* Deferred.await(persistGate);
+              if (!wanted()) return false;
+              yield* Ref.update(persistedIds, (list) => [...list, snap.projection.thread.id]);
+              // Simulate oversized (> 4 MiB) returning false for t2.
+              return snap.projection.thread.id !== t2;
+            }),
+        });
+        yield* awaitSubscriptionCount(harness, 1);
+        const threads = yield* harness.threads;
+
+        const refs = [t1, t2, t3].map((threadId) => ({
+          environmentId: TARGET.environmentId,
+          threadId,
+        }));
+        yield* threads.setPrefetchedThreads(refs);
+
+        // All 3 prefetch calls return immediately and warm RAM while disk persistence is still blocked.
+        expect(yield* threads.prefetchLatestPage(refs[0]!)).toBe("saved");
+        expect(yield* threads.prefetchLatestPage(refs[1]!)).toBe("saved");
+        expect(yield* threads.prefetchLatestPage(refs[2]!)).toBe("saved");
+        expect(yield* Ref.get(persistedIds)).toEqual([]);
+        expect(Option.getOrNull(threads.peekWarmState(refs[0]!)!.data)?.thread.title).toBe(
+          `Title ${t1}`,
+        );
+        expect(Option.getOrNull(threads.peekWarmState(refs[1]!)!.data)?.thread.title).toBe(
+          `Title ${t2}`,
+        );
+        expect(Option.getOrNull(threads.peekWarmState(refs[2]!)!.data)?.thread.title).toBe(
+          `Title ${t3}`,
+        );
+
+        // Unblock background disk persistence; oversized t2 still stays warm in RAM.
+        yield* Deferred.succeed(persistGate, undefined);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect(yield* Ref.get(persistedIds)).toEqual([t1, t2, t3]);
+        expect(threads.peekWarmState(refs[1]!)?.sequence).toBe(2);
+      }),
+  );
+
+  it.effect(
+    "bounds prefetch memory holds, retains active window past idle TTL, and clears on leave, dispose, or environment removal",
+    () =>
+      Effect.gen(function* () {
+        const makeRef = (index: number) => ({
+          environmentId: TARGET.environmentId,
+          threadId: ThreadId.make(`thread-bound-${index}`),
+        });
+        const harness = yield* makeHarness({
+          socketSnapshots: true,
+          loadSnapshot: (id) =>
+            Effect.succeed({
+              _tag: "present",
+              snapshot: {
+                snapshotSequence: 5,
+                projection: {
+                  ...BASE_PROJECTION,
+                  thread: { ...BASE_PROJECTION.thread, id, title: `Title ${id}` },
+                },
+              },
+              history: { historyCursor: null, hasMoreHistory: false },
+            }),
+        });
+        yield* awaitSubscriptionCount(harness, 1);
+        const { threads, entries } = yield* harness.threadsWithRegistry;
+
+        const r1 = makeRef(1);
+        const r2 = makeRef(2);
+        const r3 = makeRef(3);
+        yield* threads.setPrefetchedThreads([r1, r2, r3]);
+        yield* threads.prefetchLatestPage(r1);
+        yield* threads.prefetchLatestPage(r2);
+        yield* threads.prefetchLatestPage(r3);
+
+        // Active prefetch window stays warm past the 5-minute idle TTL.
+        yield* TestClock.adjust(THREAD_SNAPSHOT_IDLE_TTL_MS + 1);
+        expect(threads.peekWarmState(r1)).toBeDefined();
+        expect(threads.peekWarmState(r2)).toBeDefined();
+        expect(threads.peekWarmState(r3)).toBeDefined();
+
+        // Removing r1 from the prefetch window releases its hold so TTL evicts it while r2/r3 stay pinned.
+        yield* threads.setPrefetchedThreads([r2, r3]);
+        yield* TestClock.adjust(THREAD_SNAPSHOT_IDLE_TTL_MS + 1);
+        expect(threads.peekWarmState(r1)).toBeUndefined();
+        expect(threads.peekWarmState(r2)).toBeDefined();
+        expect(threads.peekWarmState(r3)).toBeDefined();
+
+        // Churning past the 6-thread LRU cap evicts the oldest unvisited non-desired prefetches immediately.
+        const extras = [4, 5, 6, 7, 8, 9].map(makeRef);
+        yield* threads.setPrefetchedThreads([extras[4]!, extras[5]!]);
+        for (const extra of extras) {
+          yield* threads.prefetchLatestPage(extra);
+        }
+        expect(threads.peekWarmState(r2)).toBeUndefined();
+        expect(threads.peekWarmState(r3)).toBeUndefined();
+        expect(threads.peekWarmState(extras[4]!)).toBeDefined();
+        expect(threads.peekWarmState(extras[5]!)).toBeDefined();
+
+        // Exiting mailbox mode / dispose releases all remaining holds.
+        yield* threads.setPrefetchedThreads([]);
+        yield* TestClock.adjust(THREAD_SNAPSHOT_IDLE_TTL_MS + 1);
+        expect(threads.peekWarmState(extras[4]!)).toBeUndefined();
+        expect(threads.peekWarmState(extras[5]!)).toBeUndefined();
+
+        // Environment removal immediately clears warm prefetched snapshots (zero stale leak).
+        yield* threads.setPrefetchedThreads([r1]);
+        yield* threads.prefetchLatestPage(r1);
+        expect(threads.peekWarmState(r1)).toBeDefined();
+        yield* SubscriptionRef.set(entries, new Map());
+        yield* Effect.yieldNow;
+        expect(threads.peekWarmState(r1)).toBeUndefined();
+      }),
+  );
+
+  it.effect(
+    "persists active pending-request snapshots during background prefetch without opening live subscriptions, while skipping missing question cards",
+    () =>
+      Effect.gen(function* () {
+        const runningRun = {
+          id: RunId.make("run-paused"),
+          threadId: THREAD_ID,
+          ordinal: 1,
+          providerInstanceId: BASE_PROJECTION.thread.providerInstanceId,
+          modelSelection: BASE_PROJECTION.thread.modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message-paused"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running" as const,
+          requestedAt: v2Now,
+          startedAt: v2Now,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        };
+        const pendingApproval = {
+          ...PENDING_QUESTION,
+          id: RuntimeRequestId.make("approval-1"),
+          kind: "command" as const,
+        };
+        const approvalPage: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 12,
+            projection: {
+              ...BASE_PROJECTION,
+              runs: [runningRun],
+              runtimeRequests: [pendingApproval],
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const questionWithCardPage: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 13,
+            projection: {
+              ...PROJECTION_WITH_QUESTION,
+              runs: [runningRun],
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const questionMissingCardPage: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 14,
+            projection: {
+              ...PROJECTION_WITH_QUESTION,
+              runs: [runningRun],
+              turnItems: [],
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const harness = yield* makeHarness({
+          socketSnapshots: true,
+          httpSnapshots: [
+            approvalPage,
+            questionWithCardPage,
+            questionMissingCardPage,
+            { _tag: "unavailable" },
+          ],
+        });
+        yield* awaitSubscriptionCount(harness, 1);
+        const subscriptionsBefore = yield* SubscriptionRef.get(harness.subscriptionCount);
+
+        expect(yield* harness.saveLatestThreadPage(() => true)).toBe("saved");
+        expect(yield* harness.saveLatestThreadPage(() => true)).toBe("saved");
+        expect(yield* harness.saveLatestThreadPage(() => true)).toBe("unsupported");
+        expect(yield* harness.saveLatestThreadPage(() => true)).toBe("unavailable");
+
+        expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(subscriptionsBefore);
+        const saved = yield* Ref.get(harness.backgroundSaves);
+        expect(saved.map((entry) => entry.snapshotSequence)).toEqual([12, 13]);
+        expect(saved[0]?.projection.runtimeRequests[0]?.kind).toBe("command");
+        expect(saved[1]?.projection.runtimeRequests[0]?.kind).toBe("user_input");
+      }),
   );
 
   it.effect(

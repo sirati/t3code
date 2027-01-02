@@ -91,6 +91,10 @@ export const threadEnvironment = {
 };
 const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
 export const environmentThreadStateAtom = environmentThreads.stateAtom;
+export const isEnvironmentThreadWarm = (ref: ScopedThreadRef): boolean =>
+  environmentThreads.peekWarmState(appAtomRegistry, ref) !== undefined;
+export const setPrefetchedEnvironmentThreads = (refs: ReadonlyArray<ScopedThreadRef>): void =>
+  environmentThreads.setPrefetchedThreads(appAtomRegistry, refs);
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
 );

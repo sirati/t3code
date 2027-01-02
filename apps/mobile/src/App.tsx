@@ -55,6 +55,10 @@ import {
   useAppearancePreferences,
 } from "./features/settings/appearance/AppearancePreferencesProvider";
 import { installAgentThreadRowLayout } from "./features/threads/agentThreadRowLayout";
+import {
+  installMobileMailboxPrefetch,
+  recordActiveMobileThreadPathname,
+} from "./features/threads/mobileMailboxPrefetch";
 import { installMobileWorkspaceProfilesSync } from "./state/workspaceProfiles";
 import { RootStack, rootPathnameFromState, workspaceLocationFromState } from "./Stack";
 import { I18nProvider } from "./i18n/I18nProvider";
@@ -263,7 +267,9 @@ function handleNavigationStateChange(state: NavigationState | undefined): void {
     coverLaunchSplashHome();
     openLaunchPaintGate();
   }
-  setAgentNotificationPathname(workspaceLocationFromState(state).pathname);
+  const workspacePathname = workspaceLocationFromState(state).pathname;
+  setAgentNotificationPathname(workspacePathname);
+  recordActiveMobileThreadPathname(workspacePathname);
   recordAppShortcutNavigationState(state);
   pruneNewTaskFlowStates(state);
   pruneNewTaskBranchCheckouts(state);
@@ -324,6 +330,7 @@ const appServiceDisposers = [
   installPermissionUpdateNotice(),
   installThreadOutboxDelivery(),
   installIdleThreadPages(),
+  installMobileMailboxPrefetch(),
   installComposerAttachmentUploads(),
   startIncomingShareInbox(),
   installAgentNotificationNavigation(linkToAppPath),

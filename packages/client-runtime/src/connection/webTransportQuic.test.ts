@@ -14,12 +14,17 @@ import {
   BrowserWebTransportManager,
   BufferedStreamReader,
   classifyTransportClass,
+  decodeChannelRespFrame,
   decodeWtPingResponse,
+  encodeChannelCancelFrame,
+  encodeChannelPoolOpenPrefix,
+  encodeChannelReqFrame,
   encodeRpcStreamRequest,
   encodeWtHttpRequest,
   encodeWtPingRequest,
   formatHostForUrl,
   parseSha256Hex,
+  STREAM_KIND_CHANNEL_POOL,
   STREAM_KIND_RPC_STREAM,
   STREAM_KIND_WT_HTTP,
   STREAM_KIND_WT_PING,
@@ -422,6 +427,7 @@ describe("BrowserWebTransportManager", () => {
       localWsBaseUrl: "wss://papa.example.ts.net/",
       negotiatedAlpn: WEBTRANSPORT_ALPN,
       quicRpcStreams: true,
+      quicChannelPool: true,
     });
     expect(instances).toHaveLength(1);
     expect(instances[0]!.url).toBe("https://papa.example.ts.net:3773/t3-wt");
@@ -831,4 +837,478 @@ describe("BrowserWebTransportManager", () => {
     expect(manager.getTunnelStatuses()[0]!.directFallbackConnections).toBe(0);
     manager.dispose();
   });
+
+  it.effect(
+    "multiplexes pooled channels (0x0A) with coalesced open prefix, hot reuse, forced re-claim, cancel, and interleaved demuxing",
+    () =>
+      Effect.gen(function* () {
+        let nowMs = 1_000;
+        let bidiCreates = 0;
+        const writtenChunksByStream: Array<Array<Uint8Array>> = [];
+        const respControllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+        const cancelFrameWritten = yield* Deferred.make<Uint8Array>();
+
+        const makeServerFrame = (
+          frameType: number,
+          msgId: number,
+          payload: Uint8Array = new Uint8Array(0),
+        ) => {
+          const out = new Uint8Array(new ArrayBuffer(10 + payload.byteLength));
+          const view = new DataView(out.buffer);
+          out[0] = frameType;
+          out[1] = 0;
+          view.setUint32(2, msgId, false);
+          view.setUint32(6, payload.byteLength, false);
+          out.set(payload, 10);
+          return out;
+        };
+        const makeRespHead = (msgId: number, status: number, headers: Record<string, string>) => {
+          const hBytes = new TextEncoder().encode(JSON.stringify(headers));
+          return makeServerFrame(
+            0x81,
+            msgId,
+            concatBytes(u16be(status), u32be(hBytes.byteLength), hBytes),
+          );
+        };
+        const makeRespChunk = (msgId: number, text: string) =>
+          makeServerFrame(0x82, msgId, new TextEncoder().encode(text));
+        const makeRespEnd = (msgId: number) => makeServerFrame(0x83, msgId);
+        const makeRespErr = (
+          msgId: number,
+          errCode: number,
+          httpStatus: number,
+          message: string,
+        ) => {
+          const mBytes = new TextEncoder().encode(message);
+          return makeServerFrame(
+            0x84,
+            msgId,
+            concatBytes(new Uint8Array([errCode]), u16be(httpStatus), mBytes),
+          );
+        };
+
+        // Sanity-check standalone binary codec exports
+        expect(Array.from(encodeChannelPoolOpenPrefix(32))).toEqual([
+          STREAM_KIND_CHANNEL_POOL,
+          0x01,
+          0x00,
+          0x20,
+        ]);
+        const cancelBytes = encodeChannelCancelFrame(9);
+        expect(cancelBytes[0]).toBe(0x02);
+        expect(new DataView(cancelBytes.buffer).getUint32(2, false)).toBe(9);
+        const reqBytes = encodeChannelReqFrame({
+          msgId: 1,
+          channel: {
+            channelId: 32,
+            scope: "chat",
+            purpose: "control",
+            threadId: "t-1",
+            claim: true,
+            priority: 115,
+          },
+          claim: true,
+          path: "/api/rpc/quic",
+          headers: {},
+          body: "{}",
+        });
+        expect(reqBytes[0]).toBe(0x01);
+        expect(reqBytes[1]).toBe(0x01);
+        const parsedErr = decodeChannelRespFrame(
+          0x84,
+          7,
+          concatBytes(new Uint8Array([0x02]), u16be(0), new TextEncoder().encode("expired")),
+        );
+        expect(parsedErr).toEqual({
+          kind: "error",
+          msgId: 7,
+          errCode: 0x02,
+          httpStatus: 0,
+          message: "expired",
+        });
+
+        const manager = new BrowserWebTransportManager({
+          webTransportCtor: class implements WebTransportLike {
+            readonly ready = Promise.resolve();
+            readonly closed = new Promise<void>(() => {});
+            close(): void {}
+            async createBidirectionalStream(): Promise<WebTransportBidirectionalStreamLike> {
+              const streamIdx = bidiCreates++;
+              const chunks: Array<Uint8Array> = [];
+              writtenChunksByStream.push(chunks);
+              let respCtrl!: ReadableStreamDefaultController<Uint8Array>;
+              const readable = new ReadableStream<Uint8Array>({
+                start: (c) => {
+                  respCtrl = c;
+                  respControllers.push(c);
+                },
+              });
+              const writable = new WritableStream<Uint8Array>({
+                write: (chunk) => {
+                  const copy = new Uint8Array(chunk);
+                  chunks.push(copy);
+                  if (copy[0] === 0x02) {
+                    Deferred.doneUnsafe(cancelFrameWritten, Exit.succeed(copy));
+                  }
+                  if (copy[0] === STREAM_KIND_WT_PING) {
+                    const ts = Number(new DataView(copy.buffer, 1, 8).getBigUint64(0, false));
+                    respCtrl.enqueue(
+                      makePingReplyBytes({
+                        clientTsMs: ts,
+                        rttUs: 2_000,
+                        lostPackets: 0,
+                        sentPackets: 4,
+                      }),
+                    );
+                    respCtrl.close();
+                  }
+                },
+              });
+              void streamIdx;
+              return { readable, writable };
+            }
+          },
+          isSecureContext: () => true,
+          now: () => nowMs,
+          pingIntervalMs: 0,
+          historySampleIntervalMs: 0,
+        });
+
+        const ensured = yield* Effect.promise(() =>
+          manager.ensureSession({
+            remoteHost: "papa.example.ts.net",
+            quicPort: 3773,
+            fingerprintSha256: NATIVE_HASH,
+            webTransportFingerprintSha256: WT_HASH,
+            originHttpBaseUrl: "https://papa.example.ts.net",
+          }),
+        );
+        expect(ensured?.quicChannelPool).toBe(true);
+
+        const rpc = manager.createRpcTransport();
+        const receivedByStream = new Map<number, Array<QuicRpcStreamEvent>>();
+        const ended1 = yield* Deferred.make<void>();
+        const ended2 = yield* Deferred.make<void>();
+        const err3 =
+          yield* Deferred.make<Extract<QuicRpcStreamEvent, { readonly kind: "error" }>>();
+        let sid1 = -1;
+        let sid2 = -1;
+        let sid3 = -1;
+        const unsubscribe = rpc.subscribeEvents((ev) => {
+          if (ev.kind === "tunnel_closed") return;
+          const list = receivedByStream.get(ev.streamId) ?? [];
+          list.push(ev);
+          receivedByStream.set(ev.streamId, list);
+          if (ev.kind === "end" && ev.streamId === sid1) Deferred.doneUnsafe(ended1, Exit.void);
+          if (ev.kind === "end" && ev.streamId === sid2) Deferred.doneUnsafe(ended2, Exit.void);
+          if (ev.kind === "error" && ev.streamId === sid3)
+            Deferred.doneUnsafe(err3, Exit.succeed(ev));
+        });
+
+        // 1. First write on channel 32 coalesces [0x0A, 0x01, 0x00, 0x20] + FRAME_REQ(FLAG_CLAIM=1)
+        sid1 = yield* rpc.openStream({
+          tunnelKey: ensured!.tunnelKey!,
+          lane: "rpc-actions",
+          path: "/api/rpc/quic",
+          headers: {},
+          body: "req1",
+          channel: {
+            channelId: 32,
+            scope: "chat",
+            purpose: "control",
+            threadId: "t-1",
+            claim: false, // Even if caller passes false, fresh open MUST force FLAG_CLAIM = 1
+            priority: 115,
+          },
+        });
+        expect(bidiCreates).toBe(2); // 1 ping + 1 pooled bidi stream
+        const poolWrites = writtenChunksByStream[1]!;
+        expect(poolWrites).toHaveLength(1);
+        expect(Array.from(poolWrites[0]!.subarray(0, 4))).toEqual([0x0a, 0x01, 0x00, 0x20]);
+        expect(poolWrites[0]![4]).toBe(0x01); // FRAME_REQ
+        expect(poolWrites[0]![5]).toBe(0x01); // FLAG_CLAIM forced on open
+
+        // 2. Concurrent second request on SAME channel 32 with SAME affiliation omits FLAG_CLAIM
+        sid2 = yield* rpc.openStream({
+          tunnelKey: ensured!.tunnelKey!,
+          lane: "rpc-actions",
+          path: "/api/rpc/quic",
+          headers: {},
+          body: "req2",
+          channel: {
+            channelId: 32,
+            scope: "chat",
+            purpose: "control",
+            threadId: "t-1",
+            claim: false,
+            priority: 115,
+          },
+        });
+        expect(bidiCreates).toBe(2); // Still 1 pooled bidi stream
+        expect(poolWrites[1]![0]).toBe(0x01); // FRAME_REQ
+        expect(poolWrites[1]![1]).toBe(0x00); // FLAG_CLAIM omitted on hot reuse
+
+        // Interleave RESP_HEAD / RESP_CHUNK / RESP_END across msg_id 1 and 2 on the same stream!
+        const poolCtrl = respControllers[1]!;
+        poolCtrl.enqueue(makeRespHead(1, 200, {}));
+        poolCtrl.enqueue(makeRespHead(2, 200, {}));
+        poolCtrl.enqueue(makeRespChunk(2, "two-a"));
+        poolCtrl.enqueue(makeRespChunk(1, "one-a"));
+        poolCtrl.enqueue(makeRespChunk(2, "-b"));
+        poolCtrl.enqueue(makeRespEnd(2));
+        poolCtrl.enqueue(makeRespChunk(1, "-b"));
+        poolCtrl.enqueue(makeRespEnd(1));
+
+        yield* Deferred.await(ended1);
+        yield* Deferred.await(ended2);
+
+        const textFor = (sid: number) =>
+          (receivedByStream.get(sid) ?? [])
+            .filter(
+              (ev): ev is Extract<QuicRpcStreamEvent, { readonly kind: "data" }> =>
+                ev.kind === "data",
+            )
+            .map((ev) => ev.data)
+            .join("");
+        expect(textFor(sid1)).toBe("one-a-b");
+        expect(textFor(sid2)).toBe("two-a-b");
+
+        // 3. After >= 25s idle, writer forces FLAG_CLAIM = 1 even if caller passed claim: false
+        nowMs += 26_000;
+        sid3 = yield* rpc.openStream({
+          tunnelKey: ensured!.tunnelKey!,
+          lane: "rpc-actions",
+          path: "/api/rpc/quic",
+          headers: {},
+          body: "req3",
+          channel: {
+            channelId: 32,
+            scope: "chat",
+            purpose: "control",
+            threadId: "t-1",
+            claim: false,
+            priority: 115,
+          },
+        });
+        expect(poolWrites[2]![0]).toBe(0x01);
+        expect(poolWrites[2]![1]).toBe(0x01); // FLAG_CLAIM forced after 25s
+
+        // Server returns ERR_CHANNEL_UNAFFILIATED -> emits reclaimRequired: true
+        poolCtrl.enqueue(makeRespErr(3, 0x02, 0, "expired"));
+        const errEvent = yield* Deferred.await(err3);
+        expect(errEvent.reclaimRequired).toBe(true);
+
+        // 4. closeStream sends FRAME_CANCEL without closing the pooled bidi stream
+        const sid4 = yield* rpc.openStream({
+          tunnelKey: ensured!.tunnelKey!,
+          lane: "rpc-actions",
+          path: "/api/rpc/quic",
+          headers: {},
+          body: "req4",
+          channel: {
+            channelId: 32,
+            scope: "chat",
+            purpose: "control",
+            threadId: "t-1",
+            claim: true,
+            priority: 115,
+          },
+        });
+        yield* rpc.closeStream(sid4);
+        const cancelFrame = yield* Deferred.await(cancelFrameWritten);
+        expect(cancelFrame[0]).toBe(0x02); // FRAME_CANCEL
+        expect(new DataView(cancelFrame.buffer, cancelFrame.byteOffset).getUint32(2, false)).toBe(
+          4,
+        );
+
+        unsubscribe();
+        manager.dispose();
+      }),
+  );
+
+  it.effect(
+    "reopens a dead pooled channel with fresh streamIds and emits no stale error for uncommitted writes",
+    () =>
+      Effect.gen(function* () {
+        let bidiCreates = 0;
+        let failSecondWriteOnFirstPool = false;
+        const respControllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+
+        const makeServerFrame = (
+          frameType: number,
+          msgId: number,
+          payload: Uint8Array = new Uint8Array(0),
+        ) => {
+          const out = new Uint8Array(new ArrayBuffer(10 + payload.byteLength));
+          const view = new DataView(out.buffer);
+          out[0] = frameType;
+          out[1] = 0;
+          view.setUint32(2, msgId, false);
+          view.setUint32(6, payload.byteLength, false);
+          out.set(payload, 10);
+          return out;
+        };
+
+        const manager = new BrowserWebTransportManager({
+          webTransportCtor: class implements WebTransportLike {
+            readonly ready = Promise.resolve();
+            readonly closed = new Promise<void>(() => {});
+            close(): void {}
+            async createBidirectionalStream(): Promise<WebTransportBidirectionalStreamLike> {
+              const streamIdx = bidiCreates++;
+              let writeCount = 0;
+              let respCtrl!: ReadableStreamDefaultController<Uint8Array>;
+              const readable = new ReadableStream<Uint8Array>({
+                start: (c) => {
+                  respCtrl = c;
+                  respControllers.push(c);
+                },
+              });
+              const writable = new WritableStream<Uint8Array>({
+                write: (chunk) => {
+                  writeCount += 1;
+                  const copy = new Uint8Array(chunk);
+                  if (copy[0] === STREAM_KIND_WT_PING) {
+                    const ts = Number(new DataView(copy.buffer, 1, 8).getBigUint64(0, false));
+                    respCtrl.enqueue(
+                      makePingReplyBytes({
+                        clientTsMs: ts,
+                        rttUs: 2_000,
+                        lostPackets: 0,
+                        sentPackets: 4,
+                      }),
+                    );
+                    respCtrl.close();
+                    return;
+                  }
+                  if (streamIdx === 1 && writeCount >= 2 && failSecondWriteOnFirstPool) {
+                    throw new Error("cached pooled stream reset");
+                  }
+                },
+              });
+              return { readable, writable };
+            }
+          },
+          isSecureContext: () => true,
+          pingIntervalMs: 0,
+          historySampleIntervalMs: 0,
+        });
+
+        const ensured = yield* Effect.promise(() =>
+          manager.ensureSession({
+            remoteHost: "papa.example.ts.net",
+            quicPort: 3773,
+            fingerprintSha256: NATIVE_HASH,
+            webTransportFingerprintSha256: WT_HASH,
+            originHttpBaseUrl: "https://papa.example.ts.net",
+          }),
+        );
+        expect(ensured?.quicChannelPool).toBe(true);
+
+        const rpc = manager.createRpcTransport();
+        const errorEvents: Array<QuicRpcStreamEvent> = [];
+        const dataByStream = new Map<number, string>();
+        const endedStreams = new Set<number>();
+        const firstEnded = yield* Deferred.make<void>();
+        const allRecovered = yield* Deferred.make<void>();
+        const targetRecoveredIds = new Set<number>();
+
+        const unsubscribe = rpc.subscribeEvents((ev) => {
+          if (ev.kind === "error") {
+            errorEvents.push(ev);
+          } else if (ev.kind === "data") {
+            dataByStream.set(ev.streamId, (dataByStream.get(ev.streamId) ?? "") + ev.data);
+          } else if (ev.kind === "end") {
+            endedStreams.add(ev.streamId);
+            if (endedStreams.size === 1) {
+              Deferred.doneUnsafe(firstEnded, Exit.void);
+            }
+            if (
+              targetRecoveredIds.size === 2 &&
+              Array.from(targetRecoveredIds).every((id) => endedStreams.has(id))
+            ) {
+              Deferred.doneUnsafe(allRecovered, Exit.void);
+            }
+          }
+        });
+
+        const dispatch = {
+          channelId: 32,
+          scope: "chat" as const,
+          purpose: "control" as const,
+          threadId: "t-dead",
+          claim: true,
+          priority: 115,
+        };
+
+        // 1. Open and finish req 1 on pooled stream 1.
+        const sid1 = yield* rpc.openStream({
+          tunnelKey: ensured!.tunnelKey!,
+          lane: "rpc-actions",
+          path: "/api/rpc/quic",
+          headers: {},
+          body: "first",
+          channel: dispatch,
+        });
+        const hBytes = new TextEncoder().encode("{}");
+        respControllers[1]!.enqueue(
+          makeServerFrame(0x81, 1, concatBytes(u16be(200), u32be(hBytes.byteLength), hBytes)),
+        );
+        respControllers[1]!.enqueue(makeServerFrame(0x83, 1));
+        yield* Deferred.await(firstEnded);
+
+        // 2. Make subsequent writes on stream 1 fail and fire 2 concurrent requests on channel 32.
+        failSecondWriteOnFirstPool = true;
+        const [sid2, sid3] = yield* Effect.all(
+          [
+            rpc.openStream({
+              tunnelKey: ensured!.tunnelKey!,
+              lane: "rpc-actions",
+              path: "/api/rpc/quic",
+              headers: {},
+              body: "retry-a",
+              channel: { ...dispatch, claim: false },
+            }),
+            rpc.openStream({
+              tunnelKey: ensured!.tunnelKey!,
+              lane: "rpc-actions",
+              path: "/api/rpc/quic",
+              headers: {},
+              body: "retry-b",
+              channel: { ...dispatch, claim: false },
+            }),
+          ],
+          { concurrency: "unbounded" },
+        );
+
+        // Replacement stream opened (ping=0, dead pool=1, replacement pool=2) with fresh streamIds.
+        expect(bidiCreates).toBe(3);
+        expect(sid2).toBeGreaterThan(sid1 + 1);
+        expect(sid3).not.toBe(sid2);
+        expect(errorEvents).toEqual([]);
+
+        targetRecoveredIds.add(sid2);
+        targetRecoveredIds.add(sid3);
+        const replacementCtrl = respControllers[2]!;
+        replacementCtrl.enqueue(
+          makeServerFrame(0x81, 1, concatBytes(u16be(200), u32be(hBytes.byteLength), hBytes)),
+        );
+        replacementCtrl.enqueue(makeServerFrame(0x82, 1, new TextEncoder().encode("ok-a")));
+        replacementCtrl.enqueue(makeServerFrame(0x83, 1));
+        replacementCtrl.enqueue(
+          makeServerFrame(0x81, 2, concatBytes(u16be(200), u32be(hBytes.byteLength), hBytes)),
+        );
+        replacementCtrl.enqueue(makeServerFrame(0x82, 2, new TextEncoder().encode("ok-b")));
+        replacementCtrl.enqueue(makeServerFrame(0x83, 2));
+
+        yield* Deferred.await(allRecovered);
+        expect(errorEvents).toEqual([]);
+        expect(new Set([dataByStream.get(sid2), dataByStream.get(sid3)])).toEqual(
+          new Set(["ok-a", "ok-b"]),
+        );
+
+        unsubscribe();
+        manager.dispose();
+      }),
+  );
 });

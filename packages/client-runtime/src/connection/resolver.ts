@@ -117,7 +117,11 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
       Option.isSome(tunneled) &&
       tunneled.value.tunnelKey !== undefined &&
       tunneled.value.quicRpcStreams !== false
-        ? { tunnelKey: tunneled.value.tunnelKey, httpBaseUrl: tunneled.value.httpBaseUrl }
+        ? {
+            tunnelKey: tunneled.value.tunnelKey,
+            httpBaseUrl: tunneled.value.httpBaseUrl,
+            ...(tunneled.value.quicChannelPool === true ? { quicChannelPool: true } : {}),
+          }
         : undefined;
 
     const bearerToken = yield* auth.bearerToken;
@@ -165,6 +169,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       tunneled: boolean,
       quicTunnelKey?: string,
       quicRpcEligible = true,
+      quicChannelPoolEligible = false,
     ): Effect.fn.Return<
       HeadersOrTicketOr<Omit<PreparedConnection, "target">>,
       ConnectionAttemptError
@@ -172,7 +177,11 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       const target = entry.target;
       const quicRpc =
         tunneled && quicTunnelKey !== undefined && quicRpcEligible
-          ? { tunnelKey: quicTunnelKey, httpBaseUrl }
+          ? {
+              tunnelKey: quicTunnelKey,
+              httpBaseUrl,
+              ...(quicChannelPoolEligible ? { quicChannelPool: true } : {}),
+            }
           : undefined;
       const attachQuicRpc = (
         socket: RemoteEnvironmentAuthorization.AuthorizedSocket,
@@ -253,7 +262,14 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       httpClient,
       remote,
       credentials,
-      authorizeWithEndpoint: (httpBaseUrl, wsBaseUrl, tunneled, quicTunnelKey, quicRpcEligible) =>
+      authorizeWithEndpoint: (
+        httpBaseUrl,
+        wsBaseUrl,
+        tunneled,
+        quicTunnelKey,
+        quicRpcEligible,
+        quicChannelPoolEligible,
+      ) =>
         authorizeWithEndpoint(
           entry,
           profile,
@@ -262,6 +278,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
           tunneled,
           quicTunnelKey,
           quicRpcEligible,
+          quicChannelPoolEligible,
         ),
     });
   });
@@ -421,7 +438,14 @@ export const make = Effect.gen(function* () {
       candidateQuicRpc !== undefined &&
       quicRpcTransport.available &&
       descriptor.capabilities.quicTransport?.quicRpcStreams === true
-        ? candidateQuicRpc
+        ? {
+            tunnelKey: candidateQuicRpc.tunnelKey,
+            httpBaseUrl: candidateQuicRpc.httpBaseUrl,
+            ...(candidateQuicRpc.quicChannelPool === true &&
+            descriptor.capabilities.quicTransport?.quicChannelPool === true
+              ? { quicChannelPool: true }
+              : {}),
+          }
         : undefined;
     return {
       ...restPrepared,

@@ -745,6 +745,7 @@ describe("desktop QUIC tunnel gateway when TCP is dead", () => {
               alpn: "t3-quic/2",
               adaptiveRedundancy: true,
               quicRpcStreams: true,
+              quicChannelPool: true,
             },
           },
         };
@@ -818,13 +819,93 @@ describe("desktop QUIC tunnel gateway when TCP is dead", () => {
           wsBaseUrl: "wss://papa.example.ts.net/",
           tunnelKey: `wt:papa.example.ts.net:3773:${wtFp}`,
           quicRpcStreams: true,
+          quicChannelPool: true,
         });
 
         const persisted = JSON.parse(store.get("t3.quic.pins.v1") ?? "{}") as Record<
           string,
-          { readonly webTransportFingerprintSha256?: string }
+          { readonly webTransportFingerprintSha256?: string; readonly quicChannelPool?: boolean }
         >;
         expect(persisted["https://papa.example.ts.net"]?.webTransportFingerprintSha256).toBe(wtFp);
+        expect(persisted["https://papa.example.ts.net"]?.quicChannelPool).toBe(true);
+
+        // Reloading pins into a fresh gateway preserves quicChannelPool without hitting TCP.
+        const reloadedGateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage,
+          httpLayer,
+          webTransportManager: manager,
+          getClientSettings: async () => ({ quicTransportEnabled: true }),
+        });
+        const fromPin = yield* reloadedGateway.resolvePinned({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+        expect(Option.getOrNull(fromPin)?.quicChannelPool).toBe(true);
+
+        // Negative intersection test: when server capability/pin lacks quicChannelPool (or sets
+        // it to false) while BrowserWebTransportManager.ensureSession returns quicChannelPool: true,
+        // quicGateway MUST resolve quicChannelPool to false.
+        const noPoolStore = new Map<string, string>();
+        const noPoolStorage: Pick<Storage, "getItem" | "setItem"> = {
+          getItem: (key) => noPoolStore.get(key) ?? null,
+          setItem: (key, value) => {
+            noPoolStore.set(key, value);
+          },
+        };
+        const noPoolDescriptor: ExecutionEnvironmentDescriptor = {
+          ...wtDescriptor,
+          capabilities: {
+            ...wtDescriptor.capabilities,
+            quicTransport: {
+              port: 3773,
+              fingerprintSha256: nativeFp,
+              webTransportFingerprintSha256: wtFp,
+              alpn: "t3-quic/2",
+              adaptiveRedundancy: true,
+              quicRpcStreams: true,
+            },
+          },
+        };
+        const noPoolHttpLayer = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((req) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                req,
+                new Response(encodeQuicDescriptor(noPoolDescriptor), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              ),
+            ),
+          ),
+        );
+        const noPoolGateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage: noPoolStorage,
+          httpLayer: noPoolHttpLayer,
+          webTransportManager: manager,
+          getClientSettings: async () => ({ quicTransportEnabled: true }),
+        });
+        const resolvedNoPool = yield* noPoolGateway.resolve({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+        expect(Option.getOrNull(resolvedNoPool)?.quicChannelPool).toBe(false);
+
+        const reloadedNoPoolGateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage: noPoolStorage,
+          httpLayer: noPoolHttpLayer,
+          webTransportManager: manager,
+          getClientSettings: async () => ({ quicTransportEnabled: true }),
+        });
+        const pinnedNoPool = yield* reloadedNoPoolGateway.resolvePinned({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+        expect(Option.getOrNull(pinnedNoPool)?.quicChannelPool).toBe(false);
 
         const rpcTransport = createDesktopQuicRpcTransport(() => undefined, manager);
         expect(rpcTransport.available).toBe(true);

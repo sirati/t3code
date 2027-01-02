@@ -13,6 +13,9 @@ pub const HEADER_BULK_PRIORITY: &str = "x-t3-bulk-priority";
 pub const HEADER_BULK_COMPRESSION: &str = "x-t3-bulk-compression";
 pub const HEADER_QUIC_BULK_ACTIVE: &str = "x-t3-quic-bulk";
 pub const HEADER_RPC_LANE: &str = "x-t3-rpc-lane";
+pub const HEADER_CHANNEL_ID: &str = "x-t3-channel-id";
+pub const HEADER_CHANNEL_SCOPE: &str = "x-t3-channel-scope";
+pub const HEADER_CHANNEL_PURPOSE: &str = "x-t3-channel-purpose";
 
 /// Number of [`TransportClass`] variants; per-class arrays are indexed by `to_wire_byte()`.
 pub const TRANSPORT_CLASS_COUNT: usize = 7;

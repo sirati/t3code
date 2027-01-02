@@ -165,6 +165,9 @@ use crate::bulk::{
     BulkMetricsAtomic, BulkPlane, DEFAULT_BULK_PIPELINE_DEPTH, server_accept_bulk_bind,
     server_send_bulk_bind_ack,
 };
+use crate::channel_pool::{
+    ConnectionChannelTable, STREAM_KIND_CHANNEL_POOL, handle_server_channel_pool_stream,
+};
 use crate::http_proxy::{
     STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK, STREAM_KIND_PREVIEW_VIDEO,
     STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH, STREAM_KIND_RPC_STREAM,
@@ -259,6 +262,7 @@ pub struct QuicServerReady {
     pub bulk_sidecar: bool,
     pub bulk_pipeline_depth: u32,
     pub quic_rpc_streams: bool,
+    pub quic_channel_pool: bool,
 }
 
 pub struct QuicServerHandle {
@@ -471,6 +475,7 @@ pub fn start_quic_server(
         bulk_sidecar: true,
         bulk_pipeline_depth: DEFAULT_BULK_PIPELINE_DEPTH as u32,
         quic_rpc_streams: true,
+        quic_channel_pool: true,
     };
 
     let (upstream_tx, upstream_rx) = watch::channel(initial_upstream);
@@ -594,6 +599,7 @@ pub fn start_quic_server(
                         // STREAM_KIND_PREVIEW_VIDEO (unreliable QUIC DATAGRAM live video).
                         let (bulk_tx, bulk_rx) = watch::channel::<Option<Arc<BulkPlane>>>(None);
                         let video_metrics = Arc::new(PreviewVideoMetricsAtomic::default());
+                        let channel_table = Arc::new(ConnectionChannelTable::new());
                         let mut registered_session_id: Option<[u8; 16]> = None;
 
                         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -711,6 +717,21 @@ pub fn start_quic_server(
                                         handle_server_rpc_stream(
                                             send,
                                             recv,
+                                            conn_upstream,
+                                            peer_ip,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                STREAM_KIND_CHANNEL_POOL => {
+                                    let conn_upstream = connector.clone();
+                                    let conn_table = Arc::clone(&channel_table);
+                                    let peer_ip = conn.remote_address().ip();
+                                    tokio::spawn(async move {
+                                        handle_server_channel_pool_stream(
+                                            send,
+                                            recv,
+                                            conn_table,
                                             conn_upstream,
                                             peer_ip,
                                         )

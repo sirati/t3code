@@ -2,6 +2,7 @@
 //! and `UpstreamConnector` as native `t3-quic/2` connections.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -14,6 +15,9 @@ use web_transport_proto::{
     VarInt,
 };
 
+use crate::channel_pool::{
+    ConnectionChannelTable, STREAM_KIND_CHANNEL_POOL, handle_server_channel_pool_stream,
+};
 use crate::http_proxy::{
     IO_CHUNK_BYTES, STREAM_KIND_RPC_STREAM, drain_recv_fin, forward_http_response_body_chunks,
     handle_server_rpc_stream, is_blocked_internal_proxy_path, is_stripped_internal_proxy_header,
@@ -318,6 +322,7 @@ pub async fn handle_webtransport_connection(
     else {
         return;
     };
+    let channel_table = Arc::new(ConnectionChannelTable::new());
 
     let mut connect_sink = [0u8; 256];
     loop {
@@ -337,8 +342,17 @@ pub async fn handle_webtransport_connection(
                 };
                 let stream_conn = conn.clone();
                 let connector = upstream_connector.clone();
+                let conn_table = Arc::clone(&channel_table);
                 tokio::spawn(async move {
-                    handle_wt_bidi_stream(stream_conn, send, recv, session_id, connector).await;
+                    handle_wt_bidi_stream(
+                        stream_conn,
+                        send,
+                        recv,
+                        session_id,
+                        conn_table,
+                        connector,
+                    )
+                    .await;
                 });
             }
         }
@@ -350,6 +364,7 @@ async fn handle_wt_bidi_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     expected_session_id: VarInt,
+    channel_table: Arc<ConnectionChannelTable>,
     upstream_connector: UpstreamConnector,
 ) {
     let Ok(frame_val) = read_varint(&mut recv).await else {
@@ -373,6 +388,16 @@ async fn handle_wt_bidi_stream(
     match kind {
         STREAM_KIND_RPC_STREAM => {
             handle_server_rpc_stream(send, recv, upstream_connector, peer_ip).await;
+        }
+        STREAM_KIND_CHANNEL_POOL => {
+            handle_server_channel_pool_stream(
+                send,
+                recv,
+                channel_table,
+                upstream_connector,
+                peer_ip,
+            )
+            .await;
         }
         STREAM_KIND_WT_HTTP => {
             handle_server_wt_http_stream(send, recv, upstream_connector, peer_ip).await;
@@ -904,6 +929,68 @@ mod tests {
             assert!(sent_packets > 0);
         }
 
+        // 4. STREAM_KIND_CHANNEL_POOL (0x0A): claim + hot reuse on the same WT bidi stream.
+        {
+            use crate::channel_pool::{
+                CHANNEL_POOL_VERSION, ChannelAffiliation, ChannelReqMeta, ChatChannelPurpose,
+                RESP_CHUNK, RESP_END, RESP_HEAD, decode_resp_head_payload, encode_req_frame,
+            };
+            let (mut send, mut recv) = wt_conn.open_bi().await.unwrap();
+            write_wt_bidi_prefix(&mut send, session_id, STREAM_KIND_CHANNEL_POOL).await;
+            let mut pool_headers = HashMap::new();
+            pool_headers.insert("x-t3-rpc-ticket".to_string(), "test-rpc-ticket".to_string());
+            let meta = ChannelReqMeta {
+                method: Some("POST".to_string()),
+                path: "/api/rpc/quic".to_string(),
+                headers: pool_headers,
+            };
+            let first = encode_req_frame(
+                1,
+                Some(&ChannelAffiliation::Chat {
+                    purpose: ChatChannelPurpose::Control,
+                    thread_id: "wt-thread-1".to_string(),
+                }),
+                &meta,
+                b"{\"method\":\"orchestration.dispatchCommand\"}\n",
+            )
+            .unwrap();
+            let mut coalesced = Vec::with_capacity(3 + first.len());
+            coalesced.push(CHANNEL_POOL_VERSION);
+            coalesced.extend_from_slice(&32u16.to_be_bytes());
+            coalesced.extend_from_slice(&first);
+            send.write_all(&coalesced).await.unwrap();
+
+            for expected_msg_id in [1u32, 2u32] {
+                if expected_msg_id == 2 {
+                    let second = encode_req_frame(2, None, &meta, b"{}\n").unwrap();
+                    send.write_all(&second).await.unwrap();
+                }
+                let mut chunks = Vec::new();
+                loop {
+                    let mut hdr = [0u8; 10];
+                    recv.read_exact(&mut hdr).await.unwrap();
+                    let ft = hdr[0];
+                    let mid = u32::from_be_bytes(hdr[2..6].try_into().unwrap());
+                    let plen = u32::from_be_bytes(hdr[6..10].try_into().unwrap()) as usize;
+                    let mut payload = vec![0u8; plen];
+                    if plen > 0 {
+                        recv.read_exact(&mut payload).await.unwrap();
+                    }
+                    assert_eq!(mid, expected_msg_id);
+                    match ft {
+                        RESP_HEAD => {
+                            let (status, _) = decode_resp_head_payload(&payload).unwrap();
+                            assert_eq!(status, 200);
+                        }
+                        RESP_CHUNK => chunks.extend_from_slice(&payload),
+                        RESP_END => break,
+                        other => panic!("unexpected WT channel pool frame 0x{other:02x}"),
+                    }
+                }
+                assert_eq!(chunks, b"{\"ok\":1}\n{\"ok\":2}\n");
+            }
+            send.finish().unwrap();
+        }
         drop((
             qpack_enc,
             qpack_dec,

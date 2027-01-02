@@ -495,7 +495,7 @@ fn rewrite_chunked_headers_to_fixed(raw_head: &[u8], content_length: u64) -> Vec
     out.into_bytes()
 }
 
-fn response_has_no_body(req_method: Option<&str>, status_code: Option<u16>) -> bool {
+pub(crate) fn response_has_no_body(req_method: Option<&str>, status_code: Option<u16>) -> bool {
     if req_method == Some("HEAD") {
         return true;
     }
@@ -523,7 +523,7 @@ fn parse_chunk_size_line(line: &[u8]) -> io::Result<usize> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid hex chunk size"))
 }
 
-async fn read_next_http_chunk<R: AsyncRead + Unpin>(
+pub(crate) async fn read_next_http_chunk<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> io::Result<Option<Vec<u8>>> {
     let size_line = read_line_crlf(reader).await?;

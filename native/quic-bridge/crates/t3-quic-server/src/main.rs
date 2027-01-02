@@ -68,6 +68,8 @@ enum ServerEvent {
         bulk_pipeline_depth: u32,
         #[serde(rename = "quicRpcStreams", default)]
         quic_rpc_streams: bool,
+        #[serde(rename = "quicChannelPool", default)]
+        quic_channel_pool: bool,
         #[serde(
             rename = "binaryHash",
             default,
@@ -166,6 +168,7 @@ fn ready_event(
         bulk_sidecar: ready.bulk_sidecar,
         bulk_pipeline_depth: ready.bulk_pipeline_depth,
         quic_rpc_streams: ready.quic_rpc_streams,
+        quic_channel_pool: ready.quic_channel_pool,
         binary_hash: Some(binary_hash.to_string()),
         pid: Some(std::process::id()),
         protocol_version: Some(CONTROL_PROTOCOL_VERSION),

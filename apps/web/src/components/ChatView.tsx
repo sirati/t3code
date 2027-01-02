@@ -336,7 +336,7 @@ import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../termina
 import { useKnownTerminalSessions, useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useEnvironmentQuery, useEnvironmentQueryRefresh } from "../state/query";
 import { filesystemEnvironment } from "../state/filesystem";
-import { useEnvironmentScope } from "~/state/session";
+import { useEnvironmentScope, useEnvironmentScopeDenied } from "~/state/session";
 import {
   primaryServerKeybindingsAtom,
   providersIgnoringCheckedAtAtom,
@@ -461,6 +461,9 @@ import {
   shouldShowThreadErrorBanner,
 } from "./chat/ThreadErrorBanner";
 import { QueuedRunsControl, type QueuedRunsControlHandle } from "./chat/QueuedRunsControl";
+import { OfflineSendQueueList } from "./chat/OfflineSendQueueList";
+import { ensureOfflineSendQueueRuntimeInstalled } from "./chat/offlineSendQueueRuntime";
+import { useOfflineQueuedMessages } from "../state/offlineSendQueue";
 import { useThreadLinkedPullRequest } from "./pullRequest/useThreadLinkedPullRequest";
 import { useProactivePanels } from "../hooks/useProactivePanels";
 import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEntries";
@@ -681,11 +684,21 @@ export default function ChatView(props: ChatViewProps) {
     selectShellWorktreePath,
   );
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const operateThreadScopeDenied = useEnvironmentScopeDenied(
+    environmentId,
+    AuthOrchestrationOperateScope,
+  );
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
   const handleNewThread = useNewThreadHandler();
   const routeThreadRef = scopeThreadRef(environmentId, threadId);
   const routeThreadKey = scopedThreadKey(routeThreadRef);
+  const offlineQueuedMessages = useOfflineQueuedMessages(routeThreadKey);
+  const offlineQueuedCount = offlineQueuedMessages.length;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- ensures offline send queue runtime watches environment connectivity for hydrated or newly queued messages
+  useEffect(() => {
+    if (offlineQueuedCount > 0) ensureOfflineSendQueueRuntimeInstalled();
+  }, [offlineQueuedCount]);
   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed route thread key to a ref that async handlers check before applying results
   useLayoutEffect(() => {
@@ -2091,7 +2104,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey !== null && dockedDraftHeroThreadKey === activeThreadKey;
   const isDraftHeroState = resolveDraftHeroState({
     isLocalDraftThread,
-    hasTimelineEntries: draftTimelineEntries.length > 0,
+    hasTimelineEntries: draftTimelineEntries.length > 0 || offlineQueuedCount > 0,
     isWorking,
     draftHeroDockRequested,
     backgroundSubmissionPending,
@@ -4251,16 +4264,17 @@ export default function ChatView(props: ChatViewProps) {
   const threadOwesWorkStable = useStableCallback(
     () => hasQueuedTurns || backgroundWorkHoldsCompletion(pendingBackgroundTasks),
   );
+  const totalQueuedCount = queuedRunCount + offlineQueuedCount;
   const scrollToEndSummary =
     [
       childInputNow?.waitingLabel ?? null,
-      queuedRunCount === 0
+      totalQueuedCount === 0
         ? null
         : gt`${plural(
-            { count: queuedRunCount },
+            { count: totalQueuedCount },
             {
-              one: gtPart`${{ count: queuedRunCount }} queued`,
-              other: gtPart`${{ count: queuedRunCount }} queued`,
+              one: gtPart`${{ count: totalQueuedCount }} queued`,
+              other: gtPart`${{ count: totalQueuedCount }} queued`,
             },
           )}`,
     ]
@@ -4274,6 +4288,7 @@ export default function ChatView(props: ChatViewProps) {
     threadStatusLine === null &&
     pendingGuestMessageCount === 0 &&
     !hasQueuedTurns &&
+    offlineQueuedCount === 0 &&
     missingWorkspace === null ? null : (
       <>
         {mergeBackPending ? (
@@ -4296,6 +4311,12 @@ export default function ChatView(props: ChatViewProps) {
           />
         ) : null}
         {hasQueuedTurns ? queuedRunsControl : null}
+        {offlineQueuedCount > 0 ? (
+          <OfflineSendQueueList
+            threadKey={routeThreadKey}
+            isConnected={!activeEnvironmentUnavailable}
+          />
+        ) : null}
         {missingWorkspace !== null && activeThreadRef !== null ? (
           <MissingWorkspaceWarning
             thread={activeThreadRef}
@@ -4949,7 +4970,8 @@ export default function ChatView(props: ChatViewProps) {
                                 canResume={canResume && missingWorkspace === null}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
                                 sendDisabledReason={
-                                  !canOperateThread
+                                  !canOperateThread &&
+                                  !(activeEnvironmentUnavailable && !operateThreadScopeDenied)
                                     ? gt`This connection cannot change threads.`
                                     : ((missingWorkspace && !queuedRunEdit.isEditing
                                         ? gt`Workspace folder missing`
@@ -4961,9 +4983,10 @@ export default function ChatView(props: ChatViewProps) {
                                           ? gt`Rewinding conversation`
                                           : feedbackUploading
                                             ? gt`Sending feedback`
-                                            : threadLoadError !== null
+                                            : !activeEnvironmentUnavailable &&
+                                                threadLoadError !== null
                                               ? gt`Could not load conversation`
-                                              : threadDetailLoading
+                                              : !activeEnvironmentUnavailable && threadDetailLoading
                                                 ? gt`Messages loading`
                                                 : worktreeSetupBlocksSend
                                                   ? gt`Preparing worktree`

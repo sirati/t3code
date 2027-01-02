@@ -20,8 +20,11 @@ function setup() {
       blocked,
       approvals,
       onPasteImages,
-      onSubmit: (action) => {
-        if (!blocked) onSubmit(action);
+      onSubmit: (action, stayInThread) => {
+        if (!blocked) {
+          if (stayInThread) onSubmit(action, true);
+          else onSubmit(action);
+        }
       },
     });
     useLayoutEffect(() => {
@@ -146,4 +149,20 @@ it("keeps a dictated draft unsent when another approval arrived after Send", () 
 
   act(state.queue.afterDictation("steer", state.setApprovals(["b"])));
   expect(state.onSubmit).toHaveBeenCalledExactlyOnceWith("steer");
+});
+
+it("preserves stayInThread across dictation and deferred paste submits", async () => {
+  using state = setup();
+  const release = state.queue.afterDictation("queue", undefined, true);
+  const finishContext = state.queue.beginContextPaste();
+  act(release);
+  act(() => finishContext(true));
+  expect(state.onSubmit).toHaveBeenCalledExactlyOnceWith("queue", true);
+  state.onSubmit.mockClear();
+
+  const paste = state.queue.pasteImages(["stay-image"]);
+  expect(state.queue.deferSend("steer", true)).toBe(true);
+  await state.finish(true);
+  await paste;
+  expect(state.onSubmit).toHaveBeenCalledExactlyOnceWith("steer", true);
 });

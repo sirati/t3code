@@ -131,6 +131,7 @@ import {
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
+  shouldAdvanceWebMailboxOnSend,
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
@@ -159,7 +160,13 @@ import {
   fileAttachmentCapabilityBlockReason,
 } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
-import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
+import {
+  readEnvironmentScope,
+  readEnvironmentScopeDenied,
+  readPreparedConnection,
+} from "../../state/session";
+import { offlineSendQueue } from "../../state/offlineSendQueue";
+import { ensureOfflineSendQueueRuntimeInstalled } from "./offlineSendQueueRuntime";
 import { ensureWorktreeLayoutApproved } from "../../worktreeLayoutApproval";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import {
@@ -499,6 +506,9 @@ export function useComposerSend(input: ComposerSendInput) {
       readonly prompt: string;
       readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
     },
+    sendOptions?: {
+      readonly stayInThread?: boolean;
+    },
   ) => {
     e?.preventDefault();
     // What the user pressed send on; uploads below can take a while, and a redirect must not
@@ -596,15 +606,32 @@ export function useComposerSend(input: ComposerSendInput) {
         }),
       );
     };
+    const showEnvironmentUnavailableToast = () => {
+      const toastSlot = environmentUnavailableSendToastSlotRef.current;
+      environmentUnavailableSendToastSlotRef.current =
+        (toastSlot + 1) % ENVIRONMENT_UNAVAILABLE_SEND_TOAST_TRAIL_SIZE;
+      toastManager.add({
+        ...stackedThreadToast({
+          type: "warning",
+          title: m(msg("Not connected: message not sent")),
+          description: m(msg("Reconnecting to the environment. Try again once it is connected.")),
+        }),
+        id: `chat-send-environment-unavailable:${toastSlot}`,
+      });
+    };
+    const canOperateForSend =
+      readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
+      (activeEnvironmentUnavailable &&
+        !readEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope));
     if (
-      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
+      !canOperateForSend ||
       !activeThread ||
       // Saving a queued edit is fine; steering or restarting with it starts a turn.
       (input.workspaceMissing &&
         (!queuedRunEdit.isEditing || dispatchMode === "steer" || dispatchMode === "restart")) ||
       isRevertingCheckpoint ||
       !clientSettingsHydrated ||
-      threadDetailLoading ||
+      (!activeEnvironmentUnavailable && threadDetailLoading) ||
       readPendingEnvironmentChange() !== null ||
       feedbackUploadsInFlightRef.current.has(routeThreadKey)
     ) {
@@ -648,18 +675,8 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       return;
     }
-    if (activeEnvironmentUnavailable) {
-      const toastSlot = environmentUnavailableSendToastSlotRef.current;
-      environmentUnavailableSendToastSlotRef.current =
-        (toastSlot + 1) % ENVIRONMENT_UNAVAILABLE_SEND_TOAST_TRAIL_SIZE;
-      toastManager.add({
-        ...stackedThreadToast({
-          type: "warning",
-          title: m(msg("Not connected: message not sent")),
-          description: m(msg("Reconnecting to the environment. Try again once it is connected.")),
-        }),
-        id: `chat-send-environment-unavailable:${toastSlot}`,
-      });
+    if (activeEnvironmentUnavailable && (sideChatCommand !== null || queuedRunEdit.isEditing)) {
+      showEnvironmentUnavailableToast();
       return;
     }
     // Where side chats are unavailable, `/side` text can still be a literal answer.
@@ -884,7 +901,7 @@ export function useComposerSend(input: ComposerSendInput) {
       onAdvanceActivePendingUserInput();
       return;
     }
-    if (!sendCtx?.providerAvailable) {
+    if (!sendCtx || (!sendCtx.providerAvailable && !activeEnvironmentUnavailable)) {
       notifyDirectAnnotationAttached();
       return;
     }
@@ -1017,6 +1034,10 @@ export function useComposerSend(input: ComposerSendInput) {
         ? parseCodexFeedbackCommand(trimmed)
         : null;
     if (feedbackCommand && multipleModelSelections === null) {
+      if (activeEnvironmentUnavailable) {
+        showEnvironmentUnavailableToast();
+        return;
+      }
       if (!isServerThread || activeThread.activeProviderThreadId === null) {
         toastManager.add(
           stackedThreadToast({
@@ -1100,6 +1121,99 @@ export function useComposerSend(input: ComposerSendInput) {
           }),
         );
       }
+      return;
+    }
+    const threadKeyForOfflineQueue = scopedThreadKey(
+      scopeThreadRef(activeThread.environmentId, activeThread.id),
+    );
+    const shouldQueueLocally =
+      activeEnvironmentUnavailable ||
+      (multipleModelSelections === null && offlineSendQueue.hasItems(threadKeyForOfflineQueue));
+    if (shouldQueueLocally) {
+      if (multipleModelSelections !== null) {
+        showEnvironmentUnavailableToast();
+        return;
+      }
+      if (!isServerThread && !activeProject) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: m(msg("Choose a project first")),
+            description: m(msg("This draft no longer points to an available project.")),
+          }),
+        );
+        return;
+      }
+      const offlineSnapshot = snapshotComposerSend({
+        prompt: promptForSend,
+        images: composerImages,
+        files: composerFiles,
+        terminalContexts: composerTerminalContexts,
+        sendableTerminalContexts: sendableComposerTerminalContexts,
+        previewAnnotations: composerPreviewAnnotations,
+        reviewComments: composerReviewComments,
+        threadContexts: composerThreadContexts,
+        environmentContexts: composerEnvironmentContexts,
+        replyTo,
+      });
+      if (
+        isCurrentRouteThread() &&
+        composerRef.current?.validateProviderInput(
+          offlineSnapshot.messageText || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+        ) === false
+      ) {
+        return;
+      }
+      ensureOfflineSendQueueRuntimeInstalled();
+      offlineSendQueue.enqueue({
+        threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
+        text: offlineSnapshot.messageText,
+        images: offlineSnapshot.images,
+        files: offlineSnapshot.files,
+        context: {
+          terminalContexts: offlineSnapshot.terminalContexts,
+          previewAnnotations: offlineSnapshot.previewAnnotations,
+          reviewComments: offlineSnapshot.reviewComments,
+          threadContexts: offlineSnapshot.threadContexts,
+          environmentContexts: offlineSnapshot.environmentContexts,
+          replyTo: offlineSnapshot.replyTo,
+        },
+        deliveryIntent: dispatchMode,
+        submissionIntent,
+        modelSelection:
+          ctxSelectedModelSelection.instanceId !== ("unconfigured" as string)
+            ? ctxSelectedModelSelection
+            : activeThread.modelSelection,
+        runtimeMode,
+        interactionMode: DEFAULT_INTERACTION_MODE,
+        createdAt: new Date().toISOString(),
+        draftBootstrap:
+          isLocalDraftThread && activeProject
+            ? {
+                draftId,
+                projectId: activeProject.id,
+                projectTitle: activeProject.title,
+                projectWorkspaceRoot: activeProject.workspaceRoot,
+                isScratchProject: activeProjectIsScratch,
+                sendEnvMode,
+                branch: activeThreadBranch,
+                worktreePath: activeThread.worktreePath,
+                startFromOrigin,
+                worktreeRepositories,
+                createdAt: activeThread.createdAt,
+                ...(draftThread?.group ? { group: draftThread.group } : {}),
+              }
+            : null,
+        providerFormat: {
+          provider: ctxSelectedProvider,
+          model: ctxSelectedModel,
+          models: ctxSelectedProviderModels,
+          effort: ctxSelectedPromptEffort,
+        },
+      });
+      clearComposerDraftContent(composerDraftTarget);
+      writeToEditor("");
+      setThreadError(activeThread.id, null);
       return;
     }
     if (!activeProject) {
@@ -1689,13 +1803,16 @@ export function useComposerSend(input: ComposerSendInput) {
     }
 
     // Snapshot the next thread now; starting a turn can move this thread in the list.
-    const mailboxAutoAdvance =
-      !isLocalDraftThread && isActiveThreadViewMailboxMode()
-        ? (planAdvanceToNextMailboxThread(scopeThreadRef(environmentId, threadIdForSend)) ??
-          (() => {
-            void navigate({ to: "/" });
-          }))
-        : null;
+    const mailboxAutoAdvance = shouldAdvanceWebMailboxOnSend({
+      isLocalDraftThread,
+      isMailboxMode: isActiveThreadViewMailboxMode(),
+      stayInThread: sendOptions?.stayInThread,
+    })
+      ? (planAdvanceToNextMailboxThread(scopeThreadRef(environmentId, threadIdForSend)) ??
+        (() => {
+          void navigate({ to: "/" });
+        }))
+      : null;
     const advanceToNextThread =
       mailboxAutoAdvance === null && submissionIntent === "next" && !isLocalDraftThread
         ? (planAdvanceToNextThread(scopeThreadRef(environmentId, threadIdForSend)) ??

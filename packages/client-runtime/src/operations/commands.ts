@@ -43,6 +43,12 @@ import type {
 } from "@t3tools/contracts/providerPolicy";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import {
+  beginOptimisticThreadWorkspaceOwnership,
+  resolveCommandWorkspaceProfileId,
+  type OptimisticThreadWorkspaceHandle,
+} from "../state/workspaceProfiles.ts";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -72,6 +78,7 @@ interface CommandMetadata {
   readonly commandId?: CommandId;
   readonly createdAt?: string;
   readonly creationSource?: OrchestrationV2CreationSource;
+  readonly workspaceProfileId?: T3WorkspaceProfileId;
 }
 
 export interface CreateProjectInput extends CommandMetadata {
@@ -381,13 +388,44 @@ export function withCommandDispatch<A, E, R, D>(
   });
 }
 
+const WORKSPACE_SCOPED_COMMAND_TYPES = new Set<OrchestrationV2Command["type"]>([
+  "thread.create",
+  "thread.fork",
+  "thread.archive",
+  "thread.unarchive",
+  "thread.settle",
+  "thread.unsettle",
+  "thread.pin",
+  "thread.unpin",
+  "thread.group.set",
+  "thread.visit",
+  "message.dispatch",
+]);
+
+const withResolvedWorkspaceProfileId = (
+  command: OrchestrationV2Command,
+  environmentId: EnvironmentSupervisor.EnvironmentSupervisor["Service"]["target"]["environmentId"],
+): OrchestrationV2Command => {
+  if (!WORKSPACE_SCOPED_COMMAND_TYPES.has(command.type)) return command;
+  const existingId = "workspaceProfileId" in command ? command.workspaceProfileId : undefined;
+  const workspaceProfileId = resolveCommandWorkspaceProfileId(environmentId, existingId);
+  if (workspaceProfileId === undefined || workspaceProfileId === existingId) return command;
+  return { ...command, workspaceProfileId } as OrchestrationV2Command;
+};
+
 const dispatch = Effect.fnUntraced(function* (command: OrchestrationV2Command) {
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const resolvedCommand = withResolvedWorkspaceProfileId(command, supervisor.target.environmentId);
   const observe = yield* CommandDispatchObserver;
   if (observe === undefined)
-    return yield* request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
+    return yield* request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, resolvedCommand);
   const session = yield* currentSession();
   observe(session);
-  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
+  return yield* requestInSession(
+    session,
+    ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+    resolvedCommand,
+  );
 });
 
 // The socket can close after the server accepted the frame but before it answered.
@@ -667,12 +705,38 @@ export const deleteProject = Effect.fn("EnvironmentCommands.deleteProject")(func
   });
 });
 
+const withOptimisticThreadWorkspace = <A, E, R>(
+  acquire: () => OptimisticThreadWorkspaceHandle,
+  use: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.sync(acquire),
+    () => use,
+    (handle, exit) =>
+      Effect.sync(() => {
+        if (Exit.isSuccess(exit)) {
+          handle.confirm();
+        } else {
+          handle.rollback();
+        }
+      }),
+  );
+
 function simpleThreadCommand(
   type: "thread.archive" | "thread.unarchive" | "thread.settle" | "thread.pin" | "thread.unpin",
   input: ThreadCommandInput,
 ) {
   return allocateCommandId(input).pipe(
-    Effect.flatMap((commandId) => dispatch({ type, commandId, threadId: input.threadId })),
+    Effect.flatMap((commandId) =>
+      dispatch({
+        type,
+        commandId,
+        threadId: input.threadId,
+        ...(input.workspaceProfileId === undefined
+          ? {}
+          : { workspaceProfileId: input.workspaceProfileId }),
+      }),
+    ),
   );
 }
 
@@ -801,6 +865,9 @@ export const pinThread = Effect.fn("EnvironmentCommands.pinThread")(function* (
     type: "thread.pin",
     commandId,
     threadId: input.threadId,
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     ...(input.orderKey === undefined ? {} : { orderKey: input.orderKey }),
   });
 });
@@ -855,6 +922,9 @@ export const unsettleThread = Effect.fn("EnvironmentCommands.unsettleThread")(fu
     type: "thread.unsettle",
     commandId: yield* allocateCommandId(input),
     threadId: input.threadId,
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     reason: input.reason,
     ...(input.restoreUnsettledAt === undefined
       ? {}
@@ -894,6 +964,9 @@ export const visitThread = Effect.fn("EnvironmentCommands.visitThread")(function
     visitedAt: input.visitedAt,
     ...(input.opened ? { opened: true } : {}),
     ...(input.searchQuery ? { searchQuery: input.searchQuery } : {}),
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
   });
 });
 
@@ -987,6 +1060,9 @@ export const setThreadGroup = Effect.fn("EnvironmentCommands.setThreadGroup")(fu
     type: "thread.group.set",
     commandId: yield* allocateCommandId(input),
     threadId: input.threadId,
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     group: input.group,
     ...(input.expectedGroup === undefined ? {} : { expectedGroup: input.expectedGroup }),
   });
@@ -1023,85 +1099,131 @@ const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
 ) {
-  if (input.waitForSession) yield* awaitSession();
-  const commandId = yield* allocateCommandId(input);
-  const attachments = yield* persistAttachments(
-    input.threadId,
-    input.message.messageId,
-    input.message.attachments,
-  );
-  const context = remapComposerContextAttachments(
-    input.message.context,
-    input.message.attachments,
-    attachments,
-  );
-  const resend = input.resendAfterSocketLoss ?? true;
-  input.onSent?.();
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const bootstrap = input.bootstrap?.createThread;
   const existingThread = input.bootstrap?.existingThread;
   const prepareWorktree = input.bootstrap?.prepareWorktree;
-  if (bootstrap !== undefined || prepareWorktree !== undefined) {
-    const thread =
-      bootstrap ??
-      (existingThread !== undefined && input.modelSelection !== undefined
-        ? { ...existingThread, modelSelection: input.modelSelection }
-        : (yield* getProjection(input.threadId, { fields: [] })).thread);
-    const workspaceStrategy =
-      prepareWorktree !== undefined
-        ? {
-            type: "worktree" as const,
-            ...(prepareWorktree.baseBranch === undefined
-              ? {}
-              : { baseRef: prepareWorktree.baseBranch }),
-            ...(prepareWorktree.plainProjectBaseBranch === undefined
-              ? {}
-              : { plainProjectBaseRef: prepareWorktree.plainProjectBaseBranch }),
-            ...(prepareWorktree.branch === undefined ? {} : { branch: prepareWorktree.branch }),
-            ...(prepareWorktree.startFromOrigin === undefined
-              ? {}
-              : { startFromOrigin: prepareWorktree.startFromOrigin }),
-            ...(prepareWorktree.repositories === undefined
-              ? {}
-              : { repositories: prepareWorktree.repositories }),
-          }
-        : bootstrap?.worktreePath
-          ? {
-              type: "existing_worktree" as const,
-              worktreePath: bootstrap.worktreePath,
-              ...(bootstrap.branch === null ? {} : { branch: bootstrap.branch }),
-            }
-          : {
-              type: "root" as const,
-              ...(bootstrap?.branch === null || bootstrap?.branch === undefined
-                ? {}
-                : { branch: bootstrap.branch }),
-            };
-    const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
-      commandId,
-      creationSource: input.creationSource ?? "web",
-      threadId: input.threadId,
-      ...(bootstrap === undefined ? { reuseExistingThread: true } : {}),
-      projectId: thread.projectId,
-      title: input.titleSeed ?? thread.title,
-      generateTitle: input.titleSeed !== undefined,
-      modelSelection: input.modelSelection ?? thread.modelSelection,
-      runtimeMode: input.runtimeMode,
-      interactionMode: input.interactionMode,
-      workspaceStrategy,
-      ...(bootstrap?.group === undefined ? {} : { group: bootstrap.group }),
-      ...(bootstrap?.captain === true ? { captain: true } : {}),
-      initialMessage: {
-        messageId: input.message.messageId,
-        text: input.message.text,
-        ...(context ? { context } : {}),
-        attachments,
-      },
-    });
-    return yield* resend ? resendAfterSocketLoss(launch) : launch;
-  }
+  const isBootstrapLaunch = bootstrap !== undefined || prepareWorktree !== undefined;
+  const launchWorkspaceId = isBootstrapLaunch
+    ? resolveCommandWorkspaceProfileId(supervisor.target.environmentId, input.workspaceProfileId)
+    : undefined;
 
-  const requestedMode = input.dispatchMode ?? "auto";
-  if (requestedMode === "start") {
+  const run = Effect.gen(function* () {
+    if (input.waitForSession) yield* awaitSession();
+    const commandId = yield* allocateCommandId(input);
+    const attachments = yield* persistAttachments(
+      input.threadId,
+      input.message.messageId,
+      input.message.attachments,
+    );
+    const context = remapComposerContextAttachments(
+      input.message.context,
+      input.message.attachments,
+      attachments,
+    );
+    const resend = input.resendAfterSocketLoss ?? true;
+    input.onSent?.();
+    if (isBootstrapLaunch) {
+      const thread =
+        bootstrap ??
+        (existingThread !== undefined && input.modelSelection !== undefined
+          ? { ...existingThread, modelSelection: input.modelSelection }
+          : (yield* getProjection(input.threadId, { fields: [] })).thread);
+      const workspaceStrategy =
+        prepareWorktree !== undefined
+          ? {
+              type: "worktree" as const,
+              ...(prepareWorktree.baseBranch === undefined
+                ? {}
+                : { baseRef: prepareWorktree.baseBranch }),
+              ...(prepareWorktree.plainProjectBaseBranch === undefined
+                ? {}
+                : { plainProjectBaseRef: prepareWorktree.plainProjectBaseBranch }),
+              ...(prepareWorktree.branch === undefined ? {} : { branch: prepareWorktree.branch }),
+              ...(prepareWorktree.startFromOrigin === undefined
+                ? {}
+                : { startFromOrigin: prepareWorktree.startFromOrigin }),
+              ...(prepareWorktree.repositories === undefined
+                ? {}
+                : { repositories: prepareWorktree.repositories }),
+            }
+          : bootstrap?.worktreePath
+            ? {
+                type: "existing_worktree" as const,
+                worktreePath: bootstrap.worktreePath,
+                ...(bootstrap.branch === null ? {} : { branch: bootstrap.branch }),
+              }
+            : {
+                type: "root" as const,
+                ...(bootstrap?.branch === null || bootstrap?.branch === undefined
+                  ? {}
+                  : { branch: bootstrap.branch }),
+              };
+      const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
+        commandId,
+        creationSource: input.creationSource ?? "web",
+        ...(launchWorkspaceId === undefined ? {} : { workspaceProfileId: launchWorkspaceId }),
+        threadId: input.threadId,
+        ...(bootstrap === undefined ? { reuseExistingThread: true } : {}),
+        projectId: thread.projectId,
+        title: input.titleSeed ?? thread.title,
+        generateTitle: input.titleSeed !== undefined,
+        modelSelection: input.modelSelection ?? thread.modelSelection,
+        runtimeMode: input.runtimeMode,
+        interactionMode: input.interactionMode,
+        workspaceStrategy,
+        ...(bootstrap?.group === undefined ? {} : { group: bootstrap.group }),
+        ...(bootstrap?.captain === true ? { captain: true } : {}),
+        initialMessage: {
+          messageId: input.message.messageId,
+          text: input.message.text,
+          ...(context ? { context } : {}),
+          attachments,
+        },
+      });
+      return yield* resend ? resendAfterSocketLoss(launch) : launch;
+    }
+
+    const requestedMode = input.dispatchMode ?? "auto";
+    if (requestedMode === "start") {
+      return yield* dispatchMessage(
+        {
+          type: "message.dispatch",
+          commandId,
+          createdBy: "user",
+          creationSource: input.creationSource ?? "web",
+          threadId: input.threadId,
+          messageId: input.message.messageId,
+          ...(input.manualContinuationOfRunId === undefined
+            ? {}
+            : { manualContinuationOfRunId: input.manualContinuationOfRunId }),
+          text:
+            input.manualContinuationOfRunId !== undefined &&
+            input.message.text.trim().length === 0 &&
+            attachments.length === 0
+              ? MANUAL_CONTINUATION_FALLBACK_TEXT
+              : input.message.text,
+          ...(context ? { context } : {}),
+          ...(input.message.idleCompaction === undefined
+            ? {}
+            : { idleCompaction: input.message.idleCompaction }),
+          attachments,
+          ...(input.titleSeed === undefined ? {} : { titleSeed: input.titleSeed }),
+          ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+          ...(input.sourceProposedPlan === undefined
+            ? {}
+            : { sourcePlanRef: input.sourceProposedPlan }),
+          ...(input.freshContext ? { freshContext: true } : {}),
+          dispatchMode: { type: "start_immediately" },
+        },
+        resend,
+      );
+    }
+
+    const dispatchMode =
+      requestedMode === "queue"
+        ? ({ type: "queue_after_active" } as const)
+        : ({ type: "start_immediately" } as const);
     return yield* dispatchMessage(
       {
         type: "message.dispatch",
@@ -1110,15 +1232,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         creationSource: input.creationSource ?? "web",
         threadId: input.threadId,
         messageId: input.message.messageId,
-        ...(input.manualContinuationOfRunId === undefined
-          ? {}
-          : { manualContinuationOfRunId: input.manualContinuationOfRunId }),
-        text:
-          input.manualContinuationOfRunId !== undefined &&
-          input.message.text.trim().length === 0 &&
-          attachments.length === 0
-            ? MANUAL_CONTINUATION_FALLBACK_TEXT
-            : input.message.text,
+        text: input.message.text,
         ...(context ? { context } : {}),
         ...(input.message.idleCompaction === undefined
           ? {}
@@ -1130,40 +1244,26 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
           ? {}
           : { sourcePlanRef: input.sourceProposedPlan }),
         ...(input.freshContext ? { freshContext: true } : {}),
-        dispatchMode: { type: "start_immediately" },
+        ...(requestedMode !== "queue" ? { deliveryIntent: requestedMode } : {}),
+        dispatchMode,
       },
       resend,
     );
-  }
+  });
 
-  const dispatchMode =
-    requestedMode === "queue"
-      ? ({ type: "queue_after_active" } as const)
-      : ({ type: "start_immediately" } as const);
-  return yield* dispatchMessage(
-    {
-      type: "message.dispatch",
-      commandId,
-      createdBy: "user",
-      creationSource: input.creationSource ?? "web",
-      threadId: input.threadId,
-      messageId: input.message.messageId,
-      text: input.message.text,
-      ...(context ? { context } : {}),
-      ...(input.message.idleCompaction === undefined
-        ? {}
-        : { idleCompaction: input.message.idleCompaction }),
-      attachments,
-      ...(input.titleSeed === undefined ? {} : { titleSeed: input.titleSeed }),
-      ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
-      ...(input.sourceProposedPlan === undefined
-        ? {}
-        : { sourcePlanRef: input.sourceProposedPlan }),
-      ...(input.freshContext ? { freshContext: true } : {}),
-      ...(requestedMode !== "queue" ? { deliveryIntent: requestedMode } : {}),
-      dispatchMode,
-    },
-    resend,
+  if (!isBootstrapLaunch) {
+    return yield* run;
+  }
+  return yield* withOptimisticThreadWorkspace(
+    () =>
+      beginOptimisticThreadWorkspaceOwnership({
+        environmentId: supervisor.target.environmentId,
+        threadId: input.threadId,
+        workspaceProfileId: launchWorkspaceId,
+        group: bootstrap?.group ?? null,
+        kind: bootstrap === undefined ? "activate" : "create",
+      }),
+    run,
   );
 });
 
@@ -1374,16 +1474,34 @@ export const stopThreadSession = Effect.fn("EnvironmentCommands.stopThreadSessio
 export const forkThreadFromRun = Effect.fn("EnvironmentCommands.forkThreadFromRun")(function* (
   input: ForkThreadFromRunInput,
 ) {
-  return yield* dispatch({
-    type: "thread.fork",
-    commandId: yield* allocateCommandId(input),
-    createdBy: "user",
-    creationSource: input.creationSource ?? "web",
-    sourceThreadId: input.sourceThreadId,
-    targetThreadId: input.targetThreadId,
-    sourcePoint: { type: "run", runId: input.runId },
-    ...(input.title === undefined ? {} : { title: input.title }),
-  });
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const forkWorkspaceId = resolveCommandWorkspaceProfileId(
+    supervisor.target.environmentId,
+    input.workspaceProfileId,
+  );
+  return yield* withOptimisticThreadWorkspace(
+    () =>
+      beginOptimisticThreadWorkspaceOwnership({
+        environmentId: supervisor.target.environmentId,
+        threadId: input.targetThreadId,
+        workspaceProfileId: forkWorkspaceId,
+        sourceThreadIdForFork: input.sourceThreadId,
+        kind: "create",
+      }),
+    Effect.gen(function* () {
+      return yield* dispatch({
+        type: "thread.fork",
+        commandId: yield* allocateCommandId(input),
+        createdBy: "user",
+        creationSource: input.creationSource ?? "web",
+        ...(forkWorkspaceId === undefined ? {} : { workspaceProfileId: forkWorkspaceId }),
+        sourceThreadId: input.sourceThreadId,
+        targetThreadId: input.targetThreadId,
+        sourcePoint: { type: "run", runId: input.runId },
+        ...(input.title === undefined ? {} : { title: input.title }),
+      });
+    }),
+  );
 });
 
 /**
@@ -1399,6 +1517,9 @@ export const forkSideChat = Effect.fn("EnvironmentCommands.forkSideChat")(functi
       commandId: yield* allocateCommandId(input),
       createdBy: "user",
       creationSource: input.creationSource ?? "web",
+      ...(input.workspaceProfileId === undefined
+        ? {}
+        : { workspaceProfileId: input.workspaceProfileId }),
       sourceThreadId: input.sourceThreadId,
       targetThreadId: input.targetThreadId,
       sourcePoint: { type: "latest_stable" },
@@ -1416,6 +1537,9 @@ export const mergeThreadBack = Effect.fn("EnvironmentCommands.mergeThreadBack")(
     commandId: yield* allocateCommandId(input),
     createdBy: "user",
     creationSource: input.creationSource ?? "web",
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     sourceThreadId: input.sourceThreadId,
     targetThreadId: input.targetThreadId,
     sourcePoint: { type: "run", runId: input.runId },

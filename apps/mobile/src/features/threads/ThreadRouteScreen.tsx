@@ -139,6 +139,7 @@ import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/s
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { useProjects, useSideChats } from "../../state/entities";
 import { useMobileProjectGroupingSettings } from "../../state/project-grouping";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import {
   projectThreadContentPresentation,
   THREAD_CONTENT_READY,
@@ -755,6 +756,16 @@ function ThreadRouteContent(
     selectedThreadProject,
     selectedEnvironmentConnection,
   } = useThreadSelection();
+  const {
+    activeWorkspace: activeMobileWorkspace,
+    resolveAffinityThreadRef,
+    isThreadInOtherWorkspaces,
+    projectThreadForActiveWorkspace,
+    setThreadVisibility,
+  } = useMobileWorkspaces();
+  const [activatingWorkspaceThreadKey, setActivatingWorkspaceThreadKey] = useState<string | null>(
+    null,
+  );
   useRememberThreadProject(selectedThreadProject);
   const canOperateThread = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
@@ -936,14 +947,51 @@ function ThreadRouteContent(
   const routeConnectionError = routeEnvironmentRuntime
     ? runtimeConnectionErrorText(routeEnvironmentRuntime, m)
     : null;
-  const selectedThreadWithDraftSettings = selectedThread
+  const selectedWorkspaceAffinityRef =
+    selectedThread !== null ? resolveAffinityThreadRef(selectedThread) : null;
+  const selectedWorkspaceInheritedOwnerRef =
+    selectedWorkspaceAffinityRef !== null &&
+    selectedThread !== null &&
+    (selectedWorkspaceAffinityRef.environmentId !== selectedThread.environmentId ||
+      selectedWorkspaceAffinityRef.threadId !== selectedThread.id)
+      ? selectedWorkspaceAffinityRef
+      : null;
+  // Keep workspace placement reactive while viewing a subthread if its owning parent changes.
+  useQuietThreadShell(selectedWorkspaceInheritedOwnerRef);
+  const projectedSelectedThread =
+    selectedThread && selectedThreadListed
+      ? projectThreadForActiveWorkspace(selectedThread)
+      : selectedThread;
+  const selectedThreadWithDraftSettings = projectedSelectedThread
     ? {
-        ...selectedThread,
-        modelSelection: composer.modelSelection ?? selectedThread.modelSelection,
-        runtimeMode: composer.runtimeMode ?? selectedThread.runtimeMode,
-        interactionMode: composer.interactionMode ?? selectedThread.interactionMode,
+        ...projectedSelectedThread,
+        modelSelection: composer.modelSelection ?? projectedSelectedThread.modelSelection,
+        runtimeMode: composer.runtimeMode ?? projectedSelectedThread.runtimeMode,
+        interactionMode: composer.interactionMode ?? projectedSelectedThread.interactionMode,
       }
     : null;
+  const selectedThreadInOtherWorkspaces = Boolean(
+    selectedThread && selectedThreadCreation === null && isThreadInOtherWorkspaces(selectedThread),
+  );
+  const handleActivateInActiveWorkspace = useStableCallback(async () => {
+    if (!selectedThread) return;
+    const key = scopedThreadKey(selectedThread.environmentId, selectedThread.id);
+    if (activatingWorkspaceThreadKey === key) return;
+    setActivatingWorkspaceThreadKey(key);
+    const targetRef = selectedWorkspaceInheritedOwnerRef ?? {
+      environmentId: selectedThread.environmentId,
+      threadId: selectedThread.id,
+    };
+    const succeeded = await setThreadVisibility({
+      threadRef: targetRef,
+      workspaceId: activeMobileWorkspace.id,
+      visible: true,
+    });
+    setActivatingWorkspaceThreadKey((current) => (current === key ? null : current));
+    if (!succeeded) {
+      Dialog.alert(gt`Could not activate thread in workspace`, gt`Try again.`);
+    }
+  });
 
   const usesNativeHeaderGlass = NATIVE_LIQUID_GLASS_SUPPORTED;
   const delegatedFrom = selectedThread?.delegatedFrom ?? null;
@@ -1724,6 +1772,19 @@ function ThreadRouteContent(
         }
         canOperateThread={canOperateThread}
         selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
+        otherWorkspaceGate={
+          selectedThreadInOtherWorkspaces
+            ? {
+                workspaceName: activeMobileWorkspace.name,
+                activating:
+                  activatingWorkspaceThreadKey ===
+                  scopedThreadKey(selectedThread.environmentId, selectedThread.id),
+              }
+            : null
+        }
+        onActivateOtherWorkspace={
+          selectedThreadInOtherWorkspaces ? () => void handleActivateInActiveWorkspace() : undefined
+        }
         selectedThreadDetailRef={selectedThreadDetailRef}
         sideChats={activity?.kind === "side-chats" ? sideChats : pendingSideChats}
         onCloseSideChats={activity?.kind === "side-chats" ? hideActivity : undefined}

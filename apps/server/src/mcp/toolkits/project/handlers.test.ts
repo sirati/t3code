@@ -1571,7 +1571,7 @@ it.live("notifyOnCompletion wakes the caller after a restart resumes the launche
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("t3_thread_launch records spawnedBy for local caller threads", () =>
+it.effect("t3_thread_launch records spawnedBy and callerThreadId for local caller threads", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const callerId = ThreadId.make("thread:spawn-caller");
@@ -1592,6 +1592,7 @@ it.effect("t3_thread_launch records spawnedBy for local caller threads", () =>
 
       expect(result.at(-1)?.result).toMatchObject({ projectId });
       expect(launched).toHaveLength(1);
+      expect(launched[0]?.callerThreadId).toBe(callerId);
       expect(launched[0]?.spawnedBy).toEqual({
         threadId: callerId,
         title: liveThreadShell(callerId).title,

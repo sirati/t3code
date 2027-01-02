@@ -677,6 +677,7 @@ const launchesThread = McpToolAccess.startsThreads(
             }),
         createdBy: "agent",
         creationSource: "mcp",
+        ...(caller === undefined ? {} : { callerThreadId: caller.id }),
         ...(linkOrigin === undefined ? {} : { linkOrigin }),
         ...(fromLink && input.delegatedFrom !== undefined
           ? { delegatedFrom: input.delegatedFrom }

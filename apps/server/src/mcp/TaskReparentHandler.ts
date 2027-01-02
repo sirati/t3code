@@ -1,8 +1,10 @@
 import type { CommandId, NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  isListedThreadLineage,
   isProviderNativeSubagentThread,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   type OrchestratorMcpDelegateTaskResult,
@@ -16,6 +18,7 @@ import * as Option from "effect/Option";
 
 import type * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
+import type * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import { assertSameLink } from "./linkOrigin.ts";
 import {
@@ -28,6 +31,9 @@ import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./t
 
 export interface TaskReparentDeps {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  readonly workspaceProfiles?:
+    | WorkspaceProfileService.WorkspaceProfileService["Service"]
+    | undefined;
   readonly requireCapability: (
     scope: McpInvocationScope,
   ) => Effect.Effect<void, OrchestratorMcpFailure>;
@@ -99,6 +105,31 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
     return yield* deps.threadManagement
       .getThreadShell(threadId)
       .pipe(Effect.mapError(deps.threadManagementFailure));
+  });
+
+  // Untraced: lineage walk inside reparentTask.
+  const resolveTopLevelWorkspaceOwnerThreadId = Effect.fnUntraced(function* (
+    startThreadId: ThreadId,
+  ) {
+    const seen = new Set<ThreadId>();
+    let current: ThreadId = startThreadId;
+    while (!seen.has(current)) {
+      seen.add(current);
+      const shell: OrchestrationV2ThreadShell | null = yield* getShellOrNull(current);
+      if (shell === null || shell.deletedAt !== null || isListedThreadLineage(shell.lineage)) {
+        return current;
+      }
+      if (shell.lineage.parentThreadId !== null && !seen.has(shell.lineage.parentThreadId)) {
+        current = shell.lineage.parentThreadId;
+        continue;
+      }
+      if (shell.lineage.rootThreadId !== current && !seen.has(shell.lineage.rootThreadId)) {
+        current = shell.lineage.rootThreadId;
+        continue;
+      }
+      return current;
+    }
+    return startThreadId;
   });
 
   // Untraced: response formatting inside reparentTask.
@@ -311,6 +342,11 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
     );
   }
 
+  const formerWorkspaceOwnerThreadId =
+    input.targetParentThreadId === null && previousParentThreadId !== null
+      ? yield* resolveTopLevelWorkspaceOwnerThreadId(previousParentThreadId)
+      : null;
+
   const moved = yield* deps.threadManagement
     .reparentDelegatedTask({
       commandId,
@@ -337,6 +373,36 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
         );
       }),
     );
+
+  if (deps.workspaceProfiles !== undefined && moved.replayed !== true) {
+    if (moved.targetParentThreadId === null) {
+      if (formerWorkspaceOwnerThreadId !== null) {
+        yield* deps.workspaceProfiles
+          .copyThreadWorkspacesOnPromote({
+            sourceThreadId: formerWorkspaceOwnerThreadId,
+            promotedThreadId: moved.childThreadId,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to copy workspace affinity onto promoted thread", {
+                sourceThreadId: formerWorkspaceOwnerThreadId,
+                promotedThreadId: moved.childThreadId,
+                cause,
+              }),
+            ),
+          );
+      }
+    } else {
+      yield* deps.workspaceProfiles.clearSubthreadWorkspaceStates(moved.childThreadId).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to clear stale workspace state for reparented subagent", {
+            childThreadId: moved.childThreadId,
+            cause,
+          }),
+        ),
+      );
+    }
+  }
 
   return yield* formatResult(moved);
 });

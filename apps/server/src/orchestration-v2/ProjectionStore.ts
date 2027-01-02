@@ -1,4 +1,5 @@
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import {
   type PlanId,
   GuestMessageId,
@@ -936,11 +937,18 @@ export interface ActiveThreadPage {
   readonly total: number;
 }
 
+export interface OlderSettledThreadsWorkspaceFilter {
+  readonly workspaceId: T3WorkspaceProfileId;
+  readonly isDefaultConcreteWorkspace: boolean;
+  readonly activeConcreteWorkspaceIds: ReadonlyArray<T3WorkspaceProfileId>;
+}
+
 export interface OlderSettledThreadsQuery {
   readonly before: OrchestrationV2OlderSettledCursor;
   readonly projectIds?: ReadonlyArray<ProjectId> | undefined;
   /** Also the tasks these environments delegated here. */
   readonly delegatedFromEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined;
+  readonly workspaceFilter?: OlderSettledThreadsWorkspaceFilter | undefined;
   readonly limit: number;
 }
 
@@ -16388,7 +16396,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const listOlderSettledThreads: ProjectionStoreV2Shape["listOlderSettledThreads"] = Effect.fn(
       "ProjectionStore.listOlderSettledThreads",
-    )(function* ({ before, projectIds, delegatedFromEnvironmentIds, limit }) {
+    )(function* ({ before, projectIds, delegatedFromEnvironmentIds, workspaceFilter, limit }) {
       // Both indexes cover every field read here, so neither path seeks thread payloads.
       const index =
         projectIds === undefined
@@ -16421,12 +16429,52 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ? sql`older.settled_at < ${before.settledAt}`
           : sql`(older.settled_at < ${before.settledAt}
               OR (older.settled_at = ${before.settledAt} AND older.thread_id > ${before.threadId}))`;
+      const workspaceCondition =
+        workspaceFilter === undefined || workspaceFilter.activeConcreteWorkspaceIds.length === 0
+          ? sql``
+          : workspaceFilter.isDefaultConcreteWorkspace
+            ? sql`AND (
+                EXISTS (
+                  SELECT 1 FROM thread_workspace_state ws
+                  WHERE ws.thread_id = older.thread_id
+                    AND ws.workspace_id = ${workspaceFilter.workspaceId}
+                    AND ws.archived_at IS NULL
+                    AND ws.settled_at IS NOT NULL
+                )
+                OR NOT EXISTS (
+                  SELECT 1 FROM thread_workspace_state ws
+                  WHERE ws.thread_id = older.thread_id
+                    AND ws.workspace_id IN ${sql.in(workspaceFilter.activeConcreteWorkspaceIds)}
+                )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM thread_workspace_state ws
+                WHERE ws.thread_id = older.thread_id
+                  AND ws.workspace_id IN ${sql.in(workspaceFilter.activeConcreteWorkspaceIds)}
+                  AND ws.archived_at IS NULL
+                  AND ws.settled_at IS NULL
+              )`
+            : sql`AND EXISTS (
+                SELECT 1 FROM thread_workspace_state ws
+                WHERE ws.thread_id = older.thread_id
+                  AND ws.workspace_id = ${workspaceFilter.workspaceId}
+                  AND ws.archived_at IS NULL
+                  AND ws.settled_at IS NOT NULL
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM thread_workspace_state ws
+                WHERE ws.thread_id = older.thread_id
+                  AND ws.workspace_id IN ${sql.in(workspaceFilter.activeConcreteWorkspaceIds)}
+                  AND ws.archived_at IS NULL
+                  AND ws.settled_at IS NULL
+              )`;
       const listed = sql`${belowCursor}
         AND (older.delegated_from_environment_id IS NULL OR older.delegated_from_thread_id IS NULL${
           delegatedFromEnvironmentIds === undefined || delegatedFromEnvironmentIds.length === 0
             ? sql``
             : sql` OR older.delegated_from_environment_id IN ${sql.in(delegatedFromEnvironmentIds)}`
-        })`;
+        })
+        ${workspaceCondition}`;
       const pageRows =
         limit === 0
           ? []

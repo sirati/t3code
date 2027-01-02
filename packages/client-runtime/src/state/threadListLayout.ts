@@ -899,6 +899,8 @@ export interface ThreadListLayout {
   readonly snoozedShelfHeaderIndex: number | null;
   readonly settledCount: number;
   readonly settledShelfHeaderIndex: number | null;
+  readonly otherWorkspacesCount: number;
+  readonly otherWorkspacesShelfHeaderIndex: number | null;
   readonly hiddenCount: number;
   readonly hiddenShelfHeaderIndex: number | null;
   /** Arm a timeout here to repartition at snooze expiry rather than the next minute tick. */
@@ -977,6 +979,14 @@ export interface ThreadListSettledShelfListItem {
   readonly disabled: boolean;
 }
 
+export interface ThreadListOtherWorkspacesShelfListItem {
+  readonly type: "list-other-workspaces-shelf";
+  readonly key: "list-other-workspaces-shelf";
+  readonly count: number;
+  readonly expanded: boolean;
+  readonly disabled: boolean;
+}
+
 export interface ThreadListHiddenShelfListItem {
   readonly type: "list-hidden-shelf";
   readonly key: "list-hidden-shelf";
@@ -1012,6 +1022,7 @@ export type ThreadListRowItem<P extends ThreadListPendingTask = ThreadListPendin
   | ThreadListNotSettledShelfListItem
   | ThreadListSnoozedShelfListItem
   | ThreadListSettledShelfListItem
+  | ThreadListOtherWorkspacesShelfListItem
   | ThreadListHiddenShelfListItem;
 
 function spliceProjectFolderListItems<Item>(
@@ -1165,6 +1176,13 @@ export function threadListRowsAreEqual<P extends ThreadListPendingTask>(
         previous.expanded === item.expanded &&
         previous.disabled === item.disabled
       );
+    case "list-other-workspaces-shelf":
+      return (
+        previous.type === "list-other-workspaces-shelf" &&
+        previous.count === item.count &&
+        previous.expanded === item.expanded &&
+        previous.disabled === item.disabled
+      );
     case "list-hidden-shelf":
       return (
         previous.type === "list-hidden-shelf" &&
@@ -1244,6 +1262,9 @@ export function buildThreadListRowItems<P extends ThreadListPendingTask>(input: 
   readonly settledCount?: number;
   readonly settledShelfExpanded?: boolean;
   readonly settledShelfHeaderIndex?: number | null;
+  readonly otherWorkspacesCount?: number;
+  readonly otherWorkspacesShelfExpanded?: boolean;
+  readonly otherWorkspacesShelfHeaderIndex?: number | null;
   readonly hiddenCount?: number;
   readonly hiddenShelfExpanded?: boolean;
   readonly hiddenShelfHeaderIndex?: number | null;
@@ -1313,9 +1334,12 @@ export function buildThreadListRowItems<P extends ThreadListPendingTask>(input: 
   const snoozedShelfHeaderIndex = input.snoozedShelfHeaderIndex ?? null;
   const settledCount = input.settledCount ?? 0;
   const settledShelfHeaderIndex = input.settledShelfHeaderIndex ?? null;
+  const otherWorkspacesCount = input.otherWorkspacesCount ?? 0;
+  const otherWorkspacesShelfHeaderIndex = input.otherWorkspacesShelfHeaderIndex ?? null;
   const hiddenCount = input.hiddenCount ?? 0;
   const hiddenShelfHeaderIndex = input.hiddenShelfHeaderIndex ?? null;
-  const settledEnd = hiddenShelfHeaderIndex ?? threadItems.length;
+  const otherWorkspacesEnd = hiddenShelfHeaderIndex ?? threadItems.length;
+  const settledEnd = otherWorkspacesShelfHeaderIndex ?? otherWorkspacesEnd;
   const snoozedEnd = settledShelfHeaderIndex ?? settledEnd;
   const notSettledEnd = snoozedShelfHeaderIndex ?? snoozedEnd;
   const workingEnd = notSettledShelfHeaderIndex ?? notSettledEnd;
@@ -1386,6 +1410,18 @@ export function buildThreadListRowItems<P extends ThreadListPendingTask>(input: 
     });
     result.push(...section(settledShelfHeaderIndex, settledEnd, ["settled"]));
   }
+  if (otherWorkspacesShelfHeaderIndex !== null && otherWorkspacesCount > 0) {
+    result.push({
+      type: "list-other-workspaces-shelf",
+      key: "list-other-workspaces-shelf",
+      count: otherWorkspacesCount,
+      expanded: input.otherWorkspacesShelfExpanded === true,
+      disabled: shelfDisabled,
+    });
+    result.push(
+      ...section(otherWorkspacesShelfHeaderIndex, otherWorkspacesEnd, ["otherWorkspaces"]),
+    );
+  }
   if (hiddenShelfHeaderIndex !== null && hiddenCount > 0) {
     result.push({
       type: "list-hidden-shelf",
@@ -1436,6 +1472,8 @@ export function buildThreadListItems(input: {
   readonly hideWorkingShelf?: boolean;
   readonly mailboxMode?: boolean;
   readonly hiddenThreadKeys?: ReadonlySet<string> | null;
+  readonly otherWorkspaceThreadKeys?: ReadonlySet<string> | null;
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null;
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
   readonly mailboxSnoozes?: ReadonlyArray<ThreadViewMailboxSnooze>;
   readonly pinnedBehavior?: ThreadViewPinnedBehavior;
@@ -1447,6 +1485,7 @@ export function buildThreadListItems(input: {
   readonly viewThreadGroups?: ReadonlyArray<ThreadViewGroupAssignment>;
   readonly ungroupedThreadKeys?: ReadonlyArray<string> | ReadonlySet<string>;
   readonly notSettledShelfExpanded?: boolean;
+  readonly otherWorkspacesShelfExpanded?: boolean;
   readonly hiddenShelfExpanded?: boolean;
   readonly projectFolders?: ThreadListProjectFolders | null;
   readonly isWorking?: (thread: EnvironmentThreadShell) => boolean;
@@ -1503,6 +1542,8 @@ export function buildThreadListItems(input: {
     workingShelfEnabled,
     mailboxMode: input.mailboxMode,
     hiddenThreadKeys: input.hiddenThreadKeys,
+    otherWorkspaceThreadKeys: input.otherWorkspaceThreadKeys,
+    sentFromThreadKeys: input.sentFromThreadKeys,
     mailboxQueueDeferrals: input.mailboxQueueDeferrals,
     mailboxSnoozes: input.mailboxSnoozes,
     pinnedBehavior: input.pinnedBehavior,
@@ -1524,6 +1565,7 @@ export function buildThreadListItems(input: {
           activeThreads: partition.activeThreads,
           now,
           deferrals: input.mailboxQueueDeferrals,
+          sentFromThreadKeys: input.sentFromThreadKeys,
         })
       : [];
 
@@ -1559,6 +1601,7 @@ export function buildThreadListItems(input: {
     const slim = new Set([
       ...partition.snoozedThreads,
       ...partition.settledThreads,
+      ...partition.otherWorkspacesThreads,
       ...partition.hiddenThreads,
     ]);
     const snoozedThreads = new Set(partition.snoozedThreads);
@@ -1583,6 +1626,8 @@ export function buildThreadListItems(input: {
       snoozedShelfHeaderIndex: null,
       settledCount: 0,
       settledShelfHeaderIndex: null,
+      otherWorkspacesCount: 0,
+      otherWorkspacesShelfHeaderIndex: null,
       hiddenCount: 0,
       hiddenShelfHeaderIndex: null,
       nextSnoozeWakeAt: partition.nextSnoozeWakeAt,
@@ -1609,11 +1654,13 @@ export function buildThreadListItems(input: {
     notSettledThreads: partition.notSettledThreads,
     snoozedThreads: partition.snoozedThreads,
     settledThreads: partition.settledThreads,
+    otherWorkspacesThreads: partition.otherWorkspacesThreads,
     hiddenThreads: partition.hiddenThreads,
     workingShelfExpanded: input.workingShelfExpanded === true,
     notSettledShelfExpanded: input.notSettledShelfExpanded === true,
     snoozedShelfExpanded: input.snoozedShelfExpanded === true,
     settledShelfExpanded: input.settledShelfExpanded !== false,
+    otherWorkspacesShelfExpanded: input.otherWorkspacesShelfExpanded === true,
     hiddenShelfExpanded: input.hiddenShelfExpanded === true,
     hideWorkingShelf: input.hideWorkingShelf === true,
     workingRouteThreadKey: selectedThreadKey,
@@ -1703,6 +1750,13 @@ export function buildThreadListItems(input: {
     { variant: "slim", snoozed: false, pinned: false },
     input.settledShelfExpanded !== false ? partition.settledThreads : null,
   );
+  const otherWorkspacesShelfHeaderIndex = shelves.otherWorkspacesCount > 0 ? items.length : null;
+  push(
+    "otherWorkspaces",
+    shelves.visibleOtherWorkspacesThreads,
+    { variant: "slim", snoozed: false, pinned: false },
+    input.otherWorkspacesShelfExpanded ? partition.otherWorkspacesThreads : null,
+  );
   const hiddenShelfHeaderIndex = shelves.hiddenCount > 0 ? items.length : null;
   push(
     "hidden",
@@ -1721,6 +1775,7 @@ export function buildThreadListItems(input: {
           activeThreads: orderedActive,
           now,
           deferrals: input.mailboxQueueDeferrals,
+          sentFromThreadKeys: input.sentFromThreadKeys,
         })
       : [];
   return {
@@ -1736,6 +1791,8 @@ export function buildThreadListItems(input: {
     snoozedShelfHeaderIndex,
     settledCount: shelves.settledCount,
     settledShelfHeaderIndex,
+    otherWorkspacesCount: shelves.otherWorkspacesCount,
+    otherWorkspacesShelfHeaderIndex,
     hiddenCount: shelves.hiddenCount,
     hiddenShelfHeaderIndex,
     nextSnoozeWakeAt: partition.nextSnoozeWakeAt,

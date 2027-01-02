@@ -26,6 +26,8 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mobilePreferencesAtom } from "../../state/preferences";
@@ -40,6 +42,11 @@ import {
 import { MailboxWorkingReminderNotice } from "./MailboxWorkingReminderNotice";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
+import { resolveActiveWorkspaceSentFromKey } from "@t3tools/client-runtime/state/workspace-profiles";
+import {
+  syncedMobileWorkspacesStateAtom,
+  workspaceProfileEnvironment,
+} from "../../state/workspaceProfiles";
 import {
   useChildThreadInputs,
   useEnvironmentServerConfig,
@@ -422,6 +429,11 @@ export interface ThreadDetailScreenProps {
   ) => void;
   readonly onSubmitUserInput: () => Promise<unknown>;
   readonly onDismissUserInput: () => Promise<unknown>;
+  readonly otherWorkspaceGate?: {
+    readonly workspaceName: string;
+    readonly activating: boolean;
+  } | null;
+  readonly onActivateOtherWorkspace?: () => void;
   readonly showContent?: boolean;
 }
 
@@ -504,7 +516,18 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
       );
       get.addFinalizer(() => clearTimeout(timer));
     }
-    return { ...shell, lastVisitedAt: confirmedLastVisitedAt, wokeAt };
+    return {
+      ...shell,
+      lastVisitedAt: confirmedLastVisitedAt,
+      wokeAt,
+      unseenWorkspaceSendKey: resolveActiveWorkspaceSentFromKey({
+        activeWorkspaceId: get(syncedMobileWorkspacesStateAtom).activeWorkspace.id,
+        statesForThread:
+          get(workspaceProfileEnvironment.statesAtom(ref.environmentId)).statesByThreadId.get(
+            ref.threadId,
+          ) ?? [],
+      }),
+    };
   }).pipe(Atom.withLabel(`mobile-thread-visit-shell:${key}`));
 });
 
@@ -1077,7 +1100,12 @@ function ThreadDetailBody(
   const backgroundLine = props.onCloseBackground ? workLine("background", background, true) : null;
   const userActionLine = workLine("user-action", userAction, backgroundLine === null);
   const lifecycleLine = ((): ThreadStatusLineModel | null => {
-    if (contentPresentationKind !== "ready" || !(lifecycleSnoozed || settled || woke)) return null;
+    if (
+      props.otherWorkspaceGate ||
+      contentPresentationKind !== "ready" ||
+      !(lifecycleSnoozed || settled || woke)
+    )
+      return null;
     const actionLabel = lifecycleSnoozed
       ? gt`Wake now`
       : settled
@@ -1671,9 +1699,10 @@ function ThreadDetailBody(
   const showContent = props.showContent ?? true;
   const { isMailboxMode, mailboxQueueDeferrals, deferThreadInMailbox, clearThreadDeferral } =
     useMobileThreadViews();
-  const activeWorkingRequeueReminder = !props.draftMode
-    ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, selectedThreadKey)
-    : null;
+  const activeWorkingRequeueReminder =
+    !props.draftMode && props.selectedThread.settledOverride !== "settled"
+      ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, selectedThreadKey)
+      : null;
   const readLastUserMessageForMailbox = () => {
     const optimisticUserMessages = [
       ...(props.pendingCreationMessage
@@ -2587,6 +2616,34 @@ function ThreadDetailBody(
                                 })
                         }
                       />
+                    </View>
+                  ) : props.otherWorkspaceGate ? (
+                    <View
+                      testID="mobile-other-workspace-composer-gate"
+                      className="self-center px-3 pt-1.5"
+                      style={{
+                        width: "100%",
+                        maxWidth: contentMaxWidth,
+                        paddingBottom: composerBottomInset + 6,
+                      }}
+                    >
+                      <View className="flex-row items-center justify-between gap-3 rounded-2xl border border-border-subtle bg-card px-3.5 py-2.5">
+                        <Text className="min-w-0 flex-1 text-xs text-foreground-muted">
+                          {gt`This thread is in another workspace.`}
+                        </Text>
+                        <View testID="mobile-activate-in-workspace-button">
+                          <Button
+                            tone="primary"
+                            size="compact"
+                            loading={props.otherWorkspaceGate.activating}
+                            disabled={
+                              !props.canOperateThread || props.otherWorkspaceGate.activating
+                            }
+                            label={gt`Activate in workspace ${{ name: props.otherWorkspaceGate.workspaceName }}`}
+                            onPress={() => props.onActivateOtherWorkspace?.()}
+                          />
+                        </View>
+                      </View>
                     </View>
                   ) : (
                     <>

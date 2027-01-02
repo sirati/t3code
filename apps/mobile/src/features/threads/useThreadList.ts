@@ -22,6 +22,7 @@ import {
   type ThreadListProjectFolders,
 } from "@t3tools/client-runtime/state/thread-list";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { useLocale, useMessages } from "gt-react-native";
 import { useMemo, useState, useSyncExternalStore } from "react";
@@ -189,6 +190,9 @@ export function useThreadList(input: {
   readonly hideWorkingShelf?: boolean;
   readonly mailboxMode?: boolean;
   readonly hiddenThreadKeys?: ReadonlySet<string> | null;
+  readonly activeWorkspaceId?: T3WorkspaceProfileId;
+  readonly otherWorkspaceThreadKeys?: ReadonlySet<string> | null;
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null;
   readonly mailboxQueueDeferrals?: LayoutInput["mailboxQueueDeferrals"];
   readonly mailboxSnoozes?: LayoutInput["mailboxSnoozes"];
   readonly pinnedBehavior?: LayoutInput["pinnedBehavior"];
@@ -201,6 +205,7 @@ export function useThreadList(input: {
   readonly ungroupedThreadKeys?: LayoutInput["ungroupedThreadKeys"];
   readonly notSettledShelfExpanded?: boolean;
   readonly hiddenShelfExpanded?: boolean;
+  readonly otherWorkspacesShelfExpanded?: boolean;
   readonly projectFolders?: ThreadListProjectFolders | null;
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
@@ -331,8 +336,14 @@ export function useThreadList(input: {
             ? [...input.settlementEnvironmentIds]
             : [input.environmentId],
         projectRefs: input.projectRefs,
+        ...(input.activeWorkspaceId !== undefined ? { workspaceId: input.activeWorkspaceId } : {}),
       }),
-    [input.environmentId, input.projectRefs, input.settlementEnvironmentIds],
+    [
+      input.activeWorkspaceId,
+      input.environmentId,
+      input.projectRefs,
+      input.settlementEnvironmentIds,
+    ],
   );
   const olderSettledShelf = useOlderSettledShelf({
     scopes,
@@ -364,6 +375,8 @@ export function useThreadList(input: {
         hideWorkingShelf: input.hideWorkingShelf,
         mailboxMode: input.mailboxMode,
         hiddenThreadKeys: input.hiddenThreadKeys,
+        otherWorkspaceThreadKeys: input.otherWorkspaceThreadKeys,
+        sentFromThreadKeys: input.sentFromThreadKeys,
         mailboxQueueDeferrals: input.mailboxQueueDeferrals,
         mailboxSnoozes: input.mailboxSnoozes,
         pinnedBehavior: input.pinnedBehavior,
@@ -376,6 +389,7 @@ export function useThreadList(input: {
         ungroupedThreadKeys: input.ungroupedThreadKeys,
         notSettledShelfExpanded: input.notSettledShelfExpanded,
         hiddenShelfExpanded: input.hiddenShelfExpanded,
+        otherWorkspacesShelfExpanded: input.otherWorkspacesShelfExpanded,
         projectFolders,
         inboxReturnAt: inbox.returnedAt,
         isWorking: inbox.isWorking,
@@ -388,6 +402,11 @@ export function useThreadList(input: {
           threads.filter(
             (thread) =>
               thread.archivedAt === null &&
+              !(
+                input.otherWorkspaceThreadKeys?.has(
+                  scopedThreadKey(thread.environmentId, thread.id),
+                ) ?? false
+              ) &&
               scopes.some(
                 (scope) =>
                   scope.environmentId === thread.environmentId &&
@@ -413,6 +432,8 @@ export function useThreadList(input: {
       input.hideWorkingShelf,
       input.mailboxMode,
       input.hiddenThreadKeys,
+      input.otherWorkspaceThreadKeys,
+      input.sentFromThreadKeys,
       input.mailboxQueueDeferrals,
       input.mailboxSnoozes,
       input.pinnedBehavior,
@@ -425,6 +446,7 @@ export function useThreadList(input: {
       input.ungroupedThreadKeys,
       input.notSettledShelfExpanded,
       input.hiddenShelfExpanded,
+      input.otherWorkspacesShelfExpanded,
       projectFolders,
       inbox.returnedAt,
       inbox.isWorking,
@@ -488,6 +510,9 @@ export function useThreadList(input: {
       settledCount: layout.settledCount,
       settledShelfExpanded: input.settledShelfExpanded,
       settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
+      otherWorkspacesCount: layout.otherWorkspacesCount,
+      otherWorkspacesShelfExpanded: input.otherWorkspacesShelfExpanded,
+      otherWorkspacesShelfHeaderIndex: layout.otherWorkspacesShelfHeaderIndex,
       hiddenCount: layout.hiddenCount,
       hiddenShelfExpanded: input.hiddenShelfExpanded,
       hiddenShelfHeaderIndex: layout.hiddenShelfHeaderIndex,
@@ -509,6 +534,7 @@ export function useThreadList(input: {
     input.notSettledShelfExpanded,
     input.snoozedShelfExpanded,
     input.settledShelfExpanded,
+    input.otherWorkspacesShelfExpanded,
     input.hiddenShelfExpanded,
     input.now,
     visibleReorderMask,

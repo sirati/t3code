@@ -43,10 +43,12 @@ import {
   resolveThreadWorkingStartedAt,
   workingDurationShownMs,
 } from "@t3tools/client-runtime/state/models";
+import type { ThreadWorkspaceVisibilityEntry } from "@t3tools/client-runtime/state/workspace-profiles";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind, ScopedProjectRef } from "@t3tools/contracts/environment";
 import type { ThreadIssueLink } from "@t3tools/contracts/issue";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { issueChoiceLabels } from "@t3tools/client-runtime/issue-presentation";
@@ -134,6 +136,11 @@ import { useLaunchFresh } from "../../state/launch-fresh";
 import { useThreadPr } from "../../state/use-thread-pr";
 import { ThreadSwipeable, type ThreadSwipeAccessibility } from "../home/thread-swipe-actions";
 import { buildThreadTitleRegenerationMenuItems } from "./thread-title-regeneration-menu";
+import {
+  buildMobileShowInWorkspaceMenuAction,
+  parseShowInWorkspaceMenuEvent,
+  workspaceVisibilityEntriesEqual,
+} from "./thread-workspace-menu";
 import { useCanMoveThreadWorkspace } from "./useThreadWorkspace";
 import { canTurnThreadIntoProject, turnThreadIntoProject } from "./turnThreadIntoProject";
 import {
@@ -556,6 +563,19 @@ const SHELF_COPY = {
     collapse: msg("Collapses the settled threads."),
     expand: msg("Expands the settled threads."),
   },
+  otherWorkspaces: {
+    label: msg({ context: "thread list section" })`Other Workspaces`,
+    count: ({ count }: { count: number }) =>
+      msg`${plural(
+        { count },
+        {
+          one: part`${{ count }} thread in other workspaces`,
+          other: part`${{ count }} threads in other workspaces`,
+        },
+      )}`,
+    collapse: msg("Collapses threads from other workspaces."),
+    expand: msg("Expands threads from other workspaces."),
+  },
   notSettled: {
     label: msg({ context: "thread list section" })`Not Settled`,
     count: ({ count }: { count: number }) =>
@@ -654,6 +674,12 @@ export const ThreadListHiddenShelfHeader = memo(function ThreadListHiddenShelfHe
 ) {
   return <ThreadListShelfHeader {...props} kind="hidden" />;
 });
+
+export const ThreadListOtherWorkspacesShelfHeader = memo(
+  function ThreadListOtherWorkspacesShelfHeader(props: ThreadListShelfHeaderProps) {
+    return <ThreadListShelfHeader {...props} kind="otherWorkspaces" />;
+  },
+);
 
 const FOLDER_DOT_CLASS_NAME: Record<ProjectFolderDot, string> = {
   attention: "bg-warning-foreground",
@@ -1279,7 +1305,10 @@ const DRAFT_TASK_MENU_ACTIONS: UnresolvedMenuAction[] = [
 
 // Fallback lists are rebuilt whenever any project changes; their projects are not.
 function rowPropsEqual<
-  TProps extends { readonly projectIconFallbacks: ReadonlyArray<EnvironmentProject> | undefined },
+  TProps extends {
+    readonly projectIconFallbacks: ReadonlyArray<EnvironmentProject> | undefined;
+    readonly workspaceEntries?: ReadonlyArray<ThreadWorkspaceVisibilityEntry> | undefined;
+  },
 >(left: TProps, right: TProps) {
   const keys = Object.keys(left) as Array<keyof TProps>;
   return (
@@ -1289,7 +1318,9 @@ function rowPropsEqual<
         Object.hasOwn(right, key) &&
         (key === "projectIconFallbacks"
           ? sameProjects(left.projectIconFallbacks, right.projectIconFallbacks)
-          : Object.is(left[key], right[key])),
+          : key === "workspaceEntries"
+            ? workspaceVisibilityEntriesEqual(left.workspaceEntries, right.workspaceEntries)
+            : Object.is(left[key], right[key])),
     )
   );
 }
@@ -1586,10 +1617,18 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   readonly onUnsnoozeThread: (thread: EnvironmentThreadShell) => void;
   readonly onUnsettleThread: (thread: EnvironmentThreadShell) => void;
   readonly onArchiveThread: (thread: EnvironmentThreadShell) => void;
+  readonly archiveEverywhere?: boolean | undefined;
   readonly onPinThread: (thread: EnvironmentThreadShell) => void;
   readonly onUnpinThread: (thread: EnvironmentThreadShell) => void;
   readonly isHiddenInView?: boolean;
   readonly onToggleHideFromView?: (thread: EnvironmentThreadShell, hidden: boolean) => void;
+  readonly workspaceEntries?: ReadonlyArray<ThreadWorkspaceVisibilityEntry> | undefined;
+  readonly onSetThreadWorkspaceVisibility?: (
+    thread: EnvironmentThreadShell,
+    workspaceId: T3WorkspaceProfileId,
+    visible: boolean,
+  ) => void;
+  readonly sentFromLabel?: string | null | undefined;
   readonly onSetThreadAutoSettle: (thread: EnvironmentThreadShell, enabled: boolean) => void;
   readonly settlementSupported: boolean;
   readonly snoozeSupported: boolean;
@@ -1645,6 +1684,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     onUnpinThread,
     isHiddenInView,
     onToggleHideFromView,
+    workspaceEntries,
+    onSetThreadWorkspaceVisibility,
     onSetThreadAutoSettle,
     onMoveThread,
     onStartMultiSelect,
@@ -1737,6 +1778,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       status,
       isUnread,
       isWoke: showsWoke,
+      hasSentFrom: Boolean(props.sentFromLabel),
       isActive: false,
       isSelected: selected,
     });
@@ -1782,7 +1824,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     },
     m,
   );
-  const rowAccessibilityLabel = [baseAccessibilityLabel, captainLine?.text, hostPressure?.title]
+  const rowAccessibilityLabel = [
+    baseAccessibilityLabel,
+    captainLine?.text,
+    props.sentFromLabel,
+    hostPressure?.title,
+  ]
     .filter(Boolean)
     .join(", ");
 
@@ -2131,6 +2178,9 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     // iOS MenuView encodes only three menu levels, so More > Organize > group
     // submenu would lose its children there.
     const groupsUnderMore = Platform.OS === "ios";
+    const showInWorkspaceMenuItem = onSetThreadWorkspaceVisibility
+      ? buildMobileShowInWorkspaceMenuAction(workspaceEntries, m)
+      : null;
     const organizeBase: MenuAction[] = [
       ...(groupsUnderMore ? [] : groupMenuItems),
       ...(canMoveWorkspace
@@ -2183,9 +2233,19 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       { id: "copy-thread", title: gt`Copy thread`, image: "text.bubble" },
       { id: "copy-thread-id", title: gt`Copy thread ID`, image: "doc.on.doc" },
     ];
-    const archiveAction = localized(LEGACY_MENU_ACTIONS[0]!);
+    const baseArchiveAction = localized(LEGACY_MENU_ACTIONS[0]!);
+    const archiveAction: MenuAction = props.archiveEverywhere
+      ? {
+          ...baseArchiveAction,
+          title: gt({ context: "verb, thread action" })`Archive everywhere`,
+        }
+      : baseArchiveAction;
     const shared = {
-      secondary: groupsUnderMore ? [...secondaryMetaItems, ...groupMenuItems] : secondaryMetaItems,
+      secondary: [
+        ...secondaryMetaItems,
+        ...(groupsUnderMore ? groupMenuItems : []),
+        ...(showInWorkspaceMenuItem ? [showInWorkspaceMenuItem] : []),
+      ],
       handOff: handOffActions,
     };
     const trailingWithArchive = [...copyActions, ...autoSettleMenuItems, archiveAction];
@@ -2270,7 +2330,10 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     canMoveWorkspace,
     canTurnIntoProject,
     groupMenuItems,
+    onSetThreadWorkspaceVisibility,
     onStartMultiSelect,
+    props.archiveEverywhere,
+    workspaceEntries,
     thread.runtime,
     canUnsettle,
     pinMenuItems,
@@ -2338,6 +2401,14 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       }
       if (nativeEvent.event === "hide-from-view") onToggleHideFromView?.(thread, true);
       if (nativeEvent.event === "unhide-from-view") onToggleHideFromView?.(thread, false);
+      const targetWorkspaceId = parseShowInWorkspaceMenuEvent(nativeEvent.event);
+      if (targetWorkspaceId !== null) {
+        const entry = workspaceEntries?.find((candidate) => candidate.id === targetWorkspaceId);
+        if (entry && !entry.disabled) {
+          onSetThreadWorkspaceVisibility?.(thread, entry.id, !entry.visible);
+        }
+        return;
+      }
       if (nativeEvent.event === "mark-unread") {
         void markThreadUnread({
           environmentId: thread.environmentId,
@@ -2410,8 +2481,10 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       gt,
       m,
       onNewThreadOnBranch,
+      onSetThreadWorkspaceVisibility,
       onStartMultiSelect,
       onToggleHideFromView,
+      workspaceEntries,
       thread,
       navigation,
       handleArchive,
@@ -2436,9 +2509,13 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   const defaultAction = useMemo(() => {
     if (swipeActions.primary === "archive") {
       return {
-        accessibilityLabel: gt`Archive ${{ title: thread.title }}`,
+        accessibilityLabel: props.archiveEverywhere
+          ? gt`Archive ${{ title: thread.title }} everywhere`
+          : gt`Archive ${{ title: thread.title }}`,
         icon: "archivebox" as const,
-        label: gt({ context: "verb, thread action" })`Archive`,
+        label: props.archiveEverywhere
+          ? gt({ context: "verb, thread action" })`Archive everywhere`
+          : gt({ context: "verb, thread action" })`Archive`,
         onPress: handleArchive,
       };
     }
@@ -2469,6 +2546,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     handleSettle,
     handleUnsettle,
     handleUnsnooze,
+    props.archiveEverywhere,
     swipeActions.primary,
     thread.title,
   ]);
@@ -2623,6 +2701,28 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
               : null),
       }}
     />
+  ) : props.sentFromLabel ? (
+    <View className="flex-row items-center gap-1">
+      <SymbolView
+        name="arrow.right.circle"
+        size={STATUS_ICON_SIZE}
+        tintColorClassName={
+          selected ? selectedThreadRowColors.iconTintClassName : "accent-adaptive-sky-600-400"
+        }
+        type="monochrome"
+        weight="semibold"
+      />
+      <Text
+        testID="mobile-thread-sent-from-indicator"
+        className={cn(
+          "text-xs font-t3-bold",
+          selected ? selectedThreadRowColors.foregroundClassName : "text-adaptive-sky-600-400",
+        )}
+        numberOfLines={1}
+      >
+        {props.sentFromLabel}
+      </Text>
+    </View>
   ) : undefined;
   const replacesProjectIcon =
     selectionMode &&
@@ -3030,6 +3130,32 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
                 )}
               >
                 {snoozeWakeLabelText}
+              </Text>
+            </View>
+          ) : props.sentFromLabel ? (
+            <View className="flex-row items-center gap-1">
+              <SymbolView
+                name="arrow.right.circle"
+                size={STATUS_ICON_SIZE}
+                tintColorClassName={
+                  selected
+                    ? selectedThreadRowColors.iconTintClassName
+                    : "accent-adaptive-sky-600-400"
+                }
+                type="monochrome"
+                weight="semibold"
+              />
+              <Text
+                testID="mobile-thread-sent-from-indicator"
+                className={cn(
+                  "text-xs font-t3-bold",
+                  selected
+                    ? selectedThreadRowColors.foregroundClassName
+                    : "text-adaptive-sky-600-400",
+                )}
+                numberOfLines={1}
+              >
+                {props.sentFromLabel}
               </Text>
             </View>
           ) : (

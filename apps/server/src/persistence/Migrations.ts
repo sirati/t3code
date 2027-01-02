@@ -551,6 +551,23 @@ const migrationEntries = [
   [191, "SubagentThreadIndex", () => import("./Migrations/191_SubagentThreadIndex.ts")],
   [192, "RunInstanceExecutionOrder", () => import("./Migrations/192_RunInstanceExecutionOrder.ts")],
   [193, "FewerTurnItemIndexes", () => import("./Migrations/193_FewerTurnItemIndexes.ts")],
+  [194, "ThreadWorkspaceState", () => import("./Migrations/194_ThreadWorkspaceState.ts")],
+  [
+    195,
+    "AuthSessionWorkspaceProfile",
+    () => import("./Migrations/195_AuthSessionWorkspaceProfile.ts"),
+  ],
+  [196, "ThreadWorkspaceSentFrom", () => import("./Migrations/196_ThreadWorkspaceSentFrom.ts")],
+  [
+    197,
+    "PruneSubthreadWorkspaceStates",
+    () => import("./Migrations/197_PruneSubthreadWorkspaceStates.ts"),
+  ],
+  [
+    198,
+    "ReconcileWorkspaceStateWithGlobalThreads",
+    () => import("./Migrations/198_ReconcileWorkspaceStateWithGlobalThreads.ts"),
+  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

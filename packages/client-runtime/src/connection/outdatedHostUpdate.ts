@@ -213,7 +213,9 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
       prepared.httpBaseUrl,
       ...connectionRoutes(entry).flatMap((route) => routeHttpBaseUrl(route) ?? []),
     ].filter((url, index, all) => all.indexOf(url) === index);
-    const resumed = yield* Effect.firstSuccessOf(
+    // Poll each candidate URL in its own concurrent retry loop so a blackholed/hanging TCP route
+    // URL never stalls rapid polling on the active QUIC loopback endpoint during host restart.
+    const resumed = yield* Effect.raceAll(
       pollUrls.map((httpBaseUrl) =>
         fetchRemoteEnvironmentDescriptor({ httpBaseUrl }).pipe(
           Effect.filterOrFail(
@@ -221,17 +223,17 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
               descriptor.environmentId === environmentId && isCompatibleDescriptor(descriptor),
             () => "not-ready" as const,
           ),
+          Effect.retry(
+            Schedule.spaced(Duration.seconds(1)).pipe(
+              Schedule.upTo({ duration: OUTDATED_HOST_RESTART_TIMEOUT }),
+            ),
+          ),
         ),
       ),
     ).pipe(
       Effect.provideService(HttpClient.HttpClient, httpClient),
-      Effect.option,
-      Effect.repeat({
-        schedule: Schedule.spaced(Duration.seconds(1)),
-        until: (current) => Option.exists(current, isCompatibleDescriptor),
-      }),
       Effect.timeoutOption(OUTDATED_HOST_RESTART_TIMEOUT),
-      Effect.map(Option.flatten),
+      Effect.orElseSucceed(Option.none),
     );
     if (Option.isNone(resumed)) {
       return yield* new OutdatedHostUpdateError({

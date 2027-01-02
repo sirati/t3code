@@ -714,6 +714,15 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("beta database size disk storage cleanup retention tool output reasoning")],
   },
   {
+    id: "quic-flaky-transport",
+    title: msg("QUIC flaky-link transport"),
+    to: "/settings/labs",
+    desktopOnly: true,
+    searchTerms: [
+      msg("beta quic udp bbr packet duplication redundancy flaky wifi hotspot 0-rtt migration"),
+    ],
+  },
+  {
     id: "voice-transcription-destination",
     title: msg("Transcribe with"),
     to: "/settings/voice",

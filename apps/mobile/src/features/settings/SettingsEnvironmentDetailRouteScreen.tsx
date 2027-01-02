@@ -44,6 +44,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { useConnectionDiagnosis } from "../connection/ConnectionDiagnosisDetails";
+import { MobileQuicConnectivitySection } from "../connection/MobileQuicConnectivitySection";
 import { useReasonAlert } from "./components/ProblemRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
@@ -327,6 +328,7 @@ function Environment({ presentation }: { readonly presentation: EnvironmentPrese
           }
           onAdd={() => navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })}
         />
+        <MobileQuicConnectivitySection environmentId={environmentId} />
         {connected && (offersLinks || update.version !== null) ? (
           <SettingsSection separated>
             {offersLinks ? (

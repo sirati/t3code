@@ -1,3 +1,4 @@
+import type { QuicTransportCapability } from "@t3tools/contracts/environment";
 import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
 import {
   ConnectionBlockedError,
@@ -19,14 +20,21 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import Constants from "expo-constants";
 import * as Network from "expo-network";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 
 import { authClientMetadata } from "../lib/authClientMetadata";
 import * as Runtime from "../lib/runtime";
+import * as MobilePreferences from "../persistence/mobile-preferences";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { mobileApplicationActiveWakeup } from "./app-state-wakeups";
 import { appState } from "./background-activity";
+import {
+  ensureMobileQuicTunnel,
+  isMobileQuicAvailable,
+  migrateMobileQuicTunnels,
+} from "../native/quicTunnel";
+import { createMobileQuicTunnelGateway } from "./quicGateway";
 import * as EnvironmentOwnedDataCleanup from "./environment-owned-data-cleanup";
 import { createMobileNetworkState } from "./network-state";
 import * as ConnectionStorage from "./storage";
@@ -55,6 +63,7 @@ const layerWakeups = Wakeups.layer({
                 return;
               }
               if (state === "active") {
+                migrateMobileQuicTunnels();
                 const wakeup = mobileApplicationActiveWakeup(backgroundedAtMs, Date.now());
                 if (wakeup !== null) Queue.offerUnsafe(queue, wakeup);
                 backgroundedAtMs = null;
@@ -65,7 +74,7 @@ const layerWakeups = Wakeups.layer({
         ).pipe(Effect.asVoid),
       ),
       managedRelayCredentialWakeups(appAtomRegistry),
-      networkPathChanges,
+      networkPathChanges.pipe(Stream.tap(() => Effect.sync(migrateMobileQuicTunnels))),
     ],
     { concurrency: "unbounded" },
   ),
@@ -74,6 +83,7 @@ const layerWakeups = Wakeups.layer({
 const layerCapabilities = Layer.effectContext(
   Effect.gen(function* () {
     const storage = yield* MobileStorage.MobileStorage;
+    const preferencesStore = yield* MobilePreferences.MobilePreferencesStore;
     // Ahead of the first connect, whose socket carries its token in headers only if this is there.
     yield* storage.loadOrCreateAnalyticsDeviceId.pipe(Effect.ignore, Effect.forkScoped);
     return Context.make(
@@ -173,6 +183,21 @@ const layerCapabilities = Layer.effectContext(
           disconnect: Effect.fn("ClientCapabilities.SshEnvironmentGateway.disconnect")(
             () => Effect.void,
           ),
+        }),
+      ),
+      Context.add(
+        ClientCapabilities.QuicTunnelGateway,
+        createMobileQuicTunnelGateway({
+          loadPins: storage.loadQuicCertificatePins.pipe(
+            Effect.orElseSucceed(() => ({}) as Readonly<Record<string, QuicTransportCapability>>),
+          ),
+          savePins: (pins) => storage.saveQuicCertificatePins(pins).pipe(Effect.ignore),
+          loadPreferences: preferencesStore.load.pipe(
+            Effect.orElseSucceed(() => ({}) as MobilePreferences.Preferences),
+          ),
+          isAvailable: isMobileQuicAvailable,
+          ensureTunnel: ensureMobileQuicTunnel,
+          platformOs: Platform.OS,
         }),
       ),
     );

@@ -42,6 +42,8 @@ import * as RpcSession from "../rpc/session.ts";
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+import * as ClientCapabilities from "../platform/capabilities.ts";
+import { checkRouteWithQuic, isLoopbackHttpBaseUrl } from "./quicRoutePolicy.ts";
 
 export type ConnectionDriverProgress =
   | {
@@ -446,6 +448,7 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const connectivity = yield* Connectivity.Connectivity;
   const { appState, changes: wakeups } = yield* ConnectionWakeups.ConnectionWakeups;
+  const quicGateway = yield* ClientCapabilities.QuicTunnelGateway;
 
   // One subscription for as long as the driver lives: a new one first has to learn which network
   // the device is on, and misses a change until then.
@@ -495,16 +498,12 @@ export const make = Effect.gen(function* () {
     }
   >;
 
-  // The descriptor is public, so this sends no credential to whatever
-  // answers at a saved LAN address on a different network.
-  const checkDescriptor = Effect.fnUntraced(function* (
+  const fetchRouteDescriptor = (
     httpBaseUrl: string,
-    environmentId: string,
-    keepsItsHost: boolean,
     checks?: AttemptChecks,
-  ) {
-    const network = networkChange;
-    return yield* fetchRemoteEnvironmentDescriptor({
+    network: Deferred.Deferred<void> = networkChange,
+  ) =>
+    fetchRemoteEnvironmentDescriptor({
       httpBaseUrl,
       timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
       // Probe timeout is 2.5s while hedging waits 2s; a second request would only run for 500ms.
@@ -522,6 +521,21 @@ export const make = Effect.gen(function* () {
           });
         }),
       ),
+      // A cached descriptor would answer for a host that cannot be reached.
+      Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+
+  // The descriptor is public, so this sends no credential to whatever
+  // answers at a saved LAN address on a different network.
+  const checkDescriptor = Effect.fnUntraced(function* (
+    httpBaseUrl: string,
+    environmentId: string,
+    keepsItsHost: boolean,
+    checks?: AttemptChecks,
+  ) {
+    const network = networkChange;
+    return yield* fetchRouteDescriptor(httpBaseUrl, checks, network).pipe(
       // The connect this check leads to skips its own read. Every answer, even a
       // failure, replaces what an older check remembered.
       Effect.tap((descriptor) =>
@@ -532,9 +546,6 @@ export const make = Effect.gen(function* () {
           ? "answered"
           : "silent",
       ),
-      // A cached descriptor would answer for a host that cannot be reached.
-      Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
     );
   });
 
@@ -561,30 +572,45 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const checkRoute = (
+  const checkRoute = Effect.fn("ConnectionDriver.checkRoute")(function* (
     entry: ConnectionCatalogEntry,
     route: ConnectionRoute,
     checks: AttemptChecks,
-  ) => {
+  ) {
+    yield* Effect.annotateCurrentSpan({ "connection.target.kind": route.target._tag });
     const httpBaseUrl = routeHttpBaseUrl(route);
-    if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
-    return checkDescriptor(
+    if (httpBaseUrl === null) return "unchecked" as const;
+    const keepsItsHost = routeKeepsItsHost(route);
+    const environmentId = entry.target.environmentId;
+    const resolvePinned = quicGateway.resolvePinned;
+
+    if (
+      route.target._tag !== "BearerConnectionTarget" ||
+      resolvePinned === undefined ||
+      Option.isNone(route.profile) ||
+      route.profile.value._tag !== "BearerConnectionProfile"
+    ) {
+      return yield* checkDescriptor(httpBaseUrl, environmentId, keepsItsHost, checks);
+    }
+
+    const network = networkChange;
+    return yield* checkRouteWithQuic({
       httpBaseUrl,
-      entry.target.environmentId,
-      routeKeepsItsHost(route),
-      checks,
-    ).pipe(
-      Effect.withSpan("ConnectionDriver.checkRoute", {
-        attributes: { "connection.target.kind": route.target._tag },
-      }),
-    );
-  };
+      wsBaseUrl: route.profile.value.wsBaseUrl,
+      environmentId,
+      keepsItsHost,
+      resolvePinned,
+      fetchRouteDescriptor: (url) => fetchRouteDescriptor(url, checks, network),
+      checkDescriptor: (url, envId, keeps) => checkDescriptor(url, envId, keeps, checks),
+      remote,
+    });
+  });
 
   const checkHost = (prepared: PreparedConnection) =>
     checkDescriptor(
       prepared.httpBaseUrl,
       prepared.environmentId,
-      prepared.httpBaseUrl.startsWith("https:"),
+      prepared.httpBaseUrl.startsWith("https:") || isLoopbackHttpBaseUrl(prepared.httpBaseUrl),
     ).pipe(
       Effect.withSpan("ConnectionDriver.checkHost", {
         attributes: { "connection.target.kind": prepared.target._tag },

@@ -150,6 +150,8 @@
     "./scheduled-task-model": "./src/scheduledTaskModel.ts",
     "./scheduled-task-worktree": "./src/scheduledTaskWorktree.ts",
     "./connection": "./src/connection/index.ts",
+    "./connection/quic-gateway": "./src/connection/quicGateway.ts",
+    "./connection/quic-telemetry": "./src/connection/quicTelemetry.ts",
     "./authorization": "./src/authorization/index.ts",
     "./connect-device-notices": "./src/connectDeviceNotices.ts",
     "./host-pressure-dismissals": "./src/hostPressureDismissals.ts",

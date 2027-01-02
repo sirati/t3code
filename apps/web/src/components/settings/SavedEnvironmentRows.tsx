@@ -85,6 +85,11 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useUpdateEnvironmentSettings } from "~/hooks/useSettings";
 import { serverEnvironment } from "~/state/server";
 import {
+  EndpointQuicConnectivityPanel,
+  EndpointQuicConnectivityToggle,
+  useEndpointQuicConnectivity,
+} from "./EndpointQuicConnectivity";
+import {
   OutdatedServerUpdateAction,
   ServerUpdateAction,
   ServerUpdateProgress,
@@ -254,7 +259,12 @@ export function SavedBackendListRow({
     environment.serverConfig ??
       (lastDescriptor === undefined ? null : { environment: lastDescriptor }),
   );
-  const routeCount = connectionRoutes(environment.entry).length;
+  const routes = connectionRoutes(environment.entry);
+  const routeCount = routes.length;
+  const quicConnectivity = useEndpointQuicConnectivity({
+    routes,
+    preparedHttpBaseUrl: prepared._tag === "Some" ? prepared.value.httpBaseUrl : null,
+  });
   const lastKnownVersion =
     serverVersion === null ? null : gt`Last known host version ${{ version: serverVersion }}`;
   const subtitleText = [
@@ -342,6 +352,10 @@ export function SavedBackendListRow({
               )}
             />
           </button>
+          <EndpointQuicConnectivityToggle
+            environmentId={environmentId}
+            connectivity={quicConnectivity}
+          />
           <span aria-hidden className="shrink-0">
             ·
           </span>
@@ -398,6 +412,10 @@ export function SavedBackendListRow({
               onAddRoute={() => onAddRoute(environment)}
             />
           )}
+          <EndpointQuicConnectivityPanel
+            environmentId={environmentId}
+            connectivity={quicConnectivity}
+          />
           {permissionsOpen && (
             <div
               id={`remote-permissions-${environmentId}`}

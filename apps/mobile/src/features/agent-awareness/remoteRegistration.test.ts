@@ -280,6 +280,8 @@ const layerPersistenceTest = Layer.merge(
       }),
       loadRecentThreadShortcuts: unexpectedStorage(),
       saveRecentThreadShortcuts: unexpectedStorage,
+      loadQuicCertificatePins: Effect.succeed({}),
+      saveQuicCertificatePins: () => Effect.void,
     }),
   ),
   Layer.succeed(

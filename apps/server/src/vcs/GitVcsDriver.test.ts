@@ -3642,3 +3642,90 @@ it.effect.each(["committed", "unborn"] as const)(
       assert.isTrue(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef: preRewind }));
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
+
+it.effect(
+  "handles checkpoints when .gitmodules exists alongside unconfigured 160000 gitlinks",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.makeVcsDriverShape();
+      const git = (cwd: string, args: ReadonlyArray<string>) =>
+        driver.execute({ operation: "test", cwd, args });
+      const makeRepository = Effect.fn("makeRepository")(function* (prefix: string) {
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix });
+        yield* git(cwd, ["init"]);
+        yield* git(cwd, ["config", "user.email", "test@test.com"]);
+        yield* git(cwd, ["config", "user.name", "Test"]);
+        yield* fileSystem.writeFileString(path.join(cwd, "file.txt"), "original\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "initial"]);
+        return cwd;
+      });
+      const root = yield* makeRepository("t3-gitlink-root-");
+      const populated = path.join(root, "vendor", "populated");
+      yield* fileSystem.makeDirectory(populated, { recursive: true });
+      yield* git(populated, ["init"]);
+      yield* git(populated, ["config", "user.email", "test@test.com"]);
+      yield* git(populated, ["config", "user.name", "Test"]);
+      yield* fileSystem.writeFileString(path.join(populated, "lib.txt"), "v1\n");
+      yield* git(populated, ["add", "."]);
+      yield* git(populated, ["commit", "-m", "lib initial"]);
+      const populatedHead = (yield* git(populated, ["rev-parse", "HEAD"])).stdout.trim();
+
+      // Seed .gitmodules for an unrelated entry plus both a populated and an unpopulated unconfigured gitlink.
+      yield* fileSystem.writeFileString(
+        path.join(root, ".gitmodules"),
+        '[submodule "other"]\n\tpath = other\n\turl = https://example.com/other.git\n',
+      );
+      yield* fileSystem.makeDirectory(path.join(root, "data", "unpopulated"), { recursive: true });
+      yield* git(root, ["add", ".gitmodules"]);
+      yield* git(root, [
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        `160000,${populatedHead},vendor/populated`,
+        "--cacheinfo",
+        `160000,${populatedHead},data/unpopulated`,
+      ]);
+      yield* git(root, ["commit", "-m", "add gitlinks without .gitmodules mapping"]);
+
+      const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/gitlinks-1");
+      const copyRef = CheckpointRef.make("refs/t3/checkpoints/gitlinks-2");
+      yield* fileSystem.writeFileString(path.join(populated, "lib.txt"), "captured\n");
+      yield* driver.checkpoints.captureCheckpoint({ cwd: root, checkpointRef });
+
+      // Unchanged copy must succeed (instead of aborting on `git submodule foreach` exit 128).
+      assert.isTrue(
+        yield* driver.checkpoints.copyCheckpointRefIfUnchanged({
+          cwd: root,
+          fromCheckpointRef: checkpointRef,
+          toCheckpointRef: copyRef,
+        }),
+      );
+      assert.strictEqual(
+        (yield* git(populated, ["rev-parse", copyRef])).stdout,
+        (yield* git(populated, ["rev-parse", checkpointRef])).stdout,
+      );
+
+      // Mutating the populated gitlink restores back to the captured state.
+      yield* fileSystem.writeFileString(path.join(populated, "lib.txt"), "dirty\n");
+      assert.isTrue(
+        yield* driver.checkpoints.restoreCheckpoint({
+          cwd: root,
+          checkpointRef,
+          fallbackToHead: false,
+        }),
+      );
+      assert.strictEqual(
+        yield* fileSystem.readFileString(path.join(populated, "lib.txt")),
+        "captured\n",
+      );
+
+      yield* driver.checkpoints.deleteCheckpointRefs({
+        cwd: root,
+        checkpointRefs: [checkpointRef, copyRef],
+      });
+      assert.strictEqual((yield* git(populated, ["for-each-ref", "refs/t3"])).stdout, "");
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);

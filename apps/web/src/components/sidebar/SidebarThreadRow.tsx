@@ -52,6 +52,7 @@ import {
   GitBranchIcon,
   PinIcon,
   PinOffIcon,
+  SendIcon,
   SquarePenIcon,
   TerminalIcon,
   Undo2Icon,
@@ -341,6 +342,7 @@ function SidebarThreadTooltip({
   projectDisplayName,
   environmentLabel,
   environmentMachine,
+  sentFromLabel,
   providerEntry,
   providerEntryByInstanceId,
   showInstanceBadge,
@@ -356,6 +358,7 @@ function SidebarThreadTooltip({
   projectDisplayName: string | null;
   environmentLabel: string | null;
   environmentMachine: EnvironmentMachineKind;
+  sentFromLabel?: string | null | undefined;
   providerEntry: SidebarProviderEntry | null;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
   showInstanceBadge: boolean;
@@ -428,6 +431,9 @@ function SidebarThreadTooltip({
               {environmentLabel}
             </div>
           </div>
+        ) : null}
+        {sentFromLabel ? (
+          <div className="min-w-0 truncate text-foreground/75">{sentFromLabel}</div>
         ) : null}
         {thread.branch ? (
           <div className="flex min-w-0 items-center gap-2">
@@ -723,12 +729,25 @@ export function SortableThreadRow(
     scopeThreadRef(rowProps.thread.environmentId, rowProps.thread.id),
   );
   // A runtime on the arranged copy but not the run-less live shell is the list's launch overlay.
-  const thread =
+  const baseThread =
     liveThread === null
       ? rowProps.thread
       : rowProps.thread.runtime !== null
         ? asLaunchingThread(liveThread)
         : liveThread;
+  // Preserve workspace-projected status fields from the arranged row over the global live shell.
+  const thread =
+    liveThread === null
+      ? baseThread
+      : {
+          ...baseThread,
+          settledOverride: rowProps.thread.settledOverride,
+          settledAt: rowProps.thread.settledAt,
+          archivedAt: rowProps.thread.archivedAt,
+          pinnedAt: rowProps.thread.pinnedAt,
+          pinOrderKey: rowProps.thread.pinOrderKey,
+          group: rowProps.thread.group,
+        };
   // Keyed by variant so a card/slim switch remounts the row.
   return <SidebarThreadRow key={rowProps.variant} {...rowProps} thread={thread} sortable={bag} />;
 }
@@ -777,6 +796,7 @@ const TOP_STATUS_ICONS = {
   failed: CircleAlertFilledIcon,
   done: CircleCheckFilledIcon,
   woke: AlarmClockFilledIcon,
+  sentFrom: SendIcon,
 } as const;
 
 export function TopStatusIcon(props: {
@@ -980,6 +1000,7 @@ type SidebarThreadRowProps = {
   jumpLabel: string | null;
   environmentLabel: string | null;
   environmentMachine: EnvironmentMachineKind;
+  sentFromLabel?: string | null | undefined;
   project: EnvironmentProject | null;
   /** Projects whose icons the row tries, in order, when its own checkout has none. */
   projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -1256,6 +1277,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       status,
       isUnread,
       isWoke,
+      hasSentFrom: Boolean(props.sentFromLabel),
       isActive: props.isActive,
       isSelected,
     });
@@ -1290,6 +1312,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       projectDisplayName={props.projectDisplayName}
       environmentLabel={props.environmentLabel}
       environmentMachine={props.environmentMachine}
+      sentFromLabel={props.sentFromLabel}
       providerEntry={providerEntry}
       providerEntryByInstanceId={props.providerEntryByInstanceId}
       showInstanceBadge={showInstanceBadge}
@@ -1519,7 +1542,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
     statusLabel:
-      [pendingSync ? gt`Pending` : topStatus?.label, captainLine?.text]
+      [pendingSync ? gt`Pending` : (topStatus?.label ?? props.sentFromLabel), captainLine?.text]
         .filter(Boolean)
         .join(", ") || null,
     projectDisplayName: props.projectDisplayName,
@@ -1578,6 +1601,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   ? "text-secondary-label"
                   : props.isActive ||
                       isWoke ||
+                      Boolean(props.sentFromLabel) ||
                       status === "input" ||
                       status === "action" ||
                       status === "request"
@@ -1837,6 +1861,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       thread={thread}
       workingSince={workingSince}
     />
+  ) : props.sentFromLabel ? (
+    <span
+      data-testid="sidebar-thread-sent-from-badge"
+      className="inline-flex min-w-0 items-center gap-1 font-medium text-xs text-info-foreground"
+    >
+      <TopStatusIcon icon="sentFrom" />
+      <span className="truncate">{props.sentFromLabel}</span>
+    </span>
   ) : null;
   const itemNode = (token: SidebarRowToken): ReactNode => {
     switch (token.id) {
@@ -2269,6 +2301,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <TopStatusIcon icon={topStatus.icon} />
                       {outline ? null : topStatus.label}
                     </span>
+                  ) : props.sentFromLabel ? (
+                    <span
+                      data-testid="sidebar-thread-sent-from-badge"
+                      className="inline-flex min-w-0 items-center gap-1 font-medium text-xs text-info-foreground"
+                    >
+                      <TopStatusIcon icon="sentFrom" />
+                      {outline ? null : <span className="truncate">{props.sentFromLabel}</span>}
+                    </span>
                   ) : outline ? null : (
                     <span className="text-xs">
                       <RelativeTimeLabel
@@ -2587,6 +2627,7 @@ const scrollHighlightedResultIntoView = (node: HTMLLIElement | null) => {
 
 export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
   isSettled: boolean;
+  sentFromLabel?: string | null | undefined;
   thread: SidebarThreadSummary;
   project: EnvironmentProject | null;
   projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -2703,6 +2744,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
             projectDisplayName={props.projectDisplayName}
             environmentLabel={props.environmentLabel}
             environmentMachine={props.environmentMachine}
+            sentFromLabel={props.sentFromLabel}
             providerEntry={providerEntry}
             providerEntryByInstanceId={props.providerEntryByInstanceId}
             showInstanceBadge={showInstanceBadge}
@@ -2798,6 +2840,14 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
                 settled={props.isSettled}
               />
             </span>
+            {props.sentFromLabel ? (
+              <span
+                data-testid="sidebar-search-sent-from-badge"
+                className="shrink-0 rounded-full border border-border/70 bg-muted/60 px-1.5 py-0.5 text-2xs font-medium leading-none text-muted-foreground"
+              >
+                {props.sentFromLabel}
+              </span>
+            ) : null}
             <span className="min-w-8 shrink-0 text-right text-xs text-muted-foreground/55 tabular-nums">
               <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
             </span>

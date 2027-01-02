@@ -33,6 +33,7 @@ export type ThreadListStatusInput = Pick<
 
 export type ThreadUnseenCompletionInput = Pick<EnvironmentThreadShell, "latestRun"> & {
   readonly lastVisitedAt?: string | null | undefined;
+  readonly settledOverride?: EnvironmentThreadShell["settledOverride"] | undefined;
   readonly source?:
     | Pick<EnvironmentThreadShell["source"], "latestRunQuiet" | "lastResultAt">
     | undefined;
@@ -43,6 +44,7 @@ export type ThreadListRowStatusInput = ThreadListStatusInput &
   Parameters<typeof hasUnseenPermissionDenial>[0];
 
 export function hasUnseenCompletion(thread: ThreadUnseenCompletionInput): boolean {
+  if (thread.settledOverride === "settled") return false;
   // A scheduled check that said nothing has no result to mark Done, but the one before it may.
   const completedAtMs =
     thread.source?.latestRunQuiet === true
@@ -128,6 +130,7 @@ export function shouldRecedeThreadListRow(input: {
   readonly status: ThreadListStatus;
   readonly isUnread: boolean;
   readonly isWoke: boolean;
+  readonly hasSentFrom?: boolean | undefined;
   readonly isActive: boolean;
   readonly isSelected: boolean;
 }): boolean {
@@ -144,7 +147,7 @@ export function shouldRecedeThreadListRow(input: {
     return true;
   }
   if (input.status === "ready" || input.status === "approval") {
-    return !input.isUnread && !input.isWoke;
+    return !input.isUnread && !input.isWoke && !input.hasSentFrom;
   }
   return false;
 }

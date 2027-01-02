@@ -14,6 +14,7 @@ const SECTIONS = [
   {
     title: "Interface",
     rows: [
+      { id: "SettingsWorkspaces", label: "Workspaces" },
       { id: "SettingsAppearance", label: "Appearance" },
       { id: "SettingsFollowUp", label: "Chat" },
       { id: "SettingsKeyboard", label: "Keyboard" },
@@ -63,6 +64,14 @@ describe("filterSettingsSections", () => {
     { query: "automatic updates", expected: [["Server settings", ["Provider accounts"]]] },
     { query: "status checks", expected: [["Server settings", ["Provider accounts"]]] },
     { query: "compact idle threads", expected: [["Server settings", ["Provider accounts"]]] },
+    {
+      query: "workspaces",
+      expected: [
+        ["Interface", ["Workspaces"]],
+        ["Preferences", ["General"]],
+      ],
+    },
+    { query: "switch workspace", expected: [["Interface", ["Workspaces"]]] },
     {
       query: "server settings",
       expected: [["Server settings", ["Provider accounts", "Source control & issues"]]],

@@ -162,6 +162,7 @@ export function withCreationProvenance(
         linkOrigin: _linkOrigin,
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,
+        spawnedBy: _spawnedBy,
         initialMessage: _initialMessage,
         reviewPullRequest: _reviewPullRequest,
         workflowRun: _workflowRun,
@@ -725,6 +726,7 @@ export interface ThreadManagementServiceShape {
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly cancelDelegatedTask: Orchestrator.OrchestratorV2["Service"]["cancelDelegatedTask"];
+  readonly reparentDelegatedTask: Orchestrator.OrchestratorV2["Service"]["reparentDelegatedTask"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
   readonly delegatedWaitState: Orchestrator.OrchestratorV2["Service"]["delegatedWaitState"];
   readonly recoveredQuestionPending: Orchestrator.OrchestratorV2["Service"]["recoveredQuestionPending"];
@@ -2950,11 +2952,13 @@ const make = Effect.gen(function* () {
     walk: {
       readonly failures: Array<StopDelegatedTasksError>;
       readonly finishedRemoteTasks: Array<StopDelegatedTasksInput & { readonly taskId: NodeId }>;
+      readonly visited: Set<ThreadId>;
     },
   ) => Effect.Effect<void, StopDelegatedTasksError> = Effect.fn(
     "ThreadManagementService.stopRunningDelegatedTasks",
   )(function* (input, walk) {
-    const { failures } = walk;
+    const { failures, visited } = walk;
+    visited.add(input.threadId);
     const requestedAt = input.requestedAt ?? DateTime.formatIso(yield* DateTime.now);
     const { subagents, thread } = yield* orchestrator.getThreadRecords(input.threadId, [
       "subagents",
@@ -2982,6 +2986,8 @@ const make = Effect.gen(function* () {
     // Those that work for it now. Its records also name threads the user took back, and none that
     // was idle when a captain took it over.
     for (const threadId of yield* orchestrator.listAppOwnedChildThreadIds(input.threadId)) {
+      if (visited.has(threadId)) continue;
+      visited.add(threadId);
       if (idleChildThreadIds.has(threadId) && !activeChildThreadIds.has(threadId)) continue;
       yield* Effect.gen(function* () {
         const { thread } = yield* orchestrator.getThreadRecords(threadId, []);
@@ -3091,6 +3097,7 @@ const make = Effect.gen(function* () {
     const walk: Parameters<typeof stopRunningDelegatedTasks>[1] = {
       failures: [],
       finishedRemoteTasks: [],
+      visited: new Set<ThreadId>(),
     };
     yield* stopRunningDelegatedTasks(input, walk);
     // A coordinator can have thousands of these, enough to use up the time a Stop has, so they
@@ -3250,6 +3257,7 @@ const make = Effect.gen(function* () {
     getThreadEventSequence: orchestrator.getThreadEventSequence,
     recoverDelegatedTask: orchestrator.recoverDelegatedTask,
     cancelDelegatedTask: orchestrator.cancelDelegatedTask,
+    reparentDelegatedTask: orchestrator.reparentDelegatedTask,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
     delegatedWaitState: orchestrator.delegatedWaitState,
     recoveredQuestionPending: orchestrator.recoveredQuestionPending,

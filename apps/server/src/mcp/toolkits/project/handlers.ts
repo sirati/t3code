@@ -633,6 +633,18 @@ const launchesThread = McpToolAccess.startsThreads(
       // Only the link's own session names a parent or a workflow run there. An agent in a thread
       // a link started inherits `linkOrigin`, but no parent or run would own what it claimed.
       const fromLink = scope.client?.linked === true;
+      const spawnedBy =
+        fromLink && (input.delegatedFrom !== undefined || input.workflowRun !== undefined)
+          ? undefined
+          : caller !== undefined
+            ? { threadId: caller.id, title: caller.title }
+            : scope.client?.senderThread !== undefined
+              ? {
+                  threadId: scope.client.senderThread.threadId,
+                  environmentId: scope.client.senderThread.environmentId,
+                  title: scope.client.senderThread.title,
+                }
+              : undefined;
       const launch = ThreadMessageIntake.launchThread({
         commandId,
         threadId,
@@ -665,11 +677,13 @@ const launchesThread = McpToolAccess.startsThreads(
             }),
         createdBy: "agent",
         creationSource: "mcp",
+        ...(caller === undefined ? {} : { callerThreadId: caller.id }),
         ...(linkOrigin === undefined ? {} : { linkOrigin }),
         ...(fromLink && input.delegatedFrom !== undefined
           ? { delegatedFrom: input.delegatedFrom }
           : {}),
         ...(launchedFrom === undefined ? {} : { launchedFrom }),
+        ...(spawnedBy === undefined ? {} : { spawnedBy }),
         ...(fromLink && input.workflowRun !== undefined ? { workflowRun: input.workflowRun } : {}),
       });
       const result = yield* (

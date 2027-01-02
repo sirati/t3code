@@ -30,7 +30,11 @@ export type ThreadActionMenuId =
   | "rename"
   | "regenerate-title"
   | "mark-unread"
+  | "hide-from-view"
+  | "unhide-from-view"
   | "organize"
+  | "show-in-workspace"
+  | `workspace:${string}`
   | "hand-off"
   | "share-guest"
   | "move-workspace"
@@ -110,6 +114,13 @@ export function buildDraftActionMenuItems(
   ];
 }
 
+export interface ThreadActionMenuWorkspaceEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly visible: boolean;
+  readonly disabled?: boolean;
+}
+
 export interface ThreadActionMenuState {
   readonly canOperate: boolean;
   /** Settle, snooze and their undo stay available until the host denies the operate scope. */
@@ -129,9 +140,14 @@ export interface ThreadActionMenuState {
   readonly canLeaveCaptain?: boolean;
   /** The groups this thread can join. */
   readonly groups?: ReadonlyArray<ThreadGroup>;
+  /** Workspaces available on this environment and whether the thread is currently visible in each. */
+  readonly workspaces?: ReadonlyArray<ThreadActionMenuWorkspaceEntry>;
+  /** True when archiving affects other workspaces too (`Archive everywhere`). */
+  readonly archiveEverywhere?: boolean;
   readonly branch: string | null;
   readonly isPinned: boolean;
   readonly isSettled: boolean;
+  readonly isHiddenInView?: boolean;
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
@@ -182,11 +198,14 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
   return ![
     "find",
     "organize",
+    "show-in-workspace",
     "hand-off",
     "popout",
     "new-thread-on-branch",
     "project-settings",
     "mark-unread",
+    "hide-from-view",
+    "unhide-from-view",
     "share-guest",
     "copy",
     "copy-path",
@@ -399,6 +418,33 @@ export function joinMenuGroups<T extends string>(
     );
 }
 
+/** Submenu listing workspaces with checkmarks for where target thread(s) are currently shown. */
+export function buildShowInWorkspaceMenuItem(
+  workspaces: ReadonlyArray<ThreadActionMenuWorkspaceEntry> | undefined,
+  resolve: MessageResolver = mSource,
+  icon?: string,
+  disabled = false,
+): ContextMenuItem<ThreadActionMenuId> | null {
+  if (!workspaces || workspaces.length <= 1) return null;
+  const visibleCount = workspaces.filter((workspace) => workspace.visible).length;
+  return {
+    id: "show-in-workspace",
+    label: resolve(msg("Show in workspace")),
+    ...(icon ? { icon } : {}),
+    ...(disabled ? { disabled: true } : {}),
+    children: workspaces.map((workspace) => {
+      const childDisabled =
+        disabled || (workspace.disabled ?? (workspace.visible && visibleCount <= 1));
+      return {
+        id: `workspace:${workspace.id}` as const,
+        label: workspace.name,
+        checked: workspace.visible,
+        ...(childDisabled ? { disabled: true } : {}),
+      };
+    }),
+  };
+}
+
 /** A submenu, or its only entry shown directly so a single choice needs no extra step. */
 function submenuOrSingle(
   item: ContextMenuItem<ThreadActionMenuId>,
@@ -487,6 +533,13 @@ export function buildSidebarThreadMenuItems(
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")) }]
       : []),
+    ...(state.isHiddenInView !== undefined
+      ? [
+          state.isHiddenInView
+            ? { id: "unhide-from-view" as const, label: resolve(msg("Unhide from view")) }
+            : { id: "hide-from-view" as const, label: resolve(msg("Hide from view")) },
+        ]
+      : []),
   ];
   const organize: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.grouped !== undefined
@@ -519,6 +572,7 @@ export function buildSidebarThreadMenuItems(
         ]
       : []),
   ];
+  const showInWorkspaceMenuItem = buildShowInWorkspaceMenuItem(state.workspaces, resolve);
   const handOff: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.canContinueElsewhere
       ? [
@@ -561,6 +615,7 @@ export function buildSidebarThreadMenuItems(
         organize,
       ),
       ...captainMenuItems(state, resolve).map(({ icon: _icon, ...item }) => item),
+      ...(showInWorkspaceMenuItem ? [showInWorkspaceMenuItem] : []),
     ],
     [
       ...(state.branch ? [newThreadOnBranchItem(state.branch, resolve)] : []),
@@ -591,7 +646,9 @@ export function buildSidebarThreadMenuItems(
     [
       {
         id: "archive",
-        label: resolve(msg({ context: "verb, archive the thread" })`Archive`),
+        label: state.archiveEverywhere
+          ? resolve(msg("Archive everywhere"))
+          : resolve(msg({ context: "verb, archive the thread" })`Archive`),
         disabled: state.isRunning,
       },
       {
@@ -676,6 +733,10 @@ export function buildThreadActionMenuItems(
       ? buildGroupMenuItems({ grouped: state.grouped, groups: state.groups ?? [] }, resolve)
       : []),
     ...captainMenuItems(state, resolve),
+    ...(() => {
+      const item = buildShowInWorkspaceMenuItem(state.workspaces, resolve, "folder-tree");
+      return item ? [item] : [];
+    })(),
     {
       id: "rename",
       label: resolve(msg("Rename thread")),
@@ -768,7 +829,9 @@ export function buildThreadActionMenuItems(
     { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },
     {
       id: "archive",
-      label: resolve(msg("Archive thread")),
+      label: state.archiveEverywhere
+        ? resolve(msg("Archive everywhere"))
+        : resolve(msg("Archive thread")),
       icon: "archive",
       disabled: state.isRunning,
       separatorBefore: true,

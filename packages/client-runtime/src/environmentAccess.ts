@@ -23,6 +23,7 @@ import {
 import type { AuthSessionId, EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
 import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
 import { isLocalLoopbackHost, isWildcardHost } from "@t3tools/shared/hostClassification";
 import { setPairingTokenOnUrl } from "@t3tools/shared/remote";
@@ -68,6 +69,8 @@ export interface AccessClientSession {
   readonly current: boolean;
   /** See `AuthClientSession`. */
   readonly proofKeyThumbprint?: string;
+  /** Optional assigned workspace profile; null or absent uses the environment's default workspace. */
+  readonly workspaceProfileId?: T3WorkspaceProfileId | null;
 }
 
 /** Newest first. */

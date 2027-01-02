@@ -38,6 +38,11 @@ import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
 import { matrixState, matrixStateLabel } from "@t3tools/client-runtime/environment-matrix";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import {
+  normalizeWorkspaceProfiles,
+  type T3WorkspaceProfile,
+} from "@t3tools/contracts/workspaceProfiles";
 import { T, useGT, useMessages } from "gt-react";
 import {
   BotIcon,
@@ -86,7 +91,11 @@ import {
 import { formatAccessTimestamp } from "./ConnectionsSettings.logic";
 import { openUseInAnotherApp } from "../mcp/useInAnotherAppDialogStore";
 import { stackedThreadToast, toastManager } from "../ui/toast";
-import { AccessScopeSummary, PairingLinkListRow } from "./AuthorizedClientsSettings";
+import {
+  AccessScopeSummary,
+  DeviceWorkspaceSelect,
+  PairingLinkListRow,
+} from "./AuthorizedClientsSettings";
 import { useBroadcastModeEnabled } from "../../hooks/useBroadcastMode";
 import { accessEnvironmentsAtom, refreshAccess } from "./accessEnvironments";
 import { SettingsGroup } from "./SettingsGroup";
@@ -572,6 +581,60 @@ function ClientDetails(props: {
   const m = useMessages();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const broadcasting = useBroadcastModeEnabled();
+  const { environments: known } = useEnvironments();
+  const [updatingWorkspaceKey, setUpdatingWorkspaceKey] = useState<string | null>(null);
+  const handleSetPlaceWorkspace = async (
+    place: AccessPlace,
+    workspaceProfileId: T3WorkspaceProfileId | null,
+  ) => {
+    const { environment, approved, sessions } = place;
+    const primarySession = sessions[0];
+    if (approved === null && primarySession === undefined) return;
+    if (!readEnvironmentScope(environment.environmentId, AuthAccessWriteScope)) return;
+    const key =
+      approved?.proofKeyThumbprint ?? primarySession?.sessionId ?? environment.environmentId;
+    setUpdatingWorkspaceKey(key);
+    const result =
+      approved !== null
+        ? await runAtomCommand(
+            appAtomRegistry,
+            authEnvironment.setConnectDeviceWorkspace,
+            {
+              environmentId: environment.environmentId,
+              input: {
+                proofKeyThumbprint: approved.proofKeyThumbprint,
+                workspaceProfileId,
+              },
+            },
+            { reportFailure: false },
+          )
+        : await runAtomCommand(
+            appAtomRegistry,
+            authEnvironment.setClientSessionWorkspace,
+            {
+              environmentId: environment.environmentId,
+              input: {
+                sessionId: primarySession!.sessionId,
+                workspaceProfileId,
+              },
+            },
+            { reportFailure: false },
+          );
+    setUpdatingWorkspaceKey(null);
+    if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title:
+          approved !== null
+            ? gt`Could not update device workspace`
+            : gt`Could not update client workspace`,
+        description:
+          accessFailureMessage(squashAtomCommandFailure(result), environment.label, m) ??
+          gt`Failed to update client workspace.`,
+      }),
+    );
+  };
   const { environments, deviceKey, nowMs, rows } = props.access;
   const listed = rows.find(({ key }) => key === props.clientKey);
   const [seen, setSeen] = useState(listed);
@@ -660,7 +723,23 @@ function ClientDetails(props: {
       <DialogPanel>
         <SettingsGroup data-broadcast-private>
           {row.places.map((place) => {
-            const { environment, sessions } = place;
+            const { environment, sessions, approved } = place;
+            const envRecord = known.find(
+              (candidate) => candidate.environmentId === environment.environmentId,
+            );
+            const normalizedWorkspaces = normalizeWorkspaceProfiles(
+              envRecord?.serverConfig?.settings.workspaces,
+              envRecord?.serverConfig?.settings.defaultWorkspaceId,
+            );
+            const placeWorkspaceKey =
+              approved?.proofKeyThumbprint ?? sessions[0]?.sessionId ?? environment.environmentId;
+            const placeWorkspaceValue =
+              approved !== null ? approved.workspaceProfileId : sessions[0]?.workspaceProfileId;
+            const canSetWorkspace =
+              !broadcasting &&
+              environment.canWrite &&
+              environment.read === "ready" &&
+              (approved !== null || sessions.length > 0);
             const revoke =
               row.kind === "sessions" || (row.kind === "device" && revocation === null)
                 ? environment.canWrite && environment.read === "ready" && sessions.length > 0
@@ -676,6 +755,22 @@ function ClientDetails(props: {
                 details={accessPlaceDetails(place, row.kind, formatDate, m)}
                 state={accessPlaceLabel(place, nowMs, m)}
                 scopes={[...new Set(sessions.flatMap((session) => session.scopes))]}
+                workspaces={normalizedWorkspaces.workspaces}
+                defaultWorkspaceId={normalizedWorkspaces.defaultWorkspaceId}
+                workspaceValue={placeWorkspaceValue}
+                workspaceTestId={
+                  approved !== null
+                    ? `connect-device-workspace-select-${approved.proofKeyThumbprint}`
+                    : sessions[0] !== undefined
+                      ? `client-session-workspace-select-${sessions[0].sessionId}`
+                      : undefined
+                }
+                canSetWorkspace={canSetWorkspace && updatingWorkspaceKey !== placeWorkspaceKey}
+                onSetWorkspace={
+                  canSetWorkspace
+                    ? (nextWorkspaceId) => void handleSetPlaceWorkspace(place, nextWorkspaceId)
+                    : undefined
+                }
                 onRevoke={broadcasting ? undefined : revoke}
               />
             );
@@ -710,6 +805,12 @@ function PlaceRow(props: {
   readonly details: string;
   readonly state: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly workspaces?: ReadonlyArray<T3WorkspaceProfile>;
+  readonly defaultWorkspaceId?: T3WorkspaceProfileId;
+  readonly workspaceValue?: T3WorkspaceProfileId | null | undefined;
+  readonly workspaceTestId?: string | undefined;
+  readonly canSetWorkspace?: boolean | undefined;
+  readonly onSetWorkspace?: ((workspaceProfileId: T3WorkspaceProfileId | null) => void) | undefined;
   readonly onRevoke: (() => void) | undefined;
 }) {
   const gt = useGT();
@@ -739,6 +840,17 @@ function PlaceRow(props: {
         </p>
       </div>
       <span className="shrink-0 text-xs text-muted-foreground">{props.state}</span>
+      {props.workspaces && props.defaultWorkspaceId && props.onSetWorkspace ? (
+        <DeviceWorkspaceSelect
+          workspaces={props.workspaces}
+          defaultWorkspaceId={props.defaultWorkspaceId}
+          value={props.workspaceValue}
+          disabled={props.canSetWorkspace !== true}
+          ariaLabel={gt`Workspace for ${{ client: environment.label }}`}
+          {...(props.workspaceTestId !== undefined ? { testId: props.workspaceTestId } : {})}
+          onChange={props.onSetWorkspace}
+        />
+      ) : null}
       {props.onRevoke === undefined ? null : (
         <Button
           size="xs"

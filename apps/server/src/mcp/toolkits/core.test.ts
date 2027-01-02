@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   EventId,
   GitRefName,
+  IsoDateTime,
   MessageId,
   NodeId,
   ProjectId,
@@ -28,18 +29,22 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { EVERYTHING_WORKSPACE_PROFILE_ID } from "@t3tools/contracts/workspaceProfileId";
+import type { WorkspaceThreadStateStreamEvent } from "@t3tools/contracts/workspaceProfiles";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { formatAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
-import * as Queue from "effect/Queue";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as McpServer from "effect/ai/McpServer";
@@ -54,16 +59,22 @@ import {
 } from "../../../testkit/PersistenceFixtures.ts";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import {
+  OrchestratorV2,
   OrchestratorCommandRejectedError,
   OrchestratorDispatchError,
   OrchestratorProjectionError,
   OrchestratorProviderSelectionBusyError,
   OrchestratorThreadMovedError,
 } from "../../orchestration-v2/Orchestrator.ts";
+import * as OrchestrationEventStore from "../../persistence/OrchestrationEventStore.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as WorkspaceProfileService from "../../workspaceProfiles/WorkspaceProfileService.ts";
+import * as WorkspaceProfileStore from "../../workspaceProfiles/WorkspaceProfileStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
@@ -139,6 +150,7 @@ const client = McpSchema.McpServerClient.of({
 interface CoreSupportOptions {
   readonly adapterRegistry?: Layer.Layer<ProviderAdapterRegistry.ProviderAdapterRegistryV2>;
   readonly prefix?: string;
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly seedThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly seedEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
   readonly cliproxyPinStore?: CliproxyAccountPinStoreShape;
@@ -187,6 +199,7 @@ const layerCoreSupport = (options: CoreSupportOptions = {}) => {
       : Layer.succeed(CliproxyAccountPinStore, options.cliproxyPinStore);
   const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
     ...(options.adapterRegistry ? { adapterRegistry: options.adapterRegistry } : {}),
+    ...(options.settings ? { settings: options.settings } : {}),
     prefix: options.prefix ?? "t3-mcp-core-",
     name: "mcp-core",
     environmentDescriptor: {
@@ -1698,5 +1711,285 @@ it.effect(
         ),
       ),
     );
+  },
+);
+
+it.effect(
+  "syncs workspace states for t3_thread_organize settle (idle and settleAfterRun), thread.auto-settle, non-WS message wake, and t3_thread_group",
+  () => {
+    const idleThreadId = ThreadId.make("mcp-ws-idle-thread");
+    const runningThreadId = ThreadId.make("mcp-ws-running-thread");
+    const autoSettleThreadId = ThreadId.make("mcp-ws-auto-settle-thread");
+    const activeRunId = RunId.make("run:mcp-ws-active");
+    const t0 = DateTime.makeUnsafe("2026-04-20T10:00:00.000Z");
+
+    const idleShell = {
+      ...McpToolAccessTestkit.liveThreadShell(idleThreadId),
+      status: "idle" as const,
+      activeRunId: null,
+      latestRunId: null,
+      pinnedAt: t0,
+    };
+    const runningShell = {
+      ...McpToolAccessTestkit.liveThreadShell(runningThreadId),
+      status: "running" as const,
+      activeRunId,
+      latestRunId: activeRunId,
+      pinnedAt: t0,
+    };
+    const autoSettleShell = {
+      ...McpToolAccessTestkit.liveThreadShell(autoSettleThreadId),
+      status: "idle" as const,
+      activeRunId: null,
+      latestRunId: null,
+    };
+
+    const layerEnvIdentity = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+      getEnvironmentId: Effect.succeed(environmentId),
+    });
+    const layerBase = layerCoreSupport({
+      settings: { threadGroupsEnabled: true },
+      seedThreads: [idleShell, runningShell, autoSettleShell],
+      adapterRegistry: ProviderAdapterRegistry.layerSingle(
+        McpToolkitSupport.makeScriptedProviderAdapter({
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: ProviderDriverKind.make("codex"),
+          model: "gpt-5",
+          cwd: process.cwd(),
+          capabilities: CodexProviderCapabilities,
+          turns: [],
+        }),
+      ),
+    });
+    const layerWorkspaceProfiles = WorkspaceProfileService.layer.pipe(
+      Layer.provideMerge(WorkspaceProfileStore.layer),
+      Layer.provideMerge(OrchestrationEventStore.layer),
+      Layer.provideMerge(layerEnvIdentity),
+      Layer.provideMerge(layerBase),
+    );
+    const layerFull = McpHttpServer.layerThreadToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provideMerge(layerWorkspaceProfiles),
+    );
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const workspaceProfiles = yield* WorkspaceProfileService.WorkspaceProfileService;
+      const workspaceStore = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+      const settingsService = yield* ServerSettings.ServerSettingsService;
+
+      const work = yield* workspaceProfiles.createWorkspace({
+        name: "Work",
+        includeExistingThreads: false,
+      });
+
+      const seededPin = IsoDateTime.make("2026-04-20T10:00:00.000Z");
+      for (const tid of [idleThreadId, runningThreadId, autoSettleThreadId]) {
+        yield* workspaceStore.upsertMany([
+          {
+            threadId: tid,
+            workspaceId: "default",
+            seenAt: seededPin,
+            lastSentAt: seededPin,
+            sentFromWorkspaceId: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: tid === autoSettleThreadId ? null : seededPin,
+            group: null,
+          },
+          {
+            threadId: tid,
+            workspaceId: work.workspace.id,
+            seenAt: seededPin,
+            lastSentAt: null,
+            sentFromWorkspaceId: "default",
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: tid === autoSettleThreadId ? null : seededPin,
+            group: null,
+          },
+        ]);
+      }
+
+      const idleKey = `${environmentId}:${idleThreadId}`;
+      const runningKey = `${environmentId}:${runningThreadId}`;
+      const currentSettings = yield* settingsService.getSettings;
+      yield* settingsService.updateSettings({
+        threadGroupsEnabled: true,
+        workspaces: currentSettings.workspaces.map((ws) => ({
+          ...ws,
+          defaultViewPinnedThreadKeys: [idleKey, runningKey],
+        })),
+      });
+
+      const rawEvents = yield* workspaceProfiles.subscribeRawEvents;
+      const eventQueue = yield* Queue.unbounded<WorkspaceThreadStateStreamEvent>();
+      yield* rawEvents.pipe(
+        Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
+        Effect.forkScoped,
+      );
+      const awaitUpsertFor = (
+        targetThreadId: ThreadId,
+        predicate: (entries: ReadonlyArray<{ readonly settledAt: string | null }>) => boolean,
+      ) =>
+        Effect.gen(function* () {
+          while (true) {
+            const event = yield* Queue.take(eventQueue);
+            if (
+              event.kind === "upsert" &&
+              event.entries.some((entry) => entry.threadId === targetThreadId) &&
+              predicate(event.entries.filter((entry) => entry.threadId === targetThreadId))
+            ) {
+              return event.entries.filter((entry) => entry.threadId === targetThreadId);
+            }
+          }
+        });
+
+      const callAsClient = (
+        name: "t3_thread_organize" | "t3_thread_group",
+        args: Record<string, unknown>,
+      ) =>
+        server.callTool({ name, arguments: args }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...clientScope("full-access"),
+            threadGroups: true,
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+      const callAsThread = (
+        callerThreadId: ThreadId,
+        name: "t3_thread_organize" | "t3_thread_group",
+        args: Record<string, unknown>,
+      ) =>
+        server.callTool({ name, arguments: args }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...scope,
+            threadGroups: true,
+            thread: {
+              threadId: callerThreadId,
+              providerSessionId: `session:${callerThreadId}`,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+      // 1. Idle thread settle via MCP t3_thread_organize({ action: "settle" }).
+      const idleSettleResult = yield* callAsClient("t3_thread_organize", {
+        threadId: idleThreadId,
+        action: "settle",
+      });
+      expect(idleSettleResult.isError).toBe(false);
+      const idleSettledEntries = yield* awaitUpsertFor(
+        idleThreadId,
+        (entries) => entries.length === 2 && entries.every((entry) => entry.settledAt !== null),
+      );
+      for (const entry of idleSettledEntries) {
+        expect(entry.settledAt).not.toBeNull();
+        expect(entry.pinnedAt).toBeNull();
+        expect(entry.sentFromWorkspaceId).toBeNull();
+      }
+      const afterIdleSettings = yield* settingsService.getSettings;
+      for (const ws of afterIdleSettings.workspaces) {
+        expect(ws.defaultViewPinnedThreadKeys?.includes(idleKey) ?? false).toBe(false);
+      }
+
+      // 2. Active-run thread self-settle via t3_thread_organize({ action: "settle" }) -> settleAfterRun!
+      const runningSettleResult = yield* callAsThread(runningThreadId, "t3_thread_organize", {
+        action: "settle",
+      });
+      expect(runningSettleResult.isError).toBe(false);
+      expect(runningSettleResult.structuredContent).toEqual({ settlesWhenTurnEnds: true });
+
+      // Complete the running turn so settleAfterRun dispatches orchestrator.settleThreadIfUnchanged.
+      const seededActiveRun = (yield* orchestrator.getThreadProjection(runningThreadId)).runs[0]!;
+      const completedAt = DateTime.makeUnsafe("2026-04-20T10:05:00.000Z");
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("evt:mcp-ws-running:run-completed"),
+            type: "run.updated",
+            threadId: runningThreadId,
+            runId: activeRunId,
+            occurredAt: completedAt,
+            payload: { ...seededActiveRun, status: "completed", startedAt: t0, completedAt },
+          },
+        ],
+      });
+      const runningSettledEntries = yield* awaitUpsertFor(
+        runningThreadId,
+        (entries) => entries.length === 2 && entries.every((entry) => entry.settledAt !== null),
+      );
+      for (const entry of runningSettledEntries) {
+        expect(entry.settledAt).not.toBeNull();
+        expect(entry.pinnedAt).toBeNull();
+        expect(entry.sentFromWorkspaceId).toBeNull();
+      }
+      const afterRunningSettings = yield* settingsService.getSettings;
+      for (const ws of afterRunningSettings.workspaces) {
+        expect(ws.defaultViewPinnedThreadKeys?.includes(runningKey) ?? false).toBe(false);
+      }
+
+      // 3. Direct Orchestrator thread.auto-settle syncs workspace rows.
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("cmd:direct-auto-settle"),
+        threadId: autoSettleThreadId,
+        snapshotAt: completedAt,
+      });
+      const autoSettledEntries = yield* awaitUpsertFor(
+        autoSettleThreadId,
+        (entries) => entries.length === 2 && entries.every((entry) => entry.settledAt !== null),
+      );
+      expect(autoSettledEntries).toHaveLength(2);
+
+      // 4. Non-WS message.dispatch waking a settled thread clears settledAt across concrete workspaces.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:non-ws-wake"),
+        threadId: autoSettleThreadId,
+        messageId: MessageId.make("msg:non-ws-wake"),
+        text: "Wake up",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const wokeEntries = yield* awaitUpsertFor(
+        autoSettleThreadId,
+        (entries) => entries.length === 2 && entries.every((entry) => entry.settledAt === null),
+      );
+      expect(wokeEntries).toHaveLength(2);
+
+      // 5. t3_thread_group syncs concrete workspace rows on group & ungroup.
+      const groupResult = yield* callAsClient("t3_thread_group", {
+        threadId: idleThreadId,
+        action: "group",
+        group: { id: "grp-1", name: "Release" },
+      });
+      expect(groupResult.isError).toBe(false);
+      const groupedRows = yield* workspaceStore.listByThreadId(idleThreadId);
+      expect(groupedRows).toHaveLength(2);
+      for (const row of groupedRows) {
+        expect(row.group).toEqual({ id: "grp-1", name: "Release" });
+      }
+      expect(
+        (yield* settingsService.getSettings).workspaces.find(
+          (ws) => ws.id === EVERYTHING_WORKSPACE_PROFILE_ID,
+        )?.defaultViewGroups,
+      ).toBeUndefined();
+
+      const ungroupResult = yield* callAsClient("t3_thread_group", {
+        threadId: idleThreadId,
+        action: "ungroup",
+      });
+      expect(ungroupResult.isError).toBe(false);
+      for (const row of yield* workspaceStore.listByThreadId(idleThreadId)) {
+        expect(row.group).toBeNull();
+      }
+    }).pipe(Effect.provide(layerFull));
   },
 );

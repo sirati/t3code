@@ -5,10 +5,14 @@ import { View } from "react-native";
 import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  isThreadPinnedInView,
+  isViewPinningEnabled,
   threadTitleSnoozes,
   threadTitleActions,
   threadTitleDeadline,
+  usesDefaultViewPins,
 } from "@t3tools/client-runtime/state/thread-list";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -16,6 +20,9 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Dialog from "../../components/ui/Dialog";
 import { serverEnvironment } from "../../state/server";
 import { shellEnvironment } from "../../state/shell";
+import { planMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
+import { resolveExplicitSendSourceWorkspaceId } from "@t3tools/client-runtime/state/workspace-profiles";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import {
   readEnvironmentScope,
   useEnvironmentScope,
@@ -41,6 +48,7 @@ import {
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
 import { useThreadServersMenu } from "./useThreadServersMenu";
+import { buildMobileShowInWorkspaceAppBarItem } from "./thread-workspace-menu";
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
@@ -59,7 +67,7 @@ export function ThreadHeader(props: {
   const gt = useGT();
   const m = useMessages();
   const goBack = useWorkspaceBackNavigation();
-  const { toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
+  const { layout, toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
   const { panes } = useWorkspacePaneState();
   const gitMenu = useThreadGitMenuDefinition(props.gitControls);
   const terminalMenu = threadTerminalMenu(props.gitControls, m);
@@ -75,23 +83,70 @@ export function ThreadHeader(props: {
   const denied = useEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope);
   const thread = !denied && serverConfig ? props.thread : undefined;
   const triage = useThreadListActions();
+  const { activeView: activeThreadView, isMailboxMode, setThreadPinned } = useMobileThreadViews();
+  const runMailboxParkAction = async (
+    target: EnvironmentThreadShell,
+    action: () => Promise<boolean>,
+  ) => {
+    const mailboxAdvance = isMailboxMode
+      ? planMobileMailboxAdvance({
+          environmentId: target.environmentId,
+          threadId: target.id,
+        })
+      : null;
+    const succeeded = await action();
+    if (succeeded && mailboxAdvance !== null) {
+      const openedNext = mailboxAdvance();
+      if (!openedNext && !layout.usesSplitView) {
+        goBack();
+      }
+    }
+  };
+  const { activeWorkspace, getThreadWorkspaceEntries, setThreadVisibility } = useMobileWorkspaces();
+  const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
+  const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
   const [customFor, setCustomFor] = useState<string | null>(null);
   const listNow = useThreadListNow(thread ? [thread] : []);
   const gateNow = useNowAfter(threadTitleDeadline(thread ?? null));
   const now = new Date(Math.max(Date.parse(listNow), gateNow)).toISOString();
-  const menu = thread && threadTitleActions(thread, now);
+  const threadKey = thread ? `${thread.environmentId}:${thread.id}` : null;
+  const isPinnedInView =
+    thread && threadKey !== null
+      ? isThreadPinnedInView(activeThreadView, threadKey, thread.pinnedAt)
+      : false;
+  const menu =
+    thread &&
+    threadTitleActions(thread, now, {
+      isPinned: isPinnedInView,
+      pinningEnabled: activeViewPinningEnabled,
+    });
   const snoozeKey = thread && menu?.snooze ? `${environmentId}:${thread.id}` : null;
   if (customFor !== null && customFor !== snoozeKey) setCustomFor(null);
   const titleMenu: AppBarMenuItem[] = [];
   if (thread && menu && serverConfig) {
     const pin = menu.pin;
-    titleMenu.push({
-      id: pin,
-      ...(pin === "pinThread"
-        ? { title: gt({ context: "verb, thread action" })`Pin`, icon: "pin" }
-        : { title: gt({ context: "verb, thread action" })`Unpin`, icon: "pin.slash" }),
-      onPress: () => void triage[pin](thread),
-    });
+    if (pin !== null) {
+      titleMenu.push({
+        id: pin,
+        ...(pin === "pinThread"
+          ? { title: gt({ context: "verb, thread action" })`Pin`, icon: "pin" }
+          : { title: gt({ context: "verb, thread action" })`Unpin`, icon: "pin.slash" }),
+        onPress: () => {
+          if (!activeViewUsesDefaultPins && threadKey !== null) {
+            if (pin === "pinThread") {
+              if (thread.settledOverride === "settled") {
+                void triage.unsettleThread(thread);
+              } else if (effectiveSnoozed(thread, { now })) {
+                void triage.unsnoozeThread(thread);
+              }
+            }
+            setThreadPinned(activeThreadView.id, threadKey, pin === "pinThread");
+            return;
+          }
+          void triage[pin](thread);
+        },
+      });
+    }
     if (snoozeKey) {
       const date = new Date(now);
       const choices = threadTitleSnoozes(date, serverConfig.settings.snoozePresets, m);
@@ -104,7 +159,8 @@ export function ThreadHeader(props: {
             ...item,
             onPress: () => {
               const until = pick();
-              if (until) void triage.snoozeThread(thread, until);
+              if (until)
+                void runMailboxParkAction(thread, () => triage.snoozeThread(thread, until));
               else
                 Dialog.alert(
                   gt`Could not snooze thread`,
@@ -131,13 +187,48 @@ export function ThreadHeader(props: {
               icon: "arrow.uturn.backward",
             }
           : settle;
-    titleMenu.push({ id, ...action, onPress: () => void triage[id](thread) });
+    titleMenu.push({
+      id,
+      ...action,
+      onPress: () => {
+        if (id === "settleThread") {
+          void runMailboxParkAction(thread, () => triage.settleThread(thread));
+          return;
+        }
+        void triage[id](thread);
+      },
+    });
     if (menu.settleSnoozed) {
       titleMenu.push({
         id: "settleThread",
         ...settle,
-        onPress: () => void triage.settleThread(thread),
+        onPress: () => void runMailboxParkAction(thread, () => triage.settleThread(thread)),
       });
+    }
+    const showInWorkspaceItem = buildMobileShowInWorkspaceAppBarItem(
+      getThreadWorkspaceEntries(thread),
+      (entry) => {
+        const nextVisible = !entry.visible;
+        const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+          activeWorkspaceId: activeWorkspace.id,
+          targetWorkspaceId: entry.id,
+          visible: nextVisible,
+        });
+        void setThreadVisibility({
+          threadRef: { environmentId: thread.environmentId, threadId: thread.id },
+          workspaceId: entry.id,
+          visible: nextVisible,
+          ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
+        }).then((succeeded) => {
+          if (!succeeded) {
+            Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
+          }
+        });
+      },
+      m,
+    );
+    if (showInWorkspaceItem !== null) {
+      titleMenu.push(showInWorkspaceItem);
     }
   }
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
@@ -213,7 +304,9 @@ export function ThreadHeader(props: {
       <View style={{ position: "absolute", top: 0, left: 0, right: 0, height: 1 }}>
         <CustomSnoozeSheet
           onClose={() => setCustomFor(null)}
-          onSnooze={(until) => void triage.snoozeThread(thread, until)}
+          onSnooze={(until) =>
+            void runMailboxParkAction(thread, () => triage.snoozeThread(thread, until))
+          }
         />
       </View>
     </>

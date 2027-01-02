@@ -159,6 +159,17 @@ export const OrchestrationV2DelegatedFrom = Schema.Struct({
 export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.Type;
 
 /**
+ * The agent thread that spawned this top-level thread (via `t3_thread_launch`,
+ * `create_threads`, or promoting a subagent to top-level).
+ */
+export const OrchestrationV2ThreadSpawner = Schema.Struct({
+  threadId: ThreadId,
+  environmentId: Schema.optional(EnvironmentId),
+  title: Schema.optional(Schema.String),
+});
+export type OrchestrationV2ThreadSpawner = typeof OrchestrationV2ThreadSpawner.Type;
+
+/**
  * The thread in a linked environment whose agent sent this message here, and its title
  * then, for a client that cannot reach that environment. `senderThreadId` names only a
  * thread in this environment.
@@ -680,6 +691,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   /** The thread whose agent launched this one as a thread of its own. Not on shells. */
   launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
+  spawnedBy: Schema.optional(OrchestrationV2ThreadSpawner),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
   movedFrom: Schema.optional(OrchestrationV2MovedFrom),
@@ -1370,6 +1382,19 @@ export function isOrchestrationV2WorkActive(
 ): boolean {
   return status === "pending" || status === "running" || status === "waiting";
 }
+
+export const OrchestrationV2SubagentReparented = Schema.Struct({
+  role: Schema.Literals(["source_parent", "target_parent"]),
+  childThreadId: ThreadId,
+  previousParentThreadId: Schema.NullOr(ThreadId),
+  targetParentThreadId: Schema.NullOr(ThreadId),
+  previousTaskIds: Schema.Array(NodeId),
+  newTaskId: Schema.NullOr(NodeId),
+  removedNodeIds: Schema.Array(NodeId),
+  removedTurnItemIds: Schema.Array(TurnItemId),
+  updatedAt: Schema.DateTimeUtc,
+});
+export type OrchestrationV2SubagentReparented = typeof OrchestrationV2SubagentReparented.Type;
 
 export const OrchestrationV2CheckpointScope = Schema.Struct({
   id: CheckpointScopeId,
@@ -2821,6 +2846,11 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("subagent.reparented"),
+    payload: OrchestrationV2SubagentReparented,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
     type: Schema.Literals(["provider-session.attached", "provider-session.updated"]),
     payload: OrchestrationV2ProviderSession,
   }),
@@ -2977,6 +3007,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  spawnedBy: Schema.optional(OrchestrationV2ThreadSpawner),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
   movedFrom: Schema.optional(OrchestrationV2MovedFrom),
@@ -3091,6 +3122,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   historyOrigin: OrchestrationV2ThreadShell.fields.historyOrigin,
   linkOrigin: OrchestrationV2ThreadShell.fields.linkOrigin,
   delegatedFrom: OrchestrationV2ThreadShell.fields.delegatedFrom,
+  spawnedBy: OrchestrationV2ThreadShell.fields.spawnedBy,
   workflowRun: OrchestrationV2ThreadShell.fields.workflowRun,
   handoff: OrchestrationV2ThreadShell.fields.handoff,
   movedFrom: OrchestrationV2ThreadShell.fields.movedFrom,
@@ -3466,6 +3498,15 @@ export const OrchestrationV2SubagentJson = OrchestrationV2Subagent.mapFields((fi
 }));
 export type OrchestrationV2SubagentJson = typeof OrchestrationV2SubagentJson.Type;
 
+export const OrchestrationV2SubagentReparentedJson = OrchestrationV2SubagentReparented.mapFields(
+  (fields) => ({
+    ...fields,
+    updatedAt: Schema.DateTimeUtcFromString,
+  }),
+);
+export type OrchestrationV2SubagentReparentedJson =
+  typeof OrchestrationV2SubagentReparentedJson.Type;
+
 export const OrchestrationV2CheckpointScopeJson = OrchestrationV2CheckpointScope.mapFields(
   (fields) => ({
     ...fields,
@@ -3759,6 +3800,11 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("subagent.reparented"),
+    payload: OrchestrationV2SubagentReparentedJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literals(["provider-session.attached", "provider-session.updated"]),
     payload: OrchestrationV2ProviderSessionJson,
   }),
@@ -3875,6 +3921,8 @@ export const OrchestrationV2Command = Schema.Union([
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a thread another thread's agent launched. */
     launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
+    /** Only the server sets this, for an agent-spawned top-level thread. */
+    spawnedBy: Schema.optional(OrchestrationV2ThreadSpawner),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
     importedNativeThread: Schema.optional(

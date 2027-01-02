@@ -295,6 +295,11 @@ import {
   SAME_RESET_MS,
 } from "./ProjectionStore.ts";
 import {
+  makeReparentDelegatedTask,
+  type OrchestratorReparentDelegatedTaskInput,
+  type OrchestratorReparentDelegatedTaskResult,
+} from "./OrchestratorSubagentReparent.ts";
+import {
   ProviderAdapterRegistryLookupError,
   ProviderAdapterRegistryV2,
 } from "./ProviderAdapterRegistry.ts";
@@ -712,6 +717,10 @@ export interface OrchestratorV2Shape {
       dispatch: OrchestratorV2Shape["dispatch"],
     ) => Effect.Effect<void, E, R>;
   }) => Effect.Effect<void, E | OrchestratorV2Error, R>;
+  /** Moves a local app-owned subagent (and its descendant family root) to another parent thread. */
+  readonly reparentDelegatedTask: (
+    input: OrchestratorReparentDelegatedTaskInput,
+  ) => Effect.Effect<OrchestratorReparentDelegatedTaskResult, OrchestratorV2Error>;
   readonly delegatedTaskResultPending: (
     childThreadId: ThreadId,
     taskId?: NodeId,
@@ -3312,8 +3321,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadRecords(threadId, ["subagents"], { subagentIds: source.taskIds })
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))))
         .subagents[0];
-    // An unknown task gives no evidence the question is obsolete.
-    if (task === undefined) return false;
+    // A missing task whose child moved to another parent is obsolete; otherwise keep it.
+    if (task === undefined) {
+      if (source.childThreadId === undefined) return false;
+      const movedChild = yield* projectionStore.getThread(source.childThreadId).pipe(
+        Effect.catchTags({
+          ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+        }),
+        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+      );
+      return movedChild !== null && movedChild.lineage.parentThreadId !== threadId;
+    }
     const childThreadId = task.childThreadId;
     if (["completed", "failed", "cancelled", "interrupted"].includes(task.status)) return true;
     // The linked task's follower withdraws its wake when the request closes there.
@@ -5813,6 +5831,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : command.launchedFrom === undefined
           ? {}
           : { launchedFrom: command.launchedFrom }),
+      ...(command.spawnedBy === undefined ? {} : { spawnedBy: command.spawnedBy }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
       lineage: {
         parentThreadId: null,
@@ -21130,7 +21149,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // that run does not settle an open follow-up.
       if (
         existingResultTransfer !== undefined &&
-        (task.id === firstTaskId || task.completedAt !== null)
+        (!isOrchestrationV2WorkActive(task.status) ||
+          task.completedAt !== null ||
+          task.result !== null)
       ) {
         return;
       }
@@ -24510,6 +24531,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const reparentDelegatedTask: OrchestratorV2Shape["reparentDelegatedTask"] =
+    makeReparentDelegatedTask({
+      commandReceipts,
+      eventSink,
+      idAllocator,
+      projectionStore,
+      threadDispatch,
+      runtimeModeCeiling,
+      resolveDriverForProviderInstance: (providerInstanceId) =>
+        providerAdapters.get(providerInstanceId).pipe(
+          Effect.map((adapter) => adapter.driver),
+          Effect.catch(() =>
+            serverSettings.getSettings.pipe(
+              Effect.map(
+                (settings) =>
+                  settings.providerInstances[providerInstanceId]?.driver ??
+                  ProviderDriverKind.make(providerInstanceId),
+              ),
+              Effect.orElseSucceed(() => ProviderDriverKind.make(providerInstanceId)),
+            ),
+          ),
+        ),
+      nextTurnItemOrdinal,
+      providerTurnForRun,
+      syncDelegatedParentTask,
+    });
+
   const shellProjectionError = (cause: unknown) =>
     new OrchestratorProjectionError({ threadId: ThreadId.make("thread:shell"), cause });
 
@@ -24534,6 +24582,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,
+    reparentDelegatedTask,
     delegatedTaskResultPending,
     delegatedWaitState: readDelegatedWaitState,
     interruptRunFollowingRestart,

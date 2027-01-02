@@ -24,6 +24,7 @@ import type {
   OrchestrationV2LinkOrigin,
   OrchestrationV2LinkedSender,
   OrchestrationV2ThreadReference,
+  OrchestrationV2ThreadSpawner,
   OrchestrationV2ProviderThreadNativeMetadata,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadLaunchInput,
@@ -155,6 +156,8 @@ export interface ThreadLaunchInput {
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The thread whose agent asked for this launch. */
   readonly launchedFrom?: OrchestrationV2ThreadReference;
+  /** The agent thread that spawned this top-level thread. */
+  readonly spawnedBy?: OrchestrationV2ThreadSpawner;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
 }
@@ -1814,6 +1817,7 @@ const make = Effect.gen(function* () {
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
               ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
+              ...(input.spawnedBy === undefined ? {} : { spawnedBy: input.spawnedBy }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,

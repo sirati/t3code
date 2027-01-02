@@ -50,6 +50,8 @@ import {
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
+  type OrchestratorMcpTaskReparentInput,
+  type OrchestratorMcpTaskReparentResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type OrchestratorMcpThreadDetail,
@@ -197,6 +199,7 @@ import {
   taskReplayConflict,
   withoutAgentModePicks,
 } from "./delegatedTaskModes.ts";
+import { reparentTask } from "./TaskReparentHandler.ts";
 import {
   assertSendableThread,
   DEFAULT_WAIT_TIMEOUT_MS,
@@ -273,6 +276,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpTaskCancelInput,
   ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
+  readonly reparentTask: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpTaskReparentInput,
+  ) => Effect.Effect<OrchestratorMcpTaskReparentResult, OrchestratorMcpFailure>;
   readonly createThreads: (
     scope: McpInvocationScope,
     input: OrchestratorMcpCreateThreadsInput,
@@ -4093,7 +4100,10 @@ const make = Effect.gen(function* () {
       // delegated. All of them are checked before anything is stopped.
       const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
         threadId: ThreadId,
+        visited: Set<ThreadId> = new Set(),
       ): Effect.fn.Return<void, OrchestratorMcpFailure> {
+        if (visited.has(threadId)) return;
+        visited.add(threadId);
         const shell = yield* threadManagement
           .getThreadShell(threadId)
           .pipe(Effect.mapError(threadManagementFailure));
@@ -4108,7 +4118,7 @@ const make = Effect.gen(function* () {
           .listAppOwnedChildThreadIds(threadId)
           .pipe(Effect.mapError(threadManagementFailure));
         for (const childThreadId of childThreadIds) {
-          yield* assertStoppable(childThreadId);
+          yield* assertStoppable(childThreadId, visited);
         }
       });
       yield* assertStoppable(childThreadId);
@@ -4307,6 +4317,23 @@ const make = Effect.gen(function* () {
         status: "cancel_requested",
       };
     }),
+    reparentTask: Effect.fn("OrchestratorMcpService.reparentTask")(function* (callerScope, input) {
+      return yield* reparentTask(
+        {
+          threadManagement,
+          requireCapability,
+          requestKey,
+          stableCommandId,
+          loadTasks,
+          taskNotFound,
+          readTask,
+          taskStatusForRun,
+          threadManagementFailure,
+        },
+        callerScope,
+        input,
+      );
+    }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
@@ -4421,6 +4448,7 @@ const make = Effect.gen(function* () {
                     ? {}
                     : { linkOrigin: parent.thread.linkOrigin }),
                   launchedFrom: { threadId: scope.thread.threadId },
+                  spawnedBy: { threadId: parent.thread.id, title: parent.thread.title },
                   ...(initialMessage === undefined ? {} : { initialMessage }),
                 }),
                 (result) =>

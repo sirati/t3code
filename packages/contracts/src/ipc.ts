@@ -247,6 +247,20 @@ export interface DesktopRuntimeInfo {
   runningUnderArm64Translation: boolean;
 }
 
+export interface DesktopExternalUpdateInfo {
+  readonly targetBuildId: string;
+  readonly targetVersion: string;
+  readonly targetCommitHash: string | null;
+  readonly detectedAt: string;
+}
+
+export const DesktopExternalUpdateInfoSchema = Schema.Struct({
+  targetBuildId: Schema.String,
+  targetVersion: Schema.String,
+  targetCommitHash: Schema.NullOr(Schema.String),
+  detectedAt: Schema.String,
+});
+
 export interface DesktopUpdateState {
   /** In-app installation is enabled. Only status "disabled" rules out release checks too. */
   enabled: boolean;
@@ -270,6 +284,8 @@ export interface DesktopUpdateState {
   channelBlockedByPolicy?: true;
   /** The check failed only because this build's track differs from the saved `channel`. */
   trackMismatch?: { readonly buildChannel: DesktopUpdateChannel };
+  /** Ready external runtime bundle update (for example from a Nix / nix-darwin switch). */
+  externalUpdate?: DesktopExternalUpdateInfo | null;
 }
 
 export interface DesktopUpdateReleaseNote {
@@ -315,6 +331,7 @@ export const DesktopUpdateStateSchema = Schema.Struct({
   notAppliedVersion: Schema.optionalKey(Schema.String),
   channelBlockedByPolicy: Schema.optionalKey(Schema.Literal(true)),
   trackMismatch: Schema.optionalKey(Schema.Struct({ buildChannel: DesktopUpdateChannelSchema })),
+  externalUpdate: Schema.optionalKey(Schema.NullOr(DesktopExternalUpdateInfoSchema)),
 });
 
 export const DesktopCliCommandStateSchema = Schema.Struct({
@@ -1465,6 +1482,7 @@ export interface DesktopBridge {
   downloadUpdate: () => Promise<DesktopUpdateActionResult>;
   /** With a version, installs only that downloaded build. */
   installUpdate: (expectedVersion?: string) => Promise<DesktopUpdateActionResult>;
+  applyExternalUpdate?: () => Promise<DesktopUpdateActionResult>;
   onUpdateState: (listener: (state: DesktopUpdateState) => void) => () => void;
   cliCommand: {
     getState: () => Promise<DesktopCliCommandState>;

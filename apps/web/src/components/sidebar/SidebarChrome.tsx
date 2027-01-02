@@ -2,12 +2,13 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   ChartNoAxesColumnIcon,
-  SettingsIcon,
+  DownloadIcon,
   GiftIcon,
+  SettingsIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { T, useGT } from "gt-react";
-import { memo } from "react";
+import { T, useGT, useMessages } from "gt-react";
+import { memo, useState } from "react";
 import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 
 import { useAtomValue } from "@effect/atom-react";
@@ -25,6 +26,12 @@ import { primaryServerKeybindingsAtom } from "../../state/server";
 import { useWrappedUnopened } from "../../state/wrappedNotice";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
+import { useDesktopUpdateState } from "../../state/desktopUpdate";
+import { applyExternalDesktopUpdate } from "../DesktopExternalUpdatePrompt";
+import {
+  formatDesktopExternalUpdateLabel,
+  hasReadyTopbarDesktopUpdate,
+} from "../desktopExternalUpdate.logic";
 import { T3Wordmark } from "../T3Wordmark";
 import {
   resolveEnvironmentIdentificationPillLabel,
@@ -49,7 +56,11 @@ import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
-import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
+import {
+  installLocalUpdate,
+  SidebarUpdateArchitectureWarning,
+  SidebarUpdatePill,
+} from "./SidebarUpdatePill";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -104,9 +115,97 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
           </div>
         ) : null}
       </div>
+      {isElectron ? (
+        <SidebarHeaderDesktopUpdateButton onBackdrop={backdropVariant !== null} />
+      ) : null}
     </div>
   );
 });
+
+function SidebarHeaderDesktopUpdateButton({ onBackdrop }: { readonly onBackdrop: boolean }) {
+  const updateState = useDesktopUpdateState();
+  const gt = useGT();
+  const messages = useMessages();
+  const [isApplying, setIsApplying] = useState(false);
+
+  if (!hasReadyTopbarDesktopUpdate(updateState) || updateState === null) {
+    return null;
+  }
+
+  const externalUpdate = updateState.externalUpdate ?? null;
+  const versionLabel = externalUpdate
+    ? formatDesktopExternalUpdateLabel(externalUpdate)
+    : updateState.downloadedVersion;
+  const title = gt`Update available`;
+  const subtitle = versionLabel
+    ? gt`Click to relaunch T3 Code (${{ version: versionLabel }})`
+    : gt`Click to relaunch T3 Code`;
+  const ariaLabel = versionLabel
+    ? gt`Update available (${{ version: versionLabel }})`
+    : gt`Update available`;
+
+  const handleClick = async () => {
+    if (isApplying) return;
+    setIsApplying(true);
+    if (externalUpdate !== null) {
+      const accepted = await applyExternalDesktopUpdate(messages);
+      if (!accepted) {
+        setIsApplying(false);
+      }
+      return;
+    }
+
+    const bridge = window.desktopBridge;
+    const expectedVersion = updateState.downloadedVersion;
+    if (!bridge || expectedVersion === null) {
+      setIsApplying(false);
+      return;
+    }
+    const installed = await installLocalUpdate(bridge, expectedVersion);
+    if (!installed) {
+      setIsApplying(false);
+    }
+  };
+
+  return (
+    <div className="relative z-10 ml-auto shrink-0 [-webkit-app-region:no-drag]">
+      <SharedTooltipTrigger
+        render={
+          <Button
+            aria-label={ariaLabel}
+            className={cn(
+              "[-webkit-app-region:no-drag]",
+              onBackdrop && "relative top-auto translate-y-0",
+            )}
+            disabled={isApplying}
+            onClick={() => void handleClick()}
+            size="icon-sm"
+            variant={onBackdrop ? "media-navigation" : "ghost"}
+          />
+        }
+        label={
+          <div className="text-left">
+            <div className="font-medium">{title}</div>
+            <div className="text-muted-foreground">{subtitle}</div>
+          </div>
+        }
+        align="end"
+        side="bottom"
+      >
+        <span className="relative grid size-3.5 place-items-center">
+          <DownloadIcon className="size-3.5" />
+          <span
+            aria-hidden="true"
+            className={cn(
+              "absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-current ring-2",
+              onBackdrop ? "ring-transparent" : "ring-sidebar",
+            )}
+          />
+        </span>
+      </SharedTooltipTrigger>
+    </div>
+  );
+}
 
 export function SidebarBrandWidthProbe({
   isElectron,

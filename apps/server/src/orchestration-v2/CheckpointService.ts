@@ -1415,6 +1415,22 @@ export const layer: Layer.Layer<
     const repositoryScopes: CheckpointServiceV2Shape["repositoryScopes"] = (input) =>
       repositoryScopesIfReadable(input).pipe(Effect.map((scopes) => scopes ?? []));
 
+    const baselineRepositoryScopes = Effect.fn("CheckpointService.baselineRepositoryScopes")(
+      function* (input: RepositoryScopesInput) {
+        const resolved = yield* repositoryScopes(input).pipe(
+          Effect.timeoutOption(BASELINE_CAPTURE_BUDGET),
+        );
+        if (Option.isNone(resolved)) {
+          yield* Effect.logWarning(
+            "orchestration V2 repository scope discovery ran out of time; continuing with root baseline only",
+            { threadId: input.rootScope.threadId },
+          );
+          return [];
+        }
+        return resolved.value;
+      },
+    );
+
     const captureRepositoryBaselines = Effect.fn("CheckpointService.captureRepositoryBaselines")(
       function* (input: {
         readonly scopes: ReadonlyArray<OrchestrationV2CheckpointScope>;
@@ -1608,7 +1624,11 @@ export const layer: Layer.Layer<
           hasInheritedBaseline(input),
           input.thread === undefined
             ? Effect.succeed([])
-            : repositoryScopes({ rootScope: input.scope, ...input.thread, folders: input.folders }),
+            : baselineRepositoryScopes({
+                rootScope: input.scope,
+                ...input.thread,
+                folders: input.folders,
+              }),
         ],
         { concurrency: 2 },
       );

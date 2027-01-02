@@ -269,6 +269,7 @@ function layerPool(
           handleBackendReady: () => options.onReady ?? Effect.void,
           handleBackendNotReady: Effect.void,
           flushMainWindowBounds: Effect.void,
+          prepareRelaunchHandoff: Effect.void,
           prepareCaptureReveal: Effect.void,
           activateForCapture: Effect.void,
           dispatchMenuAction: () => Effect.die("unexpected menu action"),

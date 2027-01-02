@@ -49,6 +49,8 @@ import { m, onLocaleChange } from "../i18n/messages.ts";
 import * as IpcChannels from "../ipc/channels.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopSshEnvironment from "../ssh/DesktopSshEnvironment.ts";
+import * as DesktopWindow from "../window/DesktopWindow.ts";
+import { removeWindowRelaunchHandoff } from "../window/DesktopWindowHandoff.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
 import {
   normalizeDesktopUpdateReleaseNotes,
@@ -467,6 +469,7 @@ export const make = Effect.gen(function* () {
   const powerMonitor = yield* ElectronPowerMonitor.ElectronPowerMonitor;
   const alwaysOn = yield* DesktopAlwaysOn.DesktopAlwaysOn;
   const networkCost = yield* DesktopNetworkCost.DesktopNetworkCost;
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -1050,6 +1053,11 @@ export const make = Effect.gen(function* () {
   const removeInstallRecord = fileSystem
     .remove(installRecordPath, { force: true })
     .pipe(Effect.ignore);
+  const clearWindowRelaunchHandoff = removeWindowRelaunchHandoff({
+    fileSystem,
+    path: environment.path,
+    baseDir: environment.baseDir,
+  });
 
   const readNotAppliedInstall = Effect.gen(function* () {
     const record = yield* fileSystem
@@ -1104,6 +1112,7 @@ export const make = Effect.gen(function* () {
       removeUpdateRestartMarker,
       removeUpdateInProgressMarker,
       removeInstallRecord,
+      clearWindowRelaunchHandoff,
     ],
     { discard: true },
   );
@@ -1122,6 +1131,7 @@ export const make = Effect.gen(function* () {
     yield* removeUpdateRestartMarker;
     yield* removeUpdateInProgressMarker;
     yield* removeInstallRecord;
+    yield* clearWindowRelaunchHandoff;
     yield* Effect.gen(function* () {
       const runningInstances = yield* Ref.getAndSet(installRunningBackendsRef, []);
       const instances = (yield* pool.list).filter((instance) =>
@@ -1231,6 +1241,13 @@ export const make = Effect.gen(function* () {
             return { accepted: true, completed: false, failed: true };
           }
           if (environment.platform === "darwin") yield* keepMacAppName;
+          yield* desktopWindow.prepareRelaunchHandoff.pipe(
+            Effect.catchCause((cause) =>
+              logUpdaterWarning("Could not prepare window relaunch handoff before install.", {
+                cause: describeUpdateErrorCause(cause),
+              }),
+            ),
+          );
           yield* electronUpdater.quitAndInstall({
             isSilent: true,
             isForceRunAfter: true,

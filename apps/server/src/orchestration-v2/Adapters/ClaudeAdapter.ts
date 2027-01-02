@@ -271,6 +271,7 @@ import {
 import * as ServerConfig from "../../config.ts";
 import { NativeTelemetryClient } from "../../resourceTelemetry/NativeTelemetryClient.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import { AGENT_SHELL_HISTORY_ENVIRONMENT } from "../../provider/agentShellHistory.ts";
 import {
   DevShellEnvironment,
   mergeDevShellEnvironment,
@@ -2197,6 +2198,7 @@ export const makeClaudeQueryRunner = (
             sdkOptions.env ?? hostEnvironment,
             input.threadId,
           ),
+          ...AGENT_SHELL_HISTORY_ENVIRONMENT,
         },
       };
       // With a keeper, the CLI runs under it and can outlive this server; a kept one is reattached.

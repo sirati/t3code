@@ -1,7 +1,11 @@
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationGetTurnDiffResult } from "@t3tools/contracts/checkpointDiff";
+import type {
+  OrchestrationGetFullThreadDiffInput,
+  OrchestrationGetTurnDiffInput,
+  OrchestrationGetTurnDiffResult,
+} from "@t3tools/contracts/checkpointDiff";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2ThreadLinkMetadata,
@@ -46,6 +50,7 @@ import {
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentShellState } from "./shell.ts";
+import { fetchEnvironmentThreadDiff } from "./threadDiffHttp.ts";
 import { fetchEnvironmentThreadTranscript } from "./threadTranscriptHttp.ts";
 
 const loadThreadLinkMetadata = Effect.fn("orchestration.loadThreadLinkMetadata")(function* (
@@ -238,9 +243,35 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
         idleTtlMs: 0,
       }),
     },
-    turnDiff: createEnvironmentRpcQueryAtomFamily(runtime, {
+    turnDiff: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:turn-diff",
-      tag: ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
+      execute: Effect.fn("orchestration.turnDiff")(function* (
+        input: OrchestrationGetTurnDiffInput,
+      ) {
+        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        const prepared = yield* SubscriptionRef.get(supervisor.prepared);
+        if (Option.isSome(prepared)) {
+          const signer = yield* Effect.serviceOption(ManagedRelayDpopSigner.ManagedRelayDpopSigner);
+          const remoteAuthorization = yield* Effect.serviceOption(
+            RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
+          );
+          const viaHttp = yield* fetchEnvironmentThreadDiff({
+            prepared: prepared.value,
+            threadId: input.threadId,
+            fromTurnCount: input.fromTurnCount,
+            toTurnCount: input.toTurnCount,
+            ...(input.ignoreWhitespace === undefined
+              ? {}
+              : { ignoreWhitespace: input.ignoreWhitespace }),
+            signer,
+            remoteAuthorization,
+          }).pipe(Effect.option);
+          if (Option.isSome(viaHttp)) {
+            return viaHttp.value;
+          }
+        }
+        return yield* request(ORCHESTRATION_V2_WS_METHODS.getTurnDiff, input);
+      }),
       ...onCheckpointDiffAnswer,
     }),
     workflowScript: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -271,9 +302,34 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       target.input.revision === undefined || target.input.revision === "live"
         ? liveTurnItem(target)
         : settledTurnItem(target),
-    fullThreadDiff: createEnvironmentRpcQueryAtomFamily(runtime, {
+    fullThreadDiff: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:full-thread-diff",
-      tag: ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
+      execute: Effect.fn("orchestration.fullThreadDiff")(function* (
+        input: OrchestrationGetFullThreadDiffInput,
+      ) {
+        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        const prepared = yield* SubscriptionRef.get(supervisor.prepared);
+        if (Option.isSome(prepared)) {
+          const signer = yield* Effect.serviceOption(ManagedRelayDpopSigner.ManagedRelayDpopSigner);
+          const remoteAuthorization = yield* Effect.serviceOption(
+            RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
+          );
+          const viaHttp = yield* fetchEnvironmentThreadDiff({
+            prepared: prepared.value,
+            threadId: input.threadId,
+            toTurnCount: input.toTurnCount,
+            ...(input.ignoreWhitespace === undefined
+              ? {}
+              : { ignoreWhitespace: input.ignoreWhitespace }),
+            signer,
+            remoteAuthorization,
+          }).pipe(Effect.option);
+          if (Option.isSome(viaHttp)) {
+            return viaHttp.value;
+          }
+        }
+        return yield* request(ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff, input);
+      }),
       ...onCheckpointDiffAnswer,
     }),
     threadFind: createEnvironmentRpcQueryAtomFamily(runtime, {

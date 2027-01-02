@@ -4,6 +4,7 @@ import {
   AuthAdministrativeClientScopes,
   connectDeviceVerificationCode,
 } from "@t3tools/contracts/auth";
+import { QUIC_RPC_TICKET_HEADER } from "@t3tools/contracts/quicTransport";
 import { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -1192,7 +1193,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),
     );
-
     it.effect(
       "persists per-device and per-session workspaceProfileId, inherits across trusted connect device sessions, and clears on deletion",
       () =>
@@ -1271,6 +1271,64 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             devicesAfterClear.find((d) => d.proofKeyThumbprint === deviceKey)?.workspaceProfileId,
           ).toBeNull();
         }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
+    it.effect("authenticates x-t3-rpc-ticket only for non-DPoP active rpc tickets", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+
+        const pairing = yield* serverAuth.issuePairingCredential();
+        const browser = yield* serverAuth.createBrowserSession(pairing.credential, requestMetadata);
+        const cookieSession = yield* serverAuth.authenticateHttpRequest(
+          makeCookieRequest(sessions.cookieName, browser.sessionToken),
+        );
+
+        const makeTicketRequest = (ticket: string) =>
+          ({
+            cookies: {},
+            headers: { [QUIC_RPC_TICKET_HEADER]: ticket },
+          }) as unknown as Parameters<
+            EnvironmentAuth.EnvironmentAuth["Service"]["authenticateHttpRequest"]
+          >[0];
+
+        const rpcTicket = yield* serverAuth.issueWebSocketTicket(cookieSession, { use: "rpc" });
+        const authed = yield* serverAuth.authenticateHttpRequest(
+          makeTicketRequest(Redacted.value(rpcTicket.ticket)),
+        );
+        expect(authed.sessionId).toBe(cookieSession.sessionId);
+        expect(authed.scopes).toEqual(cookieSession.scopes);
+
+        const mediaTicket = yield* serverAuth.issueWebSocketTicket(cookieSession, { use: "media" });
+        const mediaErr = yield* Effect.flip(
+          serverAuth.authenticateHttpRequest(makeTicketRequest(Redacted.value(mediaTicket.ticket))),
+        );
+        expect(mediaErr._tag).toBe("ServerAuthInvalidCredentialError");
+
+        const key = makeDpopKey();
+        const dpopExchanged = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          "desktop-bootstrap-token",
+          ["orchestration:read"],
+          requestMetadata,
+          { proofKeyThumbprint: key.thumbprint },
+        );
+        const dpopSession = yield* sessions.verify(dpopExchanged.access_token);
+        const dpopRpcTicket = yield* serverAuth.issueWebSocketTicket(dpopSession, { use: "rpc" });
+        const dpopErr = yield* Effect.flip(
+          serverAuth.authenticateHttpRequest(
+            makeTicketRequest(Redacted.value(dpopRpcTicket.ticket)),
+          ),
+        );
+        expect(dpopErr._tag).toBe("ServerAuthInvalidCredentialError");
+
+        expect(yield* serverAuth.revokeSession(cookieSession.sessionId)).toBe(true);
+        const revokedErr = yield* Effect.flip(
+          serverAuth.authenticateHttpRequest(makeTicketRequest(Redacted.value(rpcTicket.ticket))),
+        );
+        expect(revokedErr._tag).toBe("ServerAuthInvalidCredentialError");
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+      ),
     );
   },
 );

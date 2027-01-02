@@ -19,6 +19,7 @@ import {
   SOCKET_ACK_WINDOW_QUERY_PARAM,
   SOCKET_BYTE_WINDOWED_STREAMS,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
+  SOCKET_FRAME_PARTS_V2_QUERY_PARAM,
 } from "@t3tools/shared/socketFrameParts";
 import { withSearchParams } from "@t3tools/shared/url";
 import * as Cause from "effect/Cause";
@@ -46,7 +47,11 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 
 import { makeWsRpcProtocolClient, PING_TIMEOUT, type WsRpcProtocolClient } from "./protocol.ts";
+import { makeQuicRpcProtocolLayer } from "./quicProtocol.ts";
 import { NETWORK_BLOCKING_HINT, UNRESPONSIVE_HOST_HINT } from "../errors/network.ts";
+import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
+import * as ClientCapabilities from "../platform/capabilities.ts";
+import * as ManagedRelay from "../relay/managedRelay.ts";
 import type {
   ConnectionAttemptError,
   ConnectionTarget,
@@ -458,6 +463,11 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   options: RpcSessionOptions = {},
 ) {
   const webSocketConstructor = yield* Socket.WebSocketConstructor;
+  const quicRpcTransport = yield* ClientCapabilities.QuicRpcTransport;
+  const dpopSigner = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
+  const remoteAuthorization = yield* Effect.serviceOption(
+    RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
+  );
   const cacheStore = yield* Effect.serviceOption(Persistence.EnvironmentCacheStore);
   const keybindingsOverridesOnly =
     options.omitKeybindings !== true && options.keybindingsOverridesOnly === true;
@@ -598,6 +608,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     };
     const socketUrl = withSearchParams(connection.socketUrl, {
       [SOCKET_FRAME_PARTS_QUERY_PARAM]: "1",
+      [SOCKET_FRAME_PARTS_V2_QUERY_PARAM]: "1",
       [SOCKET_ACK_WINDOW_QUERY_PARAM]: String(DEFAULT_SOCKET_ACK_WINDOW),
     });
     const layerSocket = Layer.effect(
@@ -720,7 +731,25 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         ),
       ),
     );
-    const protocolContext = yield* Layer.build(layerProtocol).pipe(
+    const activeProtocolLayer =
+      connection.quicRpc !== undefined && quicRpcTransport.available
+        ? makeQuicRpcProtocolLayer({
+            connection,
+            tunnelKey: connection.quicRpc.tunnelKey,
+            transport: quicRpcTransport,
+            signer: dpopSigner,
+            remoteAuthorization,
+            hooks,
+            onInboundFrame: () => {
+              inboundFrames += 1;
+              awaitingReply.closeUnsafe();
+            },
+            onRequestSent: () => {
+              awaitingReply.openUnsafe();
+            },
+          })
+        : layerProtocol;
+    const protocolContext = yield* Layer.build(activeProtocolLayer).pipe(
       Effect.withSpan("environment.websocket.connect"),
     );
     const socketOpened = Deferred.await(connected).pipe(

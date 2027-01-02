@@ -5,11 +5,14 @@ import {
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
   type ChatAttachment,
 } from "@t3tools/contracts/chatAttachment";
+import {
+  classifyBulkCompressionForMime,
+  semanticBulkHeaders,
+} from "@t3tools/contracts/quicTransport";
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import { translatableError, errorI18nMessage } from "@t3tools/client-runtime/errors";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
-  ATTACHMENT_UPLOADS_PER_ENVIRONMENT,
   attachmentUploadAdvice,
   attachmentUploadError,
   createAttachmentUploadRegistry,
@@ -42,6 +45,7 @@ import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentUploadState";
 import { forgetVoiceRecording, readVoiceRecording } from "./voiceRecordingStore";
 
+const MAX_UPLOADS_PER_ENVIRONMENT = 6;
 const UPLOAD_STALL_TIMEOUT_MS = 5 * 60_000;
 
 interface AttachmentUploadStore {
@@ -156,6 +160,15 @@ function uploadBytes(input: {
     xhr.open("POST", input.url, true);
     xhr.timeout = UPLOAD_STALL_TIMEOUT_MS;
     xhr.setRequestHeader("Content-Type", input.mimeType);
+    for (const [headerName, headerValue] of Object.entries(
+      semanticBulkHeaders({
+        transportClass: "bulk-file",
+        priority: "1",
+        compression: classifyBulkCompressionForMime(input.mimeType),
+      }),
+    )) {
+      xhr.setRequestHeader(headerName, headerValue);
+    }
     const startedAt = performance.now();
     xhr.upload.addEventListener("progress", (event) => {
       // `timeout` counts from the start of the request. Moving it forward with each progress
@@ -367,7 +380,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
 const uploads = createAttachmentUploadRegistry<UploadJob>({
   key: jobKey,
   environmentId: (job) => job.environmentId,
-  concurrencyPerEnvironment: ATTACHMENT_UPLOADS_PER_ENVIRONMENT,
+  concurrencyPerEnvironment: MAX_UPLOADS_PER_ENVIRONMENT,
   upload: (job) =>
     uploadJob(job).pipe(
       Effect.catchDefect((defect) =>

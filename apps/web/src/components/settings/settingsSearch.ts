@@ -1,3 +1,4 @@
+import { isBrowserWebTransportSupported } from "@t3tools/client-runtime/connection/webtransport-quic";
 import { HOSTED_APP_CHANNEL } from "~/branding";
 import { isElectron } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
@@ -65,6 +66,7 @@ export interface SettingsSearchItem {
   readonly searchTerms?: ReadonlyArray<string | Msg>;
   readonly scope?: SettingsSearchScope;
   readonly desktopOnly?: boolean;
+  readonly quicOnly?: boolean;
   readonly macOnly?: boolean;
   readonly nonMacOnly?: boolean;
   readonly windowsOnly?: boolean;
@@ -749,6 +751,17 @@ const SETTINGS_ROWS = [
     scope: "environment-defaults",
     deleteOldToolCallsOnly: true,
     searchTerms: [msg("beta database size disk storage cleanup retention tool output reasoning")],
+  },
+  {
+    id: "quic-flaky-transport",
+    title: msg("QUIC flaky-link transport"),
+    to: "/settings/labs",
+    quicOnly: true,
+    searchTerms: [
+      msg(
+        "beta quic webtransport h3 udp bbr packet duplication redundancy flaky wifi hotspot 0-rtt migration",
+      ),
+    ],
   },
   {
     id: "voice-transcription-destination",
@@ -2316,6 +2329,7 @@ export function settingsForThisPlatform(
   return items.filter(
     (item) =>
       (isElectron || item.desktopOnly !== true) &&
+      (!item.quicOnly || isElectron || isBrowserWebTransportSupported()) &&
       (!item.releaseChannelOnly || isElectron || HOSTED_APP_CHANNEL !== null) &&
       (!item.macOnly || isMacPlatform(platform)) &&
       (!item.nonMacOnly || !isMacPlatform(platform)) &&

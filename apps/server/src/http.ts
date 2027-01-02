@@ -5,6 +5,13 @@ import * as Mime from "effect/http/Mime";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import {
+  QUIC_RPC_STREAM_PATH,
+  T3_QUIC_BULK_ACTIVE_HEADER,
+  T3_TRANSPORT_CLASS_HEADER,
+  classifyBulkCompressionForMime,
+  semanticBulkHeaders,
+} from "@t3tools/contracts/quicTransport";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import {
   injectMcpAppCookieBootstrap,
@@ -144,14 +151,20 @@ export function assetResponseHeaders(
 ): Record<string, string> {
   const base = { "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff" };
   if (options?.download) {
+    const contentType =
+      options.mimeType !== undefined && isSafeDownloadMimeType(options.mimeType)
+        ? options.mimeType
+        : "application/octet-stream";
     return {
       ...base,
       "Content-Disposition": downloadContentDisposition(options.fileName),
       "Content-Security-Policy": "default-src 'none'; sandbox",
-      "Content-Type":
-        options.mimeType !== undefined && isSafeDownloadMimeType(options.mimeType)
-          ? options.mimeType
-          : "application/octet-stream",
+      "Content-Type": contentType,
+      ...semanticBulkHeaders({
+        transportClass: "bulk-file",
+        priority: "1",
+        compression: classifyBulkCompressionForMime(contentType),
+      }),
     };
   }
   const mimeType = inlineAssetMimeType(filePath, options?.mimeType);
@@ -160,6 +173,11 @@ export function assetResponseHeaders(
       ...base,
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy": HTML_CONTENT_SECURITY_POLICY,
+      ...semanticBulkHeaders({
+        transportClass: "bulk-file",
+        priority: "1",
+        compression: "zstd",
+      }),
     };
   }
   return {
@@ -169,6 +187,11 @@ export function assetResponseHeaders(
     ...(XML_DOCUMENT_MIME_TYPE_PATTERN.test(mimeType)
       ? { "Content-Security-Policy": SVG_CONTENT_SECURITY_POLICY }
       : {}),
+    ...semanticBulkHeaders({
+      transportClass: "bulk-file",
+      priority: "1",
+      compression: classifyBulkCompressionForMime(mimeType),
+    }),
   };
 }
 
@@ -605,20 +628,43 @@ const withImmutableAssetCache = (
   },
 });
 
-const compressionMiddleware = HttpMiddleware.compression({
+const standardHttpCompression = HttpMiddleware.compression({
   algorithms: ["zstd", "br", "gzip", "deflate"],
   levels: { zstd: 5, br: 5, gzip: 6 },
   minSize: 512,
 });
 
+const withEnhancedHttpCompression = <E, R>(
+  httpApp: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
+) =>
+  standardHttpCompression(httpApp).pipe(
+    Effect.updateService(HttpPlatform.HttpPlatform, (platform) => ({
+      ...platform,
+      compression: withImmutableAssetCache(withSyncCompression(platform.compression)),
+    })),
+  );
+
+/**
+ * Global HTTP response compression; skips semantic bulk responses when the local
+ * QUIC bridge sets `X-T3-Quic-Bulk: 1` so `oxbulk-core` compresses once in Rust.
+ */
 export const layerHttpCompression = HttpRouter.middleware(
-  (httpApp) =>
-    compressionMiddleware(httpApp).pipe(
-      Effect.updateService(HttpPlatform.HttpPlatform, (platform) => ({
-        ...platform,
-        compression: withImmutableAssetCache(withSyncCompression(platform.compression)),
-      })),
-    ),
+  (httpEffect) =>
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+      if ((request.url.split("?", 1)[0] ?? "") === QUIC_RPC_STREAM_PATH) {
+        return httpEffect;
+      }
+      if (request.headers[T3_QUIC_BULK_ACTIVE_HEADER] !== "1") {
+        return withEnhancedHttpCompression(httpEffect);
+      }
+      return Effect.flatMap(httpEffect, (response) => {
+        const transportClass = response.headers[T3_TRANSPORT_CLASS_HEADER];
+        if (transportClass === "bulk-snapshot" || transportClass === "bulk-file") {
+          return Effect.succeed(response);
+        }
+        return withEnhancedHttpCompression(Effect.succeed(response));
+      });
+    }),
   { global: true },
 );
 

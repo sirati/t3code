@@ -9,6 +9,7 @@ import { T, useGT, useMessages } from "gt-react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
+import { getBrowserWebTransportManager } from "~/connection/quicPlatform";
 import {
   updateClientSettings,
   useClientSettings,
@@ -19,6 +20,7 @@ import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
+import { QuicTransportRow } from "./EndpointQuicConnectivity";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useHiddenSettingsState } from "./useHiddenSettings";
@@ -44,6 +46,9 @@ export function LabsSettingsPanel() {
         <BackgroundCompactionRow />
         {isElectron && !isMacPlatform(navigator.platform) ? <KeepRunningInTrayRow /> : null}
         <DeleteOldToolCallsRow />
+        {window.desktopBridge?.quic !== undefined || getBrowserWebTransportManager() !== null ? (
+          <QuicTransportRow />
+        ) : null}
       </SettingsSection>
       <HiddenSettingsSection />
     </SettingsPageContainer>

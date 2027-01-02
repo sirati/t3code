@@ -1,6 +1,10 @@
 import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
+  ExecutionEnvironmentDescriptor,
+  ORCHESTRATION_PROTOCOL_VERSION,
+} from "@t3tools/contracts/environment";
+import {
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopBridge,
   type DesktopEnvironmentBootstrap,
@@ -8,10 +12,17 @@ import {
   type DesktopSshEnvironmentTarget,
 } from "@t3tools/contracts/ipc";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as TestClock from "effect/testing/TestClock";
 import { afterEach, vi } from "vite-plus/test";
 import {
@@ -29,6 +40,16 @@ import {
   resolveDesktopPrimaryBearerToken,
   secondaryRegistrationsToRetainAfterTopologyRead,
 } from "./platform.ts";
+import {
+  canonicalQuicPinKey,
+  createDesktopQuicRpcTransport,
+  createDesktopQuicTunnelGateway,
+} from "./quicPlatform.ts";
+import {
+  BrowserWebTransportManager,
+  STREAM_KIND_WT_PING,
+  type WebTransportLike,
+} from "@t3tools/client-runtime/connection/webtransport-quic";
 import { APP_VERSION } from "../branding.ts";
 
 const TARGET: DesktopSshEnvironmentTarget = {
@@ -559,5 +580,353 @@ describe("desktop primary bearer refresh", () => {
 
       expect(signal.aborted).toBe(true);
     }),
+  );
+});
+
+const encodeQuicDescriptor = Schema.encodeSync(
+  Schema.fromJsonString(ExecutionEnvironmentDescriptor),
+);
+
+describe("desktop QUIC tunnel gateway when TCP is dead", () => {
+  it("normalizes trailing slashes, default ports, and hostname case in QUIC pin keys", () => {
+    expect(canonicalQuicPinKey("https://PAPA.example.ts.net:443/")).toBe(
+      "https://papa.example.ts.net",
+    );
+    expect(canonicalQuicPinKey("https://papa.example.ts.net")).toBe("https://papa.example.ts.net");
+    expect(canonicalQuicPinKey("http://192.168.1.5:3773/")).toBe("http://192.168.1.5:3773");
+  });
+
+  it.effect(
+    "matches legacy trailing-slash pins and refreshes pins over the QUIC tunnel without touching dead TCP",
+    () =>
+      Effect.gen(function* () {
+        const oldFp = "a".repeat(64);
+        const newFp = "b".repeat(64);
+        const localHttp = "http://127.0.0.1:41999";
+        const localWs = "ws://127.0.0.1:41999";
+        const pinUpdated = yield* Deferred.make<void>();
+        const store = new Map<string, string>([
+          [
+            "t3.quic.pins.v1",
+            JSON.stringify({
+              "https://papa.example.ts.net/": {
+                port: 3773,
+                fingerprintSha256: oldFp,
+                alpn: "t3-quic/1",
+                adaptiveRedundancy: true,
+              },
+            }),
+          ],
+        ]);
+        const storage: Pick<Storage, "getItem" | "setItem"> = {
+          getItem: (key) => store.get(key) ?? null,
+          setItem: (key, value) => {
+            store.set(key, value);
+            Deferred.doneUnsafe(pinUpdated, Exit.void);
+          },
+        };
+        const requestedUrls: Array<string> = [];
+        const updatedDescriptor: ExecutionEnvironmentDescriptor = {
+          environmentId: EnvironmentId.make("env-desktop-quic"),
+          label: "Papa",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.1.18",
+          orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+          capabilities: {
+            repositoryIdentity: true,
+            quicTransport: {
+              port: 3773,
+              fingerprintSha256: newFp,
+              alpn: "t3-quic/2",
+              adaptiveRedundancy: true,
+            },
+          },
+        };
+        const httpLayer = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((req) => {
+            requestedUrls.push(req.url);
+            if (req.url.startsWith(localHttp)) {
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  req,
+                  new Response(encodeQuicDescriptor(updatedDescriptor), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  }),
+                ),
+              );
+            }
+            return Effect.fail(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request: req,
+                  cause: new Error("TCP blocked"),
+                }),
+              }),
+            );
+          }),
+        );
+        const bridge = {
+          getClientSettings: async () => ({
+            quicTransportEnabled: true,
+            quicTransportRedundancy: "auto",
+            quicTransportDisabledClasses: [],
+          }),
+          quic: {
+            ensureTunnel: async () => ({
+              localHttpBaseUrl: localHttp,
+              localWsBaseUrl: localWs,
+              remoteAddr: "100.64.0.9:3773",
+              rttMs: 14,
+              redundancyFactor: 1,
+              bulkSidecar: true,
+              bulkPipelineDepth: 8,
+              negotiatedAlpn: "t3-quic/2",
+            }),
+          },
+        } as unknown as DesktopBridge;
+
+        const gateway = createDesktopQuicTunnelGateway({
+          getBridge: () => bridge,
+          storage,
+          httpLayer,
+        });
+
+        // Look up WITHOUT trailing slash against a pin persisted WITH trailing slash.
+        const resolved = yield* gateway.resolvePinned({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+
+        expect(Option.getOrNull(resolved)).toEqual({
+          httpBaseUrl: localHttp,
+          wsBaseUrl: localWs,
+          tunnelKey: `papa.example.ts.net:3773:${oldFp}`,
+        });
+
+        yield* Deferred.await(pinUpdated);
+
+        expect(requestedUrls).toEqual([`${localHttp}/.well-known/t3/environment`]);
+        const persisted = JSON.parse(store.get("t3.quic.pins.v1") ?? "{}") as Record<
+          string,
+          { readonly fingerprintSha256: string; readonly alpn: string }
+        >;
+        expect(persisted["https://papa.example.ts.net"]?.fingerprintSha256).toBe(newFp);
+        expect(persisted["https://papa.example.ts.net"]?.alpn).toBe("t3-quic/2");
+      }),
+  );
+
+  it.effect(
+    "uses BrowserWebTransportManager in plain browsers when desktopBridge is absent and persists webTransportFingerprintSha256",
+    () =>
+      Effect.gen(function* () {
+        const nativeFp = "a".repeat(64);
+        const wtFp = "f".repeat(64);
+        const store = new Map<string, string>();
+        const storage: Pick<Storage, "getItem" | "setItem"> = {
+          getItem: (key) => store.get(key) ?? null,
+          setItem: (key, value) => {
+            store.set(key, value);
+          },
+        };
+        const wtDescriptor: ExecutionEnvironmentDescriptor = {
+          environmentId: EnvironmentId.make("env-browser-wt"),
+          label: "Papa",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.1.18",
+          orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+          capabilities: {
+            repositoryIdentity: true,
+            quicTransport: {
+              port: 3773,
+              fingerprintSha256: nativeFp,
+              webTransportFingerprintSha256: wtFp,
+              alpn: "t3-quic/2",
+              adaptiveRedundancy: true,
+              quicRpcStreams: true,
+              quicChannelPool: true,
+            },
+          },
+        };
+        const httpLayer = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((req) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                req,
+                new Response(encodeQuicDescriptor(wtDescriptor), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              ),
+            ),
+          ),
+        );
+
+        const manager = new BrowserWebTransportManager({
+          webTransportCtor: class implements WebTransportLike {
+            readonly ready = Promise.resolve();
+            readonly closed = new Promise<void>(() => {});
+            close(): void {}
+            async createBidirectionalStream() {
+              let respCtrl!: ReadableStreamDefaultController<Uint8Array>;
+              const readable = new ReadableStream<Uint8Array>({
+                start: (c) => {
+                  respCtrl = c;
+                },
+              });
+              const chunks: Array<Uint8Array> = [];
+              const writable = new WritableStream<Uint8Array>({
+                write: (c) => {
+                  chunks.push(new Uint8Array(c));
+                },
+                close: () => {
+                  if (chunks[0]?.[0] === STREAM_KIND_WT_PING) {
+                    const reply = new Uint8Array(28);
+                    const view = new DataView(reply.buffer);
+                    reply.set(chunks[0].subarray(1, 9), 0);
+                    view.setUint32(8, 12_000, false);
+                    view.setBigUint64(20, 42n, false);
+                    respCtrl.enqueue(reply);
+                    respCtrl.close();
+                  }
+                },
+              });
+              return { readable, writable };
+            }
+          },
+          isSecureContext: () => true,
+          pingIntervalMs: 0,
+          historySampleIntervalMs: 0,
+        });
+
+        const gateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage,
+          httpLayer,
+          webTransportManager: manager,
+          getClientSettings: async () => ({ quicTransportEnabled: true }),
+        });
+
+        const resolved = yield* gateway.resolve({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+
+        expect(Option.getOrNull(resolved)).toEqual({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net/",
+          tunnelKey: `wt:papa.example.ts.net:3773:${wtFp}`,
+          quicRpcStreams: true,
+          quicChannelPool: true,
+        });
+
+        const persisted = JSON.parse(store.get("t3.quic.pins.v1") ?? "{}") as Record<
+          string,
+          { readonly webTransportFingerprintSha256?: string; readonly quicChannelPool?: boolean }
+        >;
+        expect(persisted["https://papa.example.ts.net"]?.webTransportFingerprintSha256).toBe(wtFp);
+        expect(persisted["https://papa.example.ts.net"]?.quicChannelPool).toBe(true);
+
+        // Reloading pins into a fresh gateway preserves quicChannelPool without hitting TCP.
+        const reloadedGateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage,
+          httpLayer,
+          webTransportManager: manager,
+          getClientSettings: async () => ({ quicTransportEnabled: true }),
+        });
+        const fromPin = yield* reloadedGateway.resolvePinned({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+        expect(Option.getOrNull(fromPin)?.quicChannelPool).toBe(true);
+
+        // Negative intersection test: when server capability/pin lacks quicChannelPool (or sets
+        // it to false) while BrowserWebTransportManager.ensureSession returns quicChannelPool: true,
+        // quicGateway MUST resolve quicChannelPool to false.
+        const noPoolStore = new Map<string, string>();
+        const noPoolStorage: Pick<Storage, "getItem" | "setItem"> = {
+          getItem: (key) => noPoolStore.get(key) ?? null,
+          setItem: (key, value) => {
+            noPoolStore.set(key, value);
+          },
+        };
+        const noPoolDescriptor: ExecutionEnvironmentDescriptor = {
+          ...wtDescriptor,
+          capabilities: {
+            ...wtDescriptor.capabilities,
+            quicTransport: {
+              port: 3773,
+              fingerprintSha256: nativeFp,
+              webTransportFingerprintSha256: wtFp,
+              alpn: "t3-quic/2",
+              adaptiveRedundancy: true,
+              quicRpcStreams: true,
+            },
+          },
+        };
+        const noPoolHttpLayer = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((req) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                req,
+                new Response(encodeQuicDescriptor(noPoolDescriptor), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              ),
+            ),
+          ),
+        );
+        const noPoolGateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage: noPoolStorage,
+          httpLayer: noPoolHttpLayer,
+          webTransportManager: manager,
+          getClientSettings: async () => ({ quicTransportEnabled: true }),
+        });
+        const resolvedNoPool = yield* noPoolGateway.resolve({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+        expect(Option.getOrNull(resolvedNoPool)?.quicChannelPool).toBe(false);
+
+        const reloadedNoPoolGateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage: noPoolStorage,
+          httpLayer: noPoolHttpLayer,
+          webTransportManager: manager,
+          getClientSettings: async () => ({ quicTransportEnabled: true }),
+        });
+        const pinnedNoPool = yield* reloadedNoPoolGateway.resolvePinned({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+        expect(Option.getOrNull(pinnedNoPool)?.quicChannelPool).toBe(false);
+
+        const rpcTransport = createDesktopQuicRpcTransport(() => undefined, manager);
+        expect(rpcTransport.available).toBe(true);
+
+        const unavailableGateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage,
+          httpLayer,
+          webTransportManager: null,
+        });
+        expect(
+          Option.isNone(
+            yield* unavailableGateway.resolve({
+              httpBaseUrl: "https://papa.example.ts.net",
+              wsBaseUrl: "wss://papa.example.ts.net",
+            }),
+          ),
+        ).toBe(true);
+        expect(createDesktopQuicRpcTransport(() => undefined, null).available).toBe(false);
+
+        manager.dispose();
+      }),
   );
 });

@@ -27,6 +27,7 @@ import {
   HostPressureDismissal,
   type HostPressureDismissals,
 } from "@t3tools/client-runtime/host-pressure-dismissals";
+import { QuicRedundancyMode, QuicTransportClass } from "@t3tools/contracts/quicTransport";
 import {
   DEFAULT_THREAD_VIEW_ID,
   MailboxQueueDeferral,
@@ -153,6 +154,8 @@ const isThreadView = Schema.is(ThreadView);
 const isMailboxQueueDeferral = Schema.is(MailboxQueueDeferral);
 const isWorkspaceProfile = Schema.is(T3WorkspaceProfile);
 const isWorkspaceProfileId = Schema.is(T3WorkspaceProfileId);
+const isQuicRedundancyMode = Schema.is(QuicRedundancyMode);
+const isQuicTransportClass = Schema.is(QuicTransportClass);
 
 export interface Preferences {
   readonly readAloud?: ReadAloudSettings;
@@ -266,6 +269,10 @@ export interface Preferences {
   readonly workspaceSelections?: WorkspaceSelections;
   readonly pullRequestSavedViews?: ReadonlyArray<PullRequestSavedView>;
   readonly issueSavedViews?: ReadonlyArray<IssueSavedView>;
+  /** Unset means on: route remote endpoints over the native Rust QUIC + quinn-bulk tunnel. */
+  readonly quicTransportEnabled?: boolean;
+  readonly quicTransportRedundancy?: QuicRedundancyMode;
+  readonly quicTransportDisabledClasses?: ReadonlyArray<QuicTransportClass>;
 }
 
 export class MobilePreferencesLoadError extends Schema.TaggedError<MobilePreferencesLoadError>()(
@@ -407,6 +414,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     workspaceSelections?: WorkspaceSelections;
     pullRequestSavedViews?: ReadonlyArray<PullRequestSavedView>;
     issueSavedViews?: ReadonlyArray<IssueSavedView>;
+    quicTransportEnabled?: boolean;
+    quicTransportRedundancy?: QuicRedundancyMode;
+    quicTransportDisabledClasses?: ReadonlyArray<QuicTransportClass>;
   } = {};
 
   if (isReadAloudSettings(parsed.readAloud)) preferences.readAloud = parsed.readAloud;
@@ -740,6 +750,17 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (Array.isArray(parsed.issueSavedViews)) {
     preferences.issueSavedViews = parsed.issueSavedViews.filter(isIssueSavedView);
+  }
+  if (typeof parsed.quicTransportEnabled === "boolean") {
+    preferences.quicTransportEnabled = parsed.quicTransportEnabled;
+  }
+  if (isQuicRedundancyMode(parsed.quicTransportRedundancy)) {
+    preferences.quicTransportRedundancy = parsed.quicTransportRedundancy;
+  }
+  if (Array.isArray(parsed.quicTransportDisabledClasses)) {
+    preferences.quicTransportDisabledClasses = [
+      ...new Set(parsed.quicTransportDisabledClasses.filter(isQuicTransportClass)),
+    ];
   }
   return preferences;
 }

@@ -25,3 +25,7 @@ Check the CLI and sign-in on the host. Set its [Command](./install.md#providers)
 ## Open source licenses
 
 Open **Settings → About → Legal → Open source licenses → View licenses** or **Settings → About T3 Code → Open source licenses** on mobile. The [MIT license](https://github.com/pingdotgg/t3code/blob/main/LICENSE) covers source code. Public forks need [their own branding](https://github.com/pingdotgg/t3code/blob/main/TRADEMARK.md).
+
+## Do agent commands end up in my shell history?
+
+No. Claude and Codex run their commands in shells that skip your `~/.bashrc`, and Codex's shells are interactive, so bash would save their commands to `~/.bash_history` on exit and cut the file to its default 500 lines. T3 Code starts both with an empty `HISTFILE`, which every shell they open inherits, so bash saves nothing. Running `codex` or `claude` yourself outside T3 Code does not get this.

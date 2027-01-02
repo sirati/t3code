@@ -60,6 +60,7 @@ import {
   legacyAntigravityFamily,
   OPEN_MODEL_ACCESS_RELEASE,
 } from "../acp/AntigravityConfig.ts";
+import { AGENT_SHELL_HISTORY_ENVIRONMENT } from "../agentShellHistory.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { isLauncherExecutable } from "../localBinaryProbe.ts";
@@ -742,7 +743,7 @@ export const AntigravityDriver: ProviderDriver<
           installation: executable,
           profile,
           cwd,
-          baseEnv,
+          baseEnv: { ...baseEnv, ...AGENT_SHELL_HISTORY_ENVIRONMENT },
           auth,
           logFile,
         }),

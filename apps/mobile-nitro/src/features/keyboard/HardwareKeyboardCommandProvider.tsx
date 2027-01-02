@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread-reference";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import * as Atom from "effect/reactivity/Atom";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
@@ -18,8 +19,10 @@ import {
 } from "../../navigation/rootNavigation.ts";
 import { subscribeTabSplitLayout } from "../../navigation/splitView.ts";
 import { beginNewChat } from "../../state/newChat.ts";
+import { useEnvironmentScope } from "../../state/server.ts";
 import { environmentThreadShells } from "../../state/threads.ts";
 import { copyText, setHardwareKeyboardCommands, showToast } from "../../ui/uikit.ts";
+import { renameThread } from "../home/threadListActions.ts";
 import {
   commandPaletteOpenAtom,
   handleCommandPaletteKey,
@@ -50,6 +53,11 @@ export function HardwareKeyboardCommandProvider() {
   const activeThreadRef = activeRoute.threadRef;
   const activeThread = useAtomValue(
     activeThreadRef ? environmentThreadShells.threadShellAtom(activeThreadRef) : NO_THREAD,
+  );
+  const hasActiveThread = activeThread !== null;
+  const canOperateThread = useEnvironmentScope(
+    activeThreadRef?.environmentId ?? null,
+    AuthOrchestrationOperateScope,
   );
   const registrationVersion = useSyncExternalStore(
     subscribeToHardwareKeyboardCommandRegistrations,
@@ -102,11 +110,22 @@ export function HardwareKeyboardCommandProvider() {
       commands.add("files");
       commands.add("terminal");
       commands.add("review");
-      if (activeRoute.name !== "ThreadTerminal") commands.add("copyThreadReference");
+      if (activeRoute.name !== "ThreadTerminal") {
+        commands.add("copyThreadReference");
+        if (hasActiveThread && canOperateThread) commands.add("renameThread");
+      }
     }
     return [...commands];
+  }, [
+    activeRoute.name,
+    activeThreadRef,
+    canOperateThread,
+    hasActiveThread,
+    paletteOpen,
     // oxlint-disable-next-line react/memo-dependencies -- registrationVersion and splitControlsKey invalidate external command/split snapshots.
-  }, [activeRoute.name, activeThreadRef, paletteOpen, registrationVersion, splitControlsKey]);
+    registrationVersion,
+    splitControlsKey,
+  ]);
 
   const onCommand = useCallback(
     (command: HardwareKeyboardCommand) => {
@@ -131,6 +150,12 @@ export function HardwareKeyboardCommandProvider() {
           onDismiss: () => {},
         });
         setTimeout(dismiss, 2_500);
+        return;
+      }
+
+      if (command === "renameThread") {
+        if (activeThread === null || !canOperateThread) return;
+        void renameThread(activeThread);
         return;
       }
 
@@ -171,7 +196,7 @@ export function HardwareKeyboardCommandProvider() {
         openTabDetail("Chats", "ThreadReview", activeThreadRef);
       }
     },
-    [activeRoute.name, activeThreadRef, copyTarget],
+    [activeRoute.name, activeThread, activeThreadRef, canOperateThread, copyTarget],
   );
 
   useEffect(() => {

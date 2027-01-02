@@ -27,7 +27,11 @@ public final class T3KeyboardCommandsView: ExpoView {
   public override var inputView: UIView? { shortcutInputView }
 
   public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-    if action == #selector(openCommandPalette) || action == #selector(paletteNext) || action == #selector(palettePrevious) || action == #selector(paletteDismiss),
+    if action == #selector(renameThread),
+       window?.rootViewController?.presentedViewController != nil {
+      return false
+    }
+    if action == #selector(openCommandPalette) || action == #selector(paletteNext) || action == #selector(palettePrevious) || action == #selector(paletteDismiss) || action == #selector(renameThread),
        let input = window?.t3FirstResponder as? UITextInput,
        input.markedTextRange != nil {
       return false
@@ -56,6 +60,13 @@ public final class T3KeyboardCommandsView: ExpoView {
         modifiers: [.command, .shift],
         action: #selector(copyThreadReference),
         title: "Copy PR Link or Thread"
+      ),
+      enabledCommand(
+        "renameThread",
+        input: UIKeyCommand.f2,
+        modifiers: [],
+        action: #selector(renameThread),
+        title: "Rename Thread"
       ),
       enabledCommand("toggleSidebar", input: "\\", modifiers: .command, action: #selector(handleToggleSidebar), title: "Toggle Sidebar"),
       enabledCommand("cycleHost", input: "h", modifiers: [.command, .shift], action: #selector(cycleHost), title: "Next Machine"),
@@ -164,6 +175,7 @@ public final class T3KeyboardCommandsView: ExpoView {
   @objc private func openTerminal() { emit("terminal") }
   @objc private func openReview() { emit("review") }
   @objc private func copyThreadReference() { emit("copyThreadReference") }
+  @objc private func renameThread() { emit("renameThread") }
   @objc private func handleToggleSidebar() { emit("toggleSidebar") }
   @objc private func cycleHost() { emit("cycleHost") }
   @objc private func arrangeThreads() { emit("arrangeThreads") }

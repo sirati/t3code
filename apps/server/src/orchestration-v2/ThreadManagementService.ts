@@ -92,6 +92,7 @@ import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { isDirectUserMessage, providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as SideChatCacheForkService from "./SideChatCacheForkService.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
@@ -838,6 +839,9 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const sideChatCacheFork = yield* Effect.serviceOption(
+    SideChatCacheForkService.SideChatCacheForkService,
+  );
   const pinStore = yield* CliproxyAccountPinStore;
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
@@ -1083,9 +1087,11 @@ const make = Effect.gen(function* () {
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(
-        command.type === "thread.fork"
-          ? dispatchWithForkAffinity(command, () => orchestrator.dispatch(command))
-          : orchestrator.dispatch(command),
+        command.type === "message.dispatch" && Option.isSome(sideChatCacheFork)
+          ? sideChatCacheFork.value.dispatchMessage(command, () => orchestrator.dispatch(command))
+          : command.type === "thread.fork"
+            ? dispatchWithForkAffinity(command, () => orchestrator.dispatch(command))
+            : orchestrator.dispatch(command),
       ),
     );
     if (!observe || command.type !== "thread.visit" || !command.opened) return result;

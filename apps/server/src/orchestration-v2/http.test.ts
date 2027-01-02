@@ -15,6 +15,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
+import { EmergencyAckResult, EmergencyStatus } from "@t3tools/contracts/emergency";
 import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_HEADER,
@@ -25,7 +26,9 @@ import {
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
+  ThreadTitleInfo,
 } from "@t3tools/contracts/environmentHttp";
+import { OrchestratorMcpThreadSendResult } from "@t3tools/contracts/orchestratorMcp";
 import {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
@@ -74,6 +77,9 @@ import {
   ProjectEnrichmentService,
 } from "../project/ProjectEnrichmentService.ts";
 import * as OrchestrationHttp from "./http.ts";
+import * as EmergencyService from "./EmergencyService.ts";
+import * as GpuSwitchClient from "./GpuSwitchClient.ts";
+import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
 import * as ProxyLimitRecoveryWire from "./ProxyLimitRecoveryWire.ts";
 import { OrchestratorProjectionError } from "./Orchestrator.ts";
 import { EventSinkV2 } from "./EventSink.ts";
@@ -85,11 +91,16 @@ import {
   encodeThreadHistoryCursor,
   THREAD_HISTORY_DETACH_MIN_ROWS,
 } from "./threadHistoryPaging.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 class TranscriptTestApi extends HttpApi.make("environment").add(
   EnvironmentHttpApi.groups.orchestration,
 ) {}
+const decodeReceipt = Schema.decodeUnknownEffect(OrchestratorMcpThreadSendResult);
+const decodeEmergencyStatus = Schema.decodeUnknownEffect(EmergencyStatus);
+const decodeEmergencyAck = Schema.decodeUnknownEffect(EmergencyAckResult);
+const decodeThreadTitle = Schema.decodeUnknownEffect(ThreadTitleInfo);
 const decodeTranscript = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ThreadTranscript),
 );
@@ -163,25 +174,45 @@ const rolledBackRun = Schema.decodeSync(OrchestrationV2Run)({
   contextHandoffId: null,
 });
 
-// Serves the orchestration HTTP routes over real stores; `allowed` gates the read scope.
+// Exercise the HTTP routes against real stores with a selectable session grant.
 const serveOrchestrationHttp = (
-  allowed: () => boolean,
+  allowed: () => boolean | "notify" | "read-title",
   getThreadSnapshot?: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"],
 ) =>
   Effect.gen(function* () {
     const runtime = ProviderReplayHarness.layerWithRegistry(
       { name: "thread-transcript" },
-      ProviderAdapterRegistry.layerFromAdapters([]),
+      ProviderAdapterRegistry.layerSingle({
+        instanceId: thread.providerInstanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () =>
+          Effect.die("Notification acceptance does not start a provider in this fixture"),
+      }),
       { runEffectWorker: false },
+    );
+    const settingsLayer = ServerSettings.layerTest({});
+    const threadManagementLayer = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mergeAll(runtime, CommandReceiptStore.layer, settingsLayer)),
+    );
+    const emergencyLayer = EmergencyService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          runtime,
+          settingsLayer,
+          threadManagementLayer,
+          CliproxyRecovery.layer,
+          GpuSwitchClient.layer,
+          NodeCrypto.layer,
+        ),
+      ),
     );
     const services = yield* Layer.build(
       Layer.mergeAll(
         runtime,
-        ThreadManagementService.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(runtime, CommandReceiptStore.layer, ServerSettings.layerTest({})),
-          ),
-        ),
+        threadManagementLayer,
+        emergencyLayer,
         OrchestrationEventStore.layer,
         ProjectStore.layer,
       ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
@@ -214,7 +245,15 @@ const serveOrchestrationHttp = (
                 sessionId: AuthSessionId.make("test-session"),
                 subject: "test",
                 method: "bearer-access-token",
-                scopes: new Set<AuthEnvironmentScope>(allowed() ? ["orchestration:read"] : []),
+                scopes: new Set<AuthEnvironmentScope>(
+                  allowed() === "notify"
+                    ? ["threads:notify"]
+                    : allowed() === "read-title"
+                      ? ["threads:read-title"]
+                      : allowed()
+                        ? ["orchestration:read"]
+                        : [],
+                ),
               }),
             ),
           ),
@@ -254,12 +293,249 @@ const serveOrchestrationHttp = (
       ),
       Layer.provide(HttpPlatform.layer),
       Layer.provide(Etag.layerWeak),
-      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
     const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
     return { services, eventSink, handler };
   });
+
+it.effect("accepts a warning once, keeps read access separate and never runs slash commands", () =>
+  Effect.gen(function* () {
+    let grant: boolean | "notify" = true;
+    const { handler, services } = yield* serveOrchestrationHttp(() => grant);
+    const post = (message: string, id = thread.id, clientRequestId = "build-1") =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${id}/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ message, clientRequestId }),
+          }),
+        ),
+      );
+    expect((yield* post("warning")).status).toBe(403);
+    grant = "notify";
+    const transcript = yield* Effect.promise(() =>
+      handler(
+        new Request(`http://localhost/api/orchestration/threads/${thread.id}/transcript`, {
+          headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+        }),
+      ),
+    );
+    expect(transcript.status).toBe(403);
+    expect((yield* post("warning", ThreadId.make("unknown"))).status).toBe(404);
+    expect((yield* post("  ")).status).toBe(400);
+    const first = yield* post("/logout");
+    expect(first.status).toBe(200);
+    const receipt = yield* decodeReceipt(yield* Effect.promise(() => first.json()));
+    expect(receipt).toMatchObject({ threadId: thread.id, delivery: "started" });
+    const retry = yield* post("/logout");
+    expect(yield* Effect.promise(() => retry.json())).toMatchObject({
+      messageId: receipt.messageId,
+    });
+    expect((yield* post("different warning")).status).toBe(400);
+    const queued = yield* post("build failed", thread.id, "build-2");
+    expect(yield* Effect.promise(() => queued.json())).toMatchObject({ delivery: "queued" });
+    const service = Context.get(services, ThreadManagementService.ThreadManagementService);
+    const records = yield* service.getThreadRecords(thread.id, ["messages"]);
+    expect(records.messages.map((m) => m.text)).toEqual([
+      "[External notification] /logout",
+      "[External notification] build failed",
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "returns thread titles and subagent parent info only for threads:read-title without transcript access",
+  () =>
+    Effect.gen(function* () {
+      let grant: boolean | "notify" | "read-title" = true;
+      const { handler, eventSink } = yield* serveOrchestrationHttp(() => grant);
+      const localSubagentId = ThreadId.make("subagent-local");
+      const orphanSubagentId = ThreadId.make("subagent-orphan");
+      const deletedParentId = ThreadId.make("deleted-parent");
+      const remoteSubagentId = ThreadId.make("subagent-remote");
+      const forkedThreadId = ThreadId.make("forked-thread");
+      const remoteEnvId = EnvironmentId.make("remote-host");
+      const remoteParentId = ThreadId.make("remote-parent");
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("create-local-subagent"),
+            type: "thread.created" as const,
+            threadId: localSubagentId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: localSubagentId,
+              title: "Local worker",
+              lineage: {
+                rootThreadId: thread.id,
+                parentThreadId: thread.id,
+                relationshipToParent: "subagent" as const,
+              },
+            },
+          },
+          {
+            id: EventId.make("create-deleted-parent"),
+            type: "thread.created" as const,
+            threadId: deletedParentId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: deletedParentId,
+              title: "Gone parent",
+              lineage: {
+                rootThreadId: deletedParentId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+              deletedAt: now,
+            },
+          },
+          {
+            id: EventId.make("create-orphan-subagent"),
+            type: "thread.created" as const,
+            threadId: orphanSubagentId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: orphanSubagentId,
+              title: "Orphan worker",
+              lineage: {
+                rootThreadId: deletedParentId,
+                parentThreadId: deletedParentId,
+                relationshipToParent: "subagent" as const,
+              },
+            },
+          },
+          {
+            id: EventId.make("create-remote-subagent"),
+            type: "thread.created" as const,
+            threadId: remoteSubagentId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: remoteSubagentId,
+              title: "Remote worker",
+              lineage: {
+                rootThreadId: remoteSubagentId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+              delegatedFrom: {
+                environmentId: remoteEnvId,
+                threadId: remoteParentId,
+                title: "Coordinator on laptop",
+              },
+            },
+          },
+          {
+            id: EventId.make("create-forked-thread"),
+            type: "thread.created" as const,
+            threadId: forkedThreadId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: forkedThreadId,
+              title: "Forked branch",
+              lineage: {
+                rootThreadId: thread.id,
+                parentThreadId: thread.id,
+                relationshipToParent: "fork" as const,
+              },
+            },
+          },
+        ],
+      });
+
+      const getTitle = (id: ThreadId) =>
+        Effect.promise(() =>
+          handler(new Request(`http://localhost/api/orchestration/threads/${id}/title`)),
+        );
+
+      // orchestration:read, threads:notify, and empty grants are all refused on /title.
+      expect((yield* getTitle(thread.id)).status).toBe(403);
+      grant = "notify";
+      expect((yield* getTitle(thread.id)).status).toBe(403);
+      grant = false;
+      expect((yield* getTitle(thread.id)).status).toBe(403);
+
+      // threads:read-title allows /title, while keeping /transcript and /messages forbidden.
+      grant = "read-title";
+      const transcript = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${thread.id}/transcript`, {
+            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+          }),
+        ),
+      );
+      expect(transcript.status).toBe(403);
+      const notify = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${thread.id}/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ message: "warning" }),
+          }),
+        ),
+      );
+      expect(notify.status).toBe(403);
+
+      expect((yield* getTitle(ThreadId.make("unknown"))).status).toBe(404);
+      expect((yield* getTitle(deletedParentId)).status).toBe(404);
+
+      const rootResponse = yield* getTitle(thread.id);
+      expect(rootResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => rootResponse.json()))).toEqual({
+        threadId: thread.id,
+        title: thread.title,
+        isSubagent: false,
+        parent: null,
+      });
+
+      const forkResponse = yield* getTitle(forkedThreadId);
+      expect(forkResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => forkResponse.json()))).toEqual({
+        threadId: forkedThreadId,
+        title: "Forked branch",
+        isSubagent: false,
+        parent: null,
+      });
+
+      const localResponse = yield* getTitle(localSubagentId);
+      expect(localResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => localResponse.json()))).toEqual({
+        threadId: localSubagentId,
+        title: "Local worker",
+        isSubagent: true,
+        parent: { threadId: thread.id, title: thread.title },
+      });
+
+      const orphanResponse = yield* getTitle(orphanSubagentId);
+      expect(orphanResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => orphanResponse.json()))).toEqual({
+        threadId: orphanSubagentId,
+        title: "Orphan worker",
+        isSubagent: true,
+        parent: { threadId: deletedParentId, title: null },
+      });
+
+      const remoteResponse = yield* getTitle(remoteSubagentId);
+      expect(remoteResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => remoteResponse.json()))).toEqual({
+        threadId: remoteSubagentId,
+        title: "Remote worker",
+        isSubagent: true,
+        parent: {
+          threadId: remoteParentId,
+          title: "Coordinator on laptop",
+          environmentId: remoteEnvId,
+        },
+      });
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
 
 it.effect("exports full history with size, scope, and missing-thread checks", () =>
   Effect.gen(function* () {
@@ -2021,4 +2297,113 @@ it.effect(
       expect(start.detached).toBe(true);
       expect(start.items[0]?.sourceItemId).toBe("item:compat:u");
     }),
+);
+
+it.effect("enforces auth scopes and handles lifecycle for emergency HTTP endpoints", () =>
+  Effect.gen(function* () {
+    let grant: boolean | "notify" | "read-title" = false;
+    const { handler } = yield* serveOrchestrationHttp(() => grant);
+
+    const postTrigger = (threadId: ThreadId, payload: Record<string, unknown>) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${threadId}/emergency`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        ),
+      );
+    const postAck = (emergencyId: string, payload: Record<string, unknown> = {}) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/emergency/${emergencyId}/ack`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        ),
+      );
+    const getStatus = (emergencyId: string) =>
+      Effect.promise(() =>
+        handler(new Request(`http://localhost/api/orchestration/emergency/${emergencyId}`)),
+      );
+
+    const triggerBody = {
+      emergencyId: "emg-http-1",
+      source: "gpu-switch",
+      reason: "watchdog_alert",
+      message: "GPU job stalled",
+    };
+
+    // Empty scope rejected on all 3 endpoints.
+    expect((yield* postTrigger(thread.id, triggerBody)).status).toBe(403);
+    expect((yield* postAck("emg-http-1")).status).toBe(403);
+    expect((yield* getStatus("emg-http-1")).status).toBe(403);
+
+    // orchestration:read rejected on POST endpoints, allowed on GET (404 for unknown).
+    grant = true;
+    expect((yield* postTrigger(thread.id, triggerBody)).status).toBe(403);
+    expect((yield* postAck("emg-http-1")).status).toBe(403);
+    expect((yield* getStatus("unknown-emg")).status).toBe(404);
+
+    // threads:notify accepted on trigger, get, and ack.
+    grant = "notify";
+    expect((yield* postTrigger(ThreadId.make("missing-thread"), triggerBody)).status).toBe(404);
+    expect((yield* postAck("unknown-emg")).status).toBe(404);
+
+    const triggered = yield* postTrigger(thread.id, triggerBody);
+    expect(triggered.status).toBe(200);
+    const triggeredBody = yield* decodeEmergencyStatus(
+      yield* Effect.promise(() => triggered.json()),
+    );
+    expect(triggeredBody).toMatchObject({
+      emergencyId: "emg-http-1",
+      threadId: thread.id,
+      source: "gpu-switch",
+      reason: "watchdog_alert",
+    });
+
+    // GET works with both threads:notify and orchestration:read.
+    const statusWithNotify = yield* getStatus("emg-http-1");
+    expect(statusWithNotify.status).toBe(200);
+    expect(
+      (yield* decodeEmergencyStatus(yield* Effect.promise(() => statusWithNotify.json())))
+        .emergencyId,
+    ).toBe("emg-http-1");
+
+    grant = true;
+    const statusWithRead = yield* getStatus("emg-http-1");
+    expect(statusWithRead.status).toBe(200);
+    expect(
+      (yield* decodeEmergencyStatus(yield* Effect.promise(() => statusWithRead.json())))
+        .emergencyId,
+    ).toBe("emg-http-1");
+
+    // POST /ack requires threads:notify and transitions status to acknowledged.
+    expect((yield* postAck("emg-http-1", { note: "denied" })).status).toBe(403);
+    grant = "notify";
+    const acked = yield* postAck("emg-http-1", {
+      acknowledgedBy: "gpu-switch-cli",
+      note: "Operator acknowledged",
+    });
+    expect(acked.status).toBe(200);
+    expect(yield* decodeEmergencyAck(yield* Effect.promise(() => acked.json()))).toMatchObject({
+      emergencyId: "emg-http-1",
+      acknowledged: true,
+      state: "acknowledged",
+      acknowledgedBy: "gpu-switch-cli",
+    });
+
+    const afterAck = yield* getStatus("emg-http-1");
+    expect(afterAck.status).toBe(200);
+    expect(
+      yield* decodeEmergencyStatus(yield* Effect.promise(() => afterAck.json())),
+    ).toMatchObject({
+      emergencyId: "emg-http-1",
+      state: "acknowledged",
+      acknowledgedBy: "gpu-switch-cli",
+      ackNote: "Operator acknowledged",
+    });
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

@@ -238,6 +238,7 @@
     "./state/synced-setting-convergence": "./src/state/syncedSettingConvergence.ts",
     "./state/optimistic-synced-settings": "./src/state/optimisticSyncedSettings.ts",
     "./state/thread-views-sync": "./src/state/threadViewsSync.ts",
+    "./state/emergency-settings": "./src/state/emergencySettings.ts",
     "./state/shell": "./src/state/shell.ts",
     "./state/unstarted-thread-model": "./src/state/unstartedThreadModel.ts",
     "./state/issue-trackers": "./src/state/issueTrackers.ts",

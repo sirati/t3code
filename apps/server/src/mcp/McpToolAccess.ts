@@ -478,6 +478,7 @@ const THREAD_ONLY = new Set<unknown>([
   McpInvocationContext.captainsOnly,
   McpInvocationContext.scheduledReminderForkOnly,
   McpInvocationContext.turnCompletionVerifierOnly,
+  McpInvocationContext.emergencyActiveOnly,
 ]);
 
 /**

@@ -275,6 +275,8 @@ export interface SettingsClient {
   readonly workspaceProfiles?: boolean;
   /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
+  /** Client renders transient provider-error auto-retry natively instead of vanilla fallback. */
+  readonly providerErrorRecovery?: boolean;
 }
 
 export function redactServerSettingsForClient(

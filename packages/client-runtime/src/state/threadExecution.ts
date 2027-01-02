@@ -637,7 +637,11 @@ export function deriveUsageLimitNoticeRows(
   projection: ThreadStructure,
 ): UsageLimitNoticeRows | null {
   const runtime = deriveThreadStructureRuntime(projection);
-  if (runtime?.status !== "failed" || runtime.lastErrorClass !== "usage_limit") {
+  if (
+    runtime?.status !== "failed" ||
+    runtime.lastErrorClass !== "usage_limit" ||
+    isProviderErrorRecovery(projection.thread.limitRecovery)
+  ) {
     return null;
   }
   const run = presentedLatestRun(projection);
@@ -692,6 +696,57 @@ export function withoutUsageLimitNoticeRows<
       item.type === "assistant_message" &&
       PROVIDER_LIMIT_NOTICE.test(item.text.trim()));
   return rows.some(hidden) ? rows.filter((row) => !hidden(row)) : rows;
+}
+
+export function isProviderErrorRecovery(
+  recovery: OrchestrationV2LimitRecovery | null | undefined,
+): boolean {
+  return recovery?.source === "provider_error";
+}
+
+export function providerErrorRetryRemainingSeconds(
+  resetAt: string | null | undefined,
+  nowMs: number,
+): number {
+  if (resetAt == null) return 0;
+  const resetMs = Date.parse(resetAt);
+  if (!Number.isFinite(resetMs) || resetMs <= nowMs) return 0;
+  return Math.ceil((resetMs - nowMs) / 1000);
+}
+
+export function isActiveProviderErrorRecovery(input: {
+  readonly status: string | null | undefined;
+  readonly runId: RunId | null | undefined;
+  readonly settled: boolean;
+  readonly recovery: OrchestrationV2LimitRecovery | null | undefined;
+}): boolean {
+  return (
+    input.status === "failed" &&
+    !input.settled &&
+    input.runId != null &&
+    isProviderErrorRecovery(input.recovery) &&
+    input.recovery?.runId === input.runId &&
+    input.recovery.autoResume === true &&
+    input.recovery.resetAt !== null
+  );
+}
+
+export function formatProviderErrorRetryStatus(
+  remainingSeconds: number,
+  resolve: M = mSource,
+): string {
+  if (remainingSeconds <= 0) {
+    return resolve(msg("Provider error, retrying now..."));
+  }
+  return resolve(
+    msg`Provider error, retrying in ${plural(
+      { seconds: remainingSeconds },
+      {
+        one: part`${{ seconds: remainingSeconds }} second`,
+        other: part`${{ seconds: remainingSeconds }} seconds`,
+      },
+    )}`,
+  );
 }
 
 /** Whether a usage-limit recovery holds the thread's snooze, so its notice offers Wake now. */

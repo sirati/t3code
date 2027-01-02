@@ -519,6 +519,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "attachment-discard",
   ),
   t3_thread_send_attachments: tool(["Send", "Sending", "Sent", "attachments"], "attachment-send"),
+  t3_emergency_ack: tool(
+    ["Acknowledge", "Acknowledging", "Acknowledged", "an emergency"],
+    "thread-send",
+  ),
   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),

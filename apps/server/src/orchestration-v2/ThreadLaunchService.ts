@@ -168,6 +168,8 @@ export interface ThreadLaunchInput {
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
   /** Caller records explicit workspace ownership itself. */
   readonly skipWorkspaceAffinity?: boolean | undefined;
+  /** Attach this thread as a server-managed subagent under a parent thread. */
+  readonly subagentParent?: { readonly parentThreadId: ThreadId; readonly rootThreadId: ThreadId };
 }
 
 type PreparationInput = Pick<
@@ -1830,6 +1832,9 @@ const make = Effect.gen(function* () {
               ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
               ...(input.spawnedBy === undefined ? {} : { spawnedBy: input.spawnedBy }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
+              ...(input.subagentParent === undefined
+                ? {}
+                : { subagentParent: input.subagentParent }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
               ...(initialMessage === undefined

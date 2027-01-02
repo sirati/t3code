@@ -51,6 +51,7 @@ vi.mock("../../state/preferences", () => ({
   saveMobilePreferences: {},
 }));
 vi.mock("./components/AutoSettleDaysField", () => ({ AutoSettleDaysField: () => null }));
+vi.mock("./components/EmergencyWorkersSection", () => ({ EmergencyWorkersSection: () => null }));
 vi.mock("./components/IssueTrackerList", () => ({ IssueTrackerList: () => null }));
 vi.mock("./components/SourceControlAccounts", () => ({ ProjectAccountSection: () => null }));
 vi.mock("./components/VersionControlSection", () => ({ VersionControlSection: () => null }));

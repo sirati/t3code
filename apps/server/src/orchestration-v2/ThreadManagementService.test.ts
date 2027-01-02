@@ -39,6 +39,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -57,6 +58,7 @@ import {
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -2558,3 +2560,310 @@ it.effect("item, timeline and transcript reads carry a running command's live ou
     }),
   );
 });
+
+it.effect(
+  "sendToThread mode=steer starts idle threads, queues starting/waiting runs cleanly, steers running turns, and still blocks on live questions",
+  () => {
+    const projectId = ProjectId.make("project:thread-management:steer-idle");
+    const idleThreadId = ThreadId.make("thread:thread-management:steer-idle");
+    const waitingThreadId = ThreadId.make("thread:thread-management:steer-waiting");
+    const nonSteerableId = ProviderInstanceId.make("claudeAgent");
+    const nonSteerableThreadId = ThreadId.make("thread:thread-management:steer-non-steerable");
+    const nonSteerableCapabilities = {
+      ...CodexProviderCapabilities,
+      turns: {
+        ...CodexProviderCapabilities.turns,
+        supportsActiveSteering: false,
+        supportsSteeringByInterruptRestart: false,
+        supportsQueuedMessages: true,
+      },
+    };
+    const steeredTexts: Array<string> = [];
+    const liveAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+      instanceId: codexInstanceId,
+      driver,
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+      openSession: (input) =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          return {
+            instanceId: codexInstanceId,
+            driver,
+            providerSessionId: input.providerSessionId,
+            providerSession: {
+              id: input.providerSessionId,
+              driver,
+              providerInstanceId: codexInstanceId,
+              status: "ready",
+              cwd: input.runtimePolicy.cwd ?? process.cwd(),
+              model: modelSelection.model,
+              capabilities: CodexProviderCapabilities,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+            events: Stream.fromQueue(events),
+            ensureThread: ({ threadId: appThreadId }) =>
+              Effect.succeed({
+                id: ProviderThreadId.make(`provider-thread:${appThreadId}`),
+                driver,
+                providerInstanceId: codexInstanceId,
+                providerSessionId: input.providerSessionId,
+                appThreadId,
+                ownerNodeId: null,
+                nativeThreadRef: { driver, nativeId: `native:${appThreadId}`, strength: "strong" },
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: null,
+                lastRunOrdinal: null,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              }),
+            resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+            startTurn: (turn) =>
+              Queue.offer(events, {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: {
+                  id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                  providerThreadId: turn.providerThread.id,
+                  nodeId: turn.rootNodeId,
+                  runAttemptId: turn.attemptId,
+                  nativeTurnRef: null,
+                  ordinal: turn.providerTurnOrdinal,
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              }).pipe(Effect.asVoid),
+            steerTurn: (steer) =>
+              Effect.sync(() => {
+                steeredTexts.push(steer.message.text);
+              }),
+            interruptTurn: () => Effect.void,
+            respondToRuntimeRequest: () => Effect.die("unused"),
+            readThreadSnapshot: () => Effect.die("unused"),
+            rollbackThread: () => Effect.die("unused"),
+            forkThread: () => Effect.die("unused"),
+          };
+        }),
+    };
+    const nonSteerableAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+      instanceId: nonSteerableId,
+      driver,
+      getCapabilities: () => Effect.succeed(nonSteerableCapabilities),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+      openSession: () => Effect.die("unused"),
+    };
+    const layer = makeLayer({
+      adapters: [liveAdapter, nonSteerableAdapter],
+    });
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+
+      const createThread = (
+        threadId: ThreadId,
+        selection: { instanceId: ProviderInstanceId; model: string } = modelSelection,
+      ) =>
+        orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId,
+          title: threadId,
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+      yield* createThread(idleThreadId);
+      yield* createThread(waitingThreadId);
+      yield* createThread(nonSteerableThreadId, {
+        instanceId: nonSteerableId,
+        model: "gpt-5.4",
+      });
+
+      // 1. mode: "steer" on an idle thread starts a new turn immediately instead of failing.
+      const started = yield* threads.sendToThread({
+        projectId,
+        threadId: idleThreadId,
+        commandId: CommandId.make("steer:idle"),
+        messageId: MessageId.make("msg:steer:idle"),
+        text: "Wake idle thread",
+        attachments: [],
+        mode: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      expect(started.delivery).toBe("started");
+      expect(started.run.status).toBe("starting");
+
+      // 2. mode: "steer" while the first run is still starting parks cleanly for deferred steer.
+      const parked = yield* threads.sendToThread({
+        projectId,
+        threadId: idleThreadId,
+        commandId: CommandId.make("steer:starting"),
+        messageId: MessageId.make("msg:steer:starting"),
+        text: "Steer once running",
+        attachments: [],
+        mode: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      expect(parked.delivery).toBe("queued");
+      expect(parked.run.status).toBe("queued");
+      expect(parked.run.steerWhenReadyRunId).toBe(started.run.id);
+
+      // 3. Once the turn is running, mode: "steer" steers it directly.
+      const turnRunning = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.threadId === idleThreadId &&
+            event.type === "provider-turn.updated" &&
+            event.payload.status === "running",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        (effect) => Effect.forkScoped(effect, { startImmediately: true }),
+      );
+      yield* worker.drain();
+      yield* Fiber.join(turnRunning);
+
+      const steered = yield* threads.sendToThread({
+        projectId,
+        threadId: idleThreadId,
+        commandId: CommandId.make("steer:running"),
+        messageId: MessageId.make("msg:steer:running"),
+        text: "Steer live turn",
+        attachments: [],
+        mode: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      expect(steered.delivery).toBe("steered");
+      expect(steered.run.id).toBe(started.run.id);
+      yield* worker.drain();
+      expect(steeredTexts.some((text) => text.includes("Steer live turn"))).toBe(true);
+
+      // 4. A running turn blocked on a live user question still fails with OrchestratorSteerBlockedByQuestionError.
+      const liveProjection = yield* orchestrator.getThreadProjection(idleThreadId);
+      const runningTurn = liveProjection.providerTurns.find((turn) => turn.status === "running")!;
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("steer:live-question"),
+            type: "runtime-request.updated",
+            threadId: idleThreadId,
+            runId: started.run.id,
+            occurredAt: now,
+            payload: {
+              id: RuntimeRequestId.make("req:live-question"),
+              nodeId: started.run.rootNodeId!,
+              providerTurnId: runningTurn.id,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "pending",
+              responseCapability: {
+                type: "live",
+                providerSessionId: liveProjection.providerSessions[0]!.id,
+              },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          },
+        ],
+      });
+      const blocked = yield* threads
+        .sendToThread({
+          projectId,
+          threadId: idleThreadId,
+          commandId: CommandId.make("steer:blocked-by-question"),
+          messageId: MessageId.make("msg:steer:blocked-by-question"),
+          text: "Do not answer the question",
+          attachments: [],
+          mode: "steer",
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(Effect.flip);
+      expect(blocked._tag).toBe("OrchestratorSteerBlockedByQuestionError");
+
+      // 5. mode: "steer" against a starting run on a provider that cannot steer queues cleanly.
+      const nonSteerableStart = yield* threads.sendToThread({
+        projectId,
+        threadId: nonSteerableThreadId,
+        commandId: CommandId.make("non-steerable:first"),
+        messageId: MessageId.make("msg:non-steerable:first"),
+        text: "Start non-steerable",
+        attachments: [],
+        mode: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      expect(nonSteerableStart.delivery).toBe("started");
+      const nonSteerableFollowup = yield* threads.sendToThread({
+        projectId,
+        threadId: nonSteerableThreadId,
+        commandId: CommandId.make("non-steerable:second"),
+        messageId: MessageId.make("msg:non-steerable:second"),
+        text: "Queue behind non-steerable starting run",
+        attachments: [],
+        mode: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      expect(nonSteerableFollowup.delivery).toBe("queued");
+      expect(nonSteerableFollowup.run.steerWhenReadyRunId).toBeUndefined();
+
+      // 6. mode: "steer" against a waiting run (awaiting checkpoint capture) queues cleanly.
+      const waitingFirst = yield* threads.sendToThread({
+        projectId,
+        threadId: waitingThreadId,
+        commandId: CommandId.make("waiting:first"),
+        messageId: MessageId.make("msg:waiting:first"),
+        text: "Initial turn",
+        attachments: [],
+        mode: "auto",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("waiting:run-waiting"),
+            type: "run.updated",
+            threadId: waitingThreadId,
+            runId: waitingFirst.run.id,
+            occurredAt: now,
+            payload: { ...waitingFirst.run, status: "waiting", startedAt: now },
+          },
+        ],
+      });
+      const waitingSteer = yield* threads.sendToThread({
+        projectId,
+        threadId: waitingThreadId,
+        commandId: CommandId.make("waiting:steer"),
+        messageId: MessageId.make("msg:waiting:steer"),
+        text: "Follow up after waiting run",
+        attachments: [],
+        mode: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      expect(waitingSteer.delivery).toBe("queued");
+    }).pipe(Effect.provide(layer));
+  },
+);

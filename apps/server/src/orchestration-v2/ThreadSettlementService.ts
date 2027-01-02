@@ -53,6 +53,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+} from "@t3tools/shared/orchestrationV2ThreadError";
+import { hasNewerNonCancelledRun, isQualifyingProviderErrorFailure } from "./providerErrorRetry.ts";
 import { limitRecoveryCommand, recoveryMatchesLatestRun } from "./usageLimitRecovery.ts";
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt"> & {
@@ -542,6 +547,39 @@ export const make = Effect.gen(function* () {
                 (arm?.type === "thread.metadata.update" && arm.limitRecovery?.autoResume === true)
               ) {
                 return null;
+              }
+            }
+            if (thread.latestRunId !== null) {
+              const records = yield* projections
+                .getThreadRecords(thread.id, ["runs", "turnItems"], {
+                  turnItemTypes: ["error"],
+                  turnItemRunId: thread.latestRunId,
+                })
+                .pipe(Effect.orElseSucceed(() => null));
+              if (records !== null) {
+                const latest = latestExecutedRun(records.runs);
+                const latestFailure = latestRootProviderFailure(latest, records.turnItems);
+                const armedProviderError =
+                  records.thread.limitRecovery?.source === "provider_error" &&
+                  records.thread.limitRecovery.autoResume &&
+                  records.thread.limitRecovery.runId === thread.latestRunId;
+                const pendingProviderErrorArm =
+                  latest?.status === "failed" &&
+                  latest.id === thread.latestRunId &&
+                  latest.providerErrorRetryOfRunId === undefined &&
+                  records.thread.providerInstanceId === latest.providerInstanceId &&
+                  !hasNewerNonCancelledRun(records.runs, latest) &&
+                  isQualifyingProviderErrorFailure(latestFailure) &&
+                  !(
+                    records.thread.limitRecovery?.runId === latest.id &&
+                    !records.thread.limitRecovery.autoResume
+                  ) &&
+                  !(yield* projections
+                    .hasRunInterruptRequest(thread.id, latest.id)
+                    .pipe(Effect.orElseSucceed(() => true)));
+                if (armedProviderError || pendingProviderErrorArm) {
+                  return null;
+                }
               }
             }
           }

@@ -42,7 +42,10 @@ import {
 import { DeviceToolError } from "@t3tools/contracts/device";
 import { managedCapabilityDenial } from "@t3tools/contracts/managedPolicy";
 import { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
-import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
+  EMERGENCY_ACK_TOOL_NAME_SET,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts/orchestratorMcp";
 import {
   type PreviewAutomationConsoleEntry,
   PreviewAutomationError,
@@ -64,6 +67,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as AgentPullRequestEnds from "../orchestration-v2/AgentPullRequestEnds.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
+import * as EmergencyService from "../orchestration-v2/EmergencyService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as TurnCompletionVerifierService from "../orchestration-v2/TurnCompletionVerifierService.ts";
 import * as ScheduledReminderForkService from "../scheduledTasks/ScheduledReminderForkService.ts";
@@ -149,6 +153,8 @@ import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
 import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
 import * as IssuesHandlers from "./toolkits/issues/handlers.ts";
 import { IssuesToolkit } from "./toolkits/issues/tools.ts";
+import * as EmergencyHandlers from "./toolkits/emergency/handlers.ts";
+import { EmergencyAckToolkit } from "./toolkits/emergency/tools.ts";
 import * as DeviceHandlers from "./toolkits/device/handlers.ts";
 import {
   DeviceScreenshotTool,
@@ -424,6 +430,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const emergencyService = yield* Effect.serviceOption(EmergencyService.EmergencyService);
   // The descriptor reads files, and every forwarded call passes here.
   const environmentLabel = yield* Effect.cachedWithTTL(
     Option.isNone(environment)
@@ -598,6 +605,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined || Option.isNone(turnCompletionVerifier)
         ? undefined
         : yield* turnCompletionVerifier.value.getVerifierSession(limited.thread.threadId);
+    const emergencyActive =
+      limited.thread === undefined || Option.isNone(emergencyService)
+        ? false
+        : yield* emergencyService.value.hasActiveEmergencyForThread(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -631,6 +642,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
               parentRunId: verifierSession.parentRunId,
             },
           }),
+      ...(emergencyActive ? { emergencyActive: true as const } : {}),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1981,6 +1993,11 @@ export const layerScheduledReminderToolkit = servedToolkitRegistration(
   ScheduledReminderHandlers.layer,
 );
 
+export const layerEmergencyAckToolkit = servedToolkitRegistration(
+  EmergencyAckToolkit,
+  EmergencyHandlers.layer,
+);
+
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
   DeviceHandlers.layerStandard,
@@ -2321,6 +2338,9 @@ const layerDeferredListing = McpServer.visibility(
       ) {
         return true;
       }
+      if (scopeValue?.emergencyActive === true && EMERGENCY_ACK_TOOL_NAME_SET.has(target)) {
+        return true;
+      }
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&
@@ -2415,6 +2435,7 @@ export const layer = layerMcpTransport(
     layerTools,
     layerScheduledReminderToolkit,
     layerTurnCompletionVerifierToolkit,
+    layerEmergencyAckToolkit,
     layerToolSearch,
     layerMilestoneEvents,
   ).pipe(Layer.provide(ToolFailures.layer)),

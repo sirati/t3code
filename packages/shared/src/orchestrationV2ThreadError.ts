@@ -224,6 +224,9 @@ export function usageLimitNoticeResetAt(input: {
   const { runId, resetAt, stoppedAtMs, recovery, snoozedUntilMs, nowMs } = input;
   if (runId != null && recovery?.runId === runId && recovery.resetAt !== null) {
     const retryMs = Date.parse(recovery.resetAt);
+    if (recovery.source === "provider_error" && recovery.autoResume && Number.isFinite(retryMs)) {
+      return recovery.resetAt;
+    }
     const armed =
       recovery.autoResume ||
       (recovery.snooze === true && snoozedUntilMs === retryMs && retryMs > nowMs);

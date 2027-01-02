@@ -49,6 +49,7 @@ import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -153,7 +154,7 @@ import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as CaptainClaims from "./peer/CaptainClaims.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
-import type * as Arr from "effect/Array";
+import * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Base64 from "effect/encoding/Base64";
@@ -1498,6 +1499,7 @@ function readSettingsClient(url: URL) {
     secretReferences: capabilities.includes(SETTINGS_SECRET_REFERENCES_CAPABILITY),
     httpUsageLimitSources: capabilities.includes(HTTP_USAGE_LIMIT_SOURCES_CAPABILITY),
     workspaceProfiles: capabilities.includes(WORKSPACE_PROFILES_CAPABILITY),
+    providerErrorRecovery: capabilities.includes(PROVIDER_ERROR_RECOVERY_CAPABILITY),
   };
 }
 
@@ -1624,6 +1626,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       readonly acceptCompactItemBodies?: boolean;
       readonly acceptPrunedOffWindowMessages?: boolean;
       readonly acceptHistoryGap?: boolean;
+      readonly providerErrorRecovery?: boolean;
     },
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
@@ -1702,10 +1705,16 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                 projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
               };
             })();
-        return { snapshotSequence, snapshotItem };
+        return { snapshotItem, snapshotSequence };
       },
     );
 
+    const needsSnapshotReplacement = (item: OrchestrationV2ThreadStreamItem) =>
+      (item.kind === "event" && item.event.type === "subagent.reparented") ||
+      (input.providerErrorRecovery !== true &&
+        item.kind === "event" &&
+        item.event.type === "thread.metadata-updated" &&
+        item.event.payload.limitRecovery?.source === "provider_error");
     const eventStreamFrom = (afterSequence: number) =>
       threadManagement
         .streamStoredEventsFrom({
@@ -1718,8 +1727,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           Stream.mapError(
             threadError(`Failed while streaming orchestration V2 thread ${input.threadId}`),
           ),
-          // Subagent reparenting removes/inserts parent records that have no incremental delete
-          // wire event; emit a standard snapshot so vanilla clients replace the projection cleanly.
+          // Subagent reparenting and vanilla provider-error recovery require a snapshot replacement.
           // Preserve chunk boundaries so downstream text-delta coalescing keeps chunking intact.
           Stream.mapArrayEffect(
             (
@@ -1728,9 +1736,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
               OrchestrationV2GetThreadProjectionError
             > =>
-              items.some(
-                (item) => item.kind === "event" && item.event.type === "subagent.reparented",
-              )
+              items.some(needsSnapshotReplacement)
                 ? Effect.forEach(
                     items,
                     (
@@ -1739,15 +1745,16 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                       OrchestrationV2ThreadStreamItem,
                       OrchestrationV2GetThreadProjectionError
                     > =>
-                      item.kind === "event" && item.event.type === "subagent.reparented"
+                      needsSnapshotReplacement(item)
                         ? loadThreadSnapshotItem().pipe(
                             Effect.map(({ snapshotItem }) => snapshotItem),
                           )
                         : Effect.succeed(item),
                   ).pipe(
-                    Effect.map(
-                      (mapped) =>
-                        mapped as Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
+                    Effect.map((replaced) =>
+                      Arr.isReadonlyArrayNonEmpty(replaced)
+                        ? replaced
+                        : (items as Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>),
                     ),
                   )
                 : Effect.succeed(items),
@@ -1797,7 +1804,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ).pipe(Stream.concat(eventStreamFrom(liveAfterSequence)), withLiveDedupe);
 
     const snapshotThenLive = Effect.fn("ws.orchestrationV2.threadSnapshotThenLive")(function* () {
-      const { snapshotSequence, snapshotItem } = yield* loadThreadSnapshotItem();
+      const { snapshotItem, snapshotSequence } = yield* loadThreadSnapshotItem();
       return initialThenLive([snapshotItem], snapshotSequence);
     });
 
@@ -3267,12 +3274,16 @@ export const layerAuthAccessWsRpc = (currentSessionId: AuthSessionId) =>
   );
 
 const layerOrchestrationReadWsRpcForClient = (
-  settingsClient: ServerSettings.SettingsClient = { secretReferences: false },
+  settingsClient: ServerSettings.SettingsClient = {
+    secretReferences: false,
+    providerErrorRecovery: true,
+  },
   currentSessionId?: AuthSessionId,
 ) =>
   OrchestrationReadWsRpcGroup.toLayer(
     Effect.gen(function* () {
       const workspaceProfiles = settingsClient.workspaceProfiles === true;
+      const providerErrorRecovery = settingsClient.providerErrorRecovery === true;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -3447,7 +3458,12 @@ const layerOrchestrationReadWsRpcForClient = (
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(input.background ? Effect.void : threadViewers.view(input.threadId)),
-              Effect.andThen(subscribeOrchestrationV2Thread(input, providers.preloadAdapter)),
+              Effect.andThen(
+                subscribeOrchestrationV2Thread(
+                  { ...input, providerErrorRecovery },
+                  providers.preloadAdapter,
+                ),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>

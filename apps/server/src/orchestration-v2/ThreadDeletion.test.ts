@@ -363,3 +363,51 @@ it.effect("ends the running provider turn and thread of a run it cancels", () =>
     assert.equal(deleted.providerThreads[0]?.status, "idle");
   }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
 );
+
+it.effect(
+  "marks exclusive non-stopped provider sessions stopped on delete unless shared with another surviving thread",
+  () =>
+    Effect.gen(function* () {
+      const base = makeProjection();
+      const exclusiveCaps = {
+        ...CodexProviderCapabilities,
+        sessions: {
+          ...CodexProviderCapabilities.sessions,
+          supportsMultipleProviderThreadsPerSession: false,
+        },
+      };
+      const exclusiveId = ProviderSessionId.make("session:delete-plan:exclusive-ready");
+      const sharedId = ProviderSessionId.make("session:delete-plan:shared-ready");
+      const projection: OrchestrationV2ThreadProjection = {
+        ...base,
+        providerSessions: [exclusiveId, sharedId].map((id) => ({
+          id,
+          driver,
+          providerInstanceId,
+          status: "ready" as const,
+          cwd: "/workspace/feature",
+          model: null,
+          capabilities: exclusiveCaps,
+          createdAt,
+          updatedAt: createdAt,
+          lastError: null,
+        })),
+      };
+      const plan = yield* planThreadDeletion({
+        command,
+        projection,
+        attachmentIds: [],
+        sharedSessionIds: new Set([sharedId]),
+        now: deletedAt,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+      });
+      const updatedSessions = plan.events.flatMap((event) =>
+        event.type === "provider-session.updated"
+          ? [[event.payload.id, event.payload.status] as const]
+          : [],
+      );
+      assert.deepEqual(updatedSessions, [[exclusiveId, "stopped"]]);
+      const deleted = plan.events.reduce(applyToProjection, projection);
+      assert.deepEqual(deleted.providerSessions, []);
+    }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
+);

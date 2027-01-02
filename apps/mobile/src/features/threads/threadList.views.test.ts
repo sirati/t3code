@@ -10,7 +10,11 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_THREAD_VIEW, type ThreadView } from "@t3tools/contracts/threadViews";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { planMobileMailboxAdvanceTarget } from "./mobileMailboxAdvance";
+import {
+  planMobileMailboxAdvanceTarget,
+  selectMobileMailboxPrefetchTargets,
+} from "./mobileMailboxAdvance";
+import { parseActiveThreadPath } from "../keyboard/hardwareKeyboardCommands";
 import { isThreadListRowItem } from "./threadList";
 
 const ENV = EnvironmentId.make("env-mobile");
@@ -478,5 +482,123 @@ describe("mobile threadList views, mailbox Not Settled, and Hidden shelves", () 
     expect(advanceAtZero()).toBe(false);
     expect(onClearAtZero).toHaveBeenCalledTimes(1);
     expect(onSelectAtZero).not.toHaveBeenCalled();
+  });
+
+  it("predicts next-3 mailbox prefetch targets in exact jump order across queue positions and snoozed fallback", () => {
+    const makeUnread = (id: string, completedAt: string) =>
+      makeShell(id, {
+        createdAt: completedAt,
+        updatedAt: completedAt,
+        lastVisitedAt: "2026-04-10T08:00:00.000Z",
+        latestRun: {
+          runId: `run-${id}`,
+          status: "completed",
+          requestedAt: null,
+          startedAt: null,
+          completedAt,
+          assistantMessageId: null,
+        } as EnvironmentThreadShell["latestRun"],
+      });
+
+    const threads = [
+      makeUnread("t1", "2026-04-10T09:00:00.000Z"),
+      makeUnread("t2", "2026-04-10T09:05:00.000Z"),
+      makeUnread("t3", "2026-04-10T09:10:00.000Z"),
+      makeUnread("t4", "2026-04-10T09:15:00.000Z"),
+      makeUnread("t5", "2026-04-10T09:20:00.000Z"),
+      makeUnread("t6", "2026-04-10T09:25:00.000Z"),
+    ];
+
+    const mailboxView: ThreadView = {
+      ...DEFAULT_THREAD_VIEW,
+      id: "view-mb-prefetch",
+      name: "Mailbox Prefetch",
+      mode: "mailbox",
+    };
+
+    const baseInput = {
+      activeView: mailboxView,
+      mailboxQueueDeferrals: [],
+      threads,
+      environmentId: null,
+      projectRefs: null,
+      now: NOW,
+      otherWorkspaceThreadKeys: new Set<string>(),
+      sentFromThreadKeys: new Set<string>(),
+      queuedThreadKeys: new Set<string>(),
+    };
+
+    // List view (no thread open) pre-downloads [t1, t2, t3]
+    expect(
+      selectMobileMailboxPrefetchTargets({ ...baseInput, currentThreadKey: null }).map(
+        (target) => target.ref.threadId,
+      ),
+    ).toEqual(["t1", "t2", "t3"]);
+
+    // At position 5, predicted targets are [t1, t2, t3] and actual advance lands on t1
+    const fromFive = selectMobileMailboxPrefetchTargets({
+      ...baseInput,
+      currentThreadKey: `${ENV}:t5`,
+    });
+    expect(fromFive.map((target) => target.ref.threadId)).toEqual(["t1", "t2", "t3"]);
+    const selectedFromFive: string[] = [];
+    planMobileMailboxAdvanceTarget({
+      ...baseInput,
+      threadRef: { environmentId: ENV, threadId: ThreadId.make("t5") },
+      onSelectThread: (thread) => selectedFromFive.push(thread.id),
+    })();
+    expect(selectedFromFive).toEqual([fromFive[0]?.ref.threadId]);
+
+    // Jumping to position 1 shifts targets to [t2, t3, t4]
+    expect(
+      selectMobileMailboxPrefetchTargets({
+        ...baseInput,
+        currentThreadKey: `${ENV}:t1`,
+      }).map((target) => target.ref.threadId),
+    ).toEqual(["t2", "t3", "t4"]);
+
+    // With fewer than 3 remaining queue threads, fills remaining slots from mailbox snoozed fallback
+    const snoozedView: ThreadView = {
+      ...mailboxView,
+      mailboxSnoozes: [
+        {
+          threadKey: `${ENV}:t3`,
+          snoozedAt: "2026-04-10T10:00:00.000Z",
+          snoozedUntil: "2026-04-10T14:00:00.000Z",
+          runCompletedAt: "2026-04-10T09:10:00.000Z",
+        },
+        {
+          threadKey: `${ENV}:t4`,
+          snoozedAt: "2026-04-10T10:01:00.000Z",
+          snoozedUntil: "2026-04-10T14:01:00.000Z",
+          runCompletedAt: "2026-04-10T09:15:00.000Z",
+        },
+      ],
+    };
+    expect(
+      selectMobileMailboxPrefetchTargets({
+        ...baseInput,
+        activeView: snoozedView,
+        threads: threads.slice(0, 4),
+        currentThreadKey: `${ENV}:t1`,
+      }).map((target) => target.ref.threadId),
+    ).toEqual(["t2", "t3", "t4"]);
+  });
+
+  it("parses active thread paths with subroutes and query parameters cleanly", () => {
+    expect(parseActiveThreadPath("/threads/env-1/t-5")).toEqual({
+      environmentId: "env-1",
+      threadId: "t-5",
+    });
+    expect(parseActiveThreadPath("/threads/env-1/t-5/terminal")).toEqual({
+      environmentId: "env-1",
+      threadId: "t-5",
+    });
+    expect(parseActiveThreadPath("/threads/env-1/t-5?inspector=preview")).toEqual({
+      environmentId: "env-1",
+      threadId: "t-5",
+    });
+    expect(parseActiveThreadPath("/")).toBeNull();
+    expect(parseActiveThreadPath("/threads?draft=1")).toBeNull();
   });
 });

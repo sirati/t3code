@@ -432,11 +432,18 @@ export const layer = Layer.sync(Persistence.EnvironmentCacheStore, () => {
         const encoded = yield* encodeThread({ environmentId, threadId, snapshot }).pipe(
           Effect.mapError(persistenceError("save-thread")),
         );
-        if (Option.isNone(encoded)) return false;
+        if (!wanted()) return false;
         const path = paths.thread(environmentId, threadId);
         const stored = yield* read(path, "save-thread");
         // This app is the store's only writer, and `wanted` rules out its own readers.
         if (!wanted() || !storedThreadIsOlderThan(stored, snapshot)) return false;
+        // Evict an older copy when a newer snapshot exceeds the cache cap so reopen never paints stale.
+        if (Option.isNone(encoded)) {
+          if (stored !== undefined) {
+            yield* remove(path, "save-thread");
+          }
+          return false;
+        }
         yield* writeThread(path, encoded.value);
         return true;
       },

@@ -28,5 +28,7 @@ Commit applied state, sequence and `eventLogId` together. Restores reuse sequenc
 Prevent cancelled or older scopes from overwriting newer data.
 
 A subscription keeps a provider alive. [Background reads](../../packages/client-runtime/src/state/environmentThreads.ts)
-use bounded HTTP. Skip active readers, wait for pending saves and check freshness at write time.
-Preserve loaded history when refreshing the latest page.
+use bounded HTTP (`saveLatestPage` / `prefetchLatestPage`). Skip active readers, wait for pending
+saves and check freshness at write time. Preserve loaded history when refreshing the latest page.
+Mailbox prefetch seeds the in-memory resume cache under a bounded window hold for Frame-0 opens
+and persists asynchronously via `saveThreadIfNewer`.

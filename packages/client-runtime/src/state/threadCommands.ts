@@ -236,7 +236,18 @@ export function createThreadEnvironmentAtoms<R, E>(
   }) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const threads = yield* EnvironmentThreads.EnvironmentThreads;
-    yield* threads.saveLatestPage({
+    return yield* threads.saveLatestPage({
+      environmentId: supervisor.target.environmentId,
+      threadId: input.threadId,
+    });
+  });
+
+  const prefetchLatestPage = Effect.fn("ThreadCommands.prefetchLatestPage")(function* (input: {
+    readonly threadId: ThreadId;
+  }) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const threads = yield* EnvironmentThreads.EnvironmentThreads;
+    return yield* threads.prefetchLatestPage({
       environmentId: supervisor.target.environmentId,
       threadId: input.threadId,
     });
@@ -396,6 +407,16 @@ export function createThreadEnvironmentAtoms<R, E>(
       concurrency: {
         mode: "serial",
         key: ({ environmentId }) => `latest-page:${environmentId}`,
+      },
+    }),
+    // Dedicated lane so mailbox RAM prefetches never wait behind slow disk-encoding idle saves.
+    prefetchLatestPage: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:prefetch-latest-page",
+      execute: prefetchLatestPage,
+      scheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId }) => `prefetch-latest-page:${environmentId}`,
       },
     }),
     loadEarlierHistory: createEnvironmentCommand(runtime, {

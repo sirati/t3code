@@ -1,6 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { AuthAccessReadScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   DEFAULT_WORKSPACE_PROFILE_ID,
   type T3WorkspaceProfileId,
@@ -20,10 +21,12 @@ import {
   createWorkspaceProfileQueryHelpers,
   createWorkspaceProfilesRuntime,
   nextWorkspacesUpdatedAt,
+  type EnvironmentWorkspaceThreadStates,
   type WorkspaceAffinityThreadNode,
   type WorkspaceSyncSettingsSnapshot,
 } from "@t3tools/client-runtime/state/workspace-profiles";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useContext } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
@@ -222,14 +225,48 @@ export const persistMobileWorkspacesToConnectedEnvironments =
   mobileWorkspacesRuntime.persistWorkspacesToConnectedEnvironments;
 export const installMobileWorkspaceProfilesSync = mobileWorkspacesRuntime.startSync;
 
+export const mobileWorkspaceStatesByEnvironmentAtom = Atom.make((get) => {
+  const environmentIds = get(connectedEnvironmentIdsAtom);
+  return get(mobileWorkspacesRuntime.statesMapAtom(JSON.stringify(environmentIds)));
+}).pipe(Atom.withLabel("mobile:workspace-profiles:states-by-environment"));
+
+export function createMobileWorkspaceQueryHelpers(input: {
+  readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly activeWorkspace: T3WorkspaceProfile;
+  readonly serverConfigs: ReadonlyMap<EnvironmentId, ServerConfig>;
+  readonly statesByEnvironment: ReadonlyMap<EnvironmentId, EnvironmentWorkspaceThreadStates>;
+  readonly lookupThreadShell: (ref: {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly threadId: ThreadId;
+  }) => WorkspaceAffinityThreadNode | null;
+}) {
+  return createWorkspaceProfileQueryHelpers({
+    workspaces: input.workspaces,
+    statesByEnvironment: input.statesByEnvironment,
+    lookupThreadShell: input.lookupThreadShell,
+    resolveEnvContext: (environmentId) => {
+      const envSettings = input.serverConfigs.get(environmentId)?.settings;
+      const normalizedEnv = normalizeWorkspaceProfiles(
+        input.workspaces.length > 0 ? input.workspaces : envSettings?.workspaces,
+        envSettings?.defaultWorkspaceId ?? input.defaultWorkspaceId,
+      );
+      return {
+        workspaces: normalizedEnv.workspaces,
+        defaultWorkspaceId: normalizedEnv.defaultWorkspaceId,
+        activeWorkspace: input.activeWorkspace,
+        statesForEnv:
+          input.statesByEnvironment.get(environmentId) ?? EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
+      };
+    },
+  });
+}
+
 export function useMobileWorkspaces() {
   const registry = useContext(RegistryContext);
   const synced = useAtomValue(syncedMobileWorkspacesStateAtom);
-  const environmentIds = useAtomValue(connectedEnvironmentIdsAtom);
   const serverConfigs = useAtomValue(environmentServerConfigsAtom);
-  const statesByEnvironment = useAtomValue(
-    mobileWorkspacesRuntime.statesMapAtom(JSON.stringify(environmentIds)),
-  );
+  const statesByEnvironment = useAtomValue(mobileWorkspaceStatesByEnvironmentAtom);
   const createWorkspaceCmd = useAtomCommand(workspaceProfileEnvironment.createWorkspace, {
     reportFailure: false,
   });
@@ -259,24 +296,13 @@ export function useMobileWorkspaces() {
           }),
         );
 
-  const queryHelpers = createWorkspaceProfileQueryHelpers({
+  const queryHelpers = createMobileWorkspaceQueryHelpers({
     workspaces: synced.workspaces,
+    defaultWorkspaceId: synced.defaultWorkspaceId,
+    activeWorkspace: synced.activeWorkspace,
+    serverConfigs,
     statesByEnvironment,
     lookupThreadShell,
-    resolveEnvContext: (environmentId) => {
-      const envSettings = serverConfigs.get(environmentId)?.settings;
-      const normalizedEnv = normalizeWorkspaceProfiles(
-        synced.workspaces.length > 0 ? synced.workspaces : envSettings?.workspaces,
-        envSettings?.defaultWorkspaceId ?? synced.defaultWorkspaceId,
-      );
-      return {
-        workspaces: normalizedEnv.workspaces,
-        defaultWorkspaceId: normalizedEnv.defaultWorkspaceId,
-        activeWorkspace: synced.activeWorkspace,
-        statesForEnv:
-          statesByEnvironment.get(environmentId) ?? EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
-      };
-    },
   });
 
   const actions = createWorkspaceProfileActions({

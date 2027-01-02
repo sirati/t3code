@@ -20,7 +20,6 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { historicalMessage, limitCommandOutput } from "@t3tools/provider-core/server/handoffBudget";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -40,6 +39,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { makeStepRetention } from "./StepRetention.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import {
   makeDynamicToolItem,
@@ -470,308 +470,158 @@ const pruneSteps = Effect.flatMap(ProjectionMaintenance.ProjectionMaintenanceV2,
   maintenance.pruneSteps(),
 );
 
-const itemIds = (threadId: ThreadId) =>
-  Effect.flatMap(ProjectionStore.ProjectionStoreV2, (projections) =>
-    projections.getThreadProjection(threadId),
-  ).pipe(Effect.map((projection) => projection.turnItems.map((item) => String(item.id))));
+it.effect(
+  "pruneSteps and StepRetention are permanently disabled and never delete steps, output, or nodes",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const sql = yield* SqlClient.SqlClient;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
 
-it.effect("steps of idle threads go and everything a person reads stays", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const start = (id: string, overrides: Partial<OrchestrationV2AppThread> = {}) => {
-      const threadId = ThreadId.make(`thread:${id}`);
-      const step = (name: string, ordinal: number, more: object = {}) =>
+      const startIdle = (id: string, overrides: Partial<OrchestrationV2AppThread> = {}) => {
+        const threadId = ThreadId.make(`thread:${id}`);
+        return ingest([
+          threadCreatedEvent(`event:${id}`, makeFixtureThread(threadId, now, overrides)),
+          turnItemUpdatedEvent(
+            `event:${id}:read`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/read`), now, { ordinal: 1 }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${id}:unnamed`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/unnamed`), now, {
+              ordinal: 2,
+              toolName: null,
+            }),
+          ),
+          turnItemUpdatedEvent(`event:${id}:answer`, {
+            ...makeDynamicToolItem(threadId, TurnItemId.make(`${id}/answer`), now, { ordinal: 3 }),
+            type: "assistant_message",
+            messageId: MessageId.make(`message:${id}`),
+            text: "Done",
+            attachments: [],
+            streaming: false,
+          } as OrchestrationV2TurnItem),
+        ]);
+      };
+
+      const childId = ThreadId.make("thread:child");
+      const mainId = ThreadId.make("thread:main");
+      const compactedId = ThreadId.make("thread:compacted");
+      const nodesId = ThreadId.make("thread:nodes");
+
+      yield* startIdle("main");
+      yield* startIdle("child", {
+        lineage: {
+          parentThreadId: mainId,
+          rootThreadId: mainId,
+          relationshipToParent: "subagent",
+        },
+      });
+
+      const log = `${"line\n".repeat(4_000)}exited with exit code 2`;
+      const base = (name: string, ordinal: number) => {
+        const {
+          toolName: _toolName,
+          input: _input,
+          output: _output,
+          type: _type,
+          ...item
+        } = makeDynamicToolItem(compactedId, TurnItemId.make(name), now, { ordinal });
+        return item;
+      };
+      yield* ingest([
+        threadCreatedEvent("event:compacted", makeFixtureThread(compactedId, now)),
+        turnItemUpdatedEvent("event:compacted:command", {
+          ...base("command", 1),
+          type: "command_execution",
+          input: "make",
+          output: log,
+        }),
         turnItemUpdatedEvent(
-          `event:${id}:${name}`,
-          makeDynamicToolItem(threadId, TurnItemId.make(`${id}/${name}`), now, {
-            ordinal,
-            ...more,
+          "event:compacted:tool",
+          makeDynamicToolItem(compactedId, TurnItemId.make("tool"), now, {
+            ordinal: 2,
+            input: { path: "a.ts", content: "x".repeat(20_000) },
+            output: { threadId: "thread:linked", text: log },
           }),
-        );
-      return ingest([
-        threadCreatedEvent(`event:${id}`, makeFixtureThread(threadId, now, overrides)),
-        step("read", 1),
-        step("unnamed", 2, { toolName: null }),
-        step("failed", 3, { status: "failed" }),
-        step("page", 4, { output: { htmlRender: { attachmentId: "page" } } }),
-        step("recording", 5, { toolName: "mcp__t3-code__preview_recording_stop" }),
-        turnItemUpdatedEvent(`event:${id}:answer`, {
-          ...makeDynamicToolItem(threadId, TurnItemId.make(`${id}/answer`), now, { ordinal: 6 }),
-          type: "assistant_message",
-          messageId: MessageId.make(`message:${id}`),
-          text: "Done",
-          attachments: [],
-          streaming: false,
-        } as OrchestrationV2TurnItem),
-      ]);
-    };
-    const lineage = (sideChat: boolean): OrchestrationV2AppThread["lineage"] => ({
-      parentThreadId: ThreadId.make("thread:main"),
-      rootThreadId: ThreadId.make("thread:main"),
-      relationshipToParent: sideChat ? "fork" : "subagent",
-      ...(sideChat ? { sideChat: true } : {}),
-    });
-    yield* start("main");
-    yield* start("child", { lineage: lineage(false) });
-    yield* start("side", { lineage: lineage(true) });
-    yield* start("working", { lineage: lineage(false) });
-    yield* start("forked");
-    const forkOf = (source: string, id: string, deletedAt: DateTime.Utc | null) =>
-      threadCreatedEvent(
-        `event:${id}`,
-        makeFixtureThread(ThreadId.make(`thread:${id}`), now, {
-          deletedAt,
-          forkedFrom: {
-            type: "run",
-            threadId: ThreadId.make(`thread:${source}`),
-            runId: RunId.make(`run:${source}`),
-          },
-        }),
-      );
-    yield* ingest([forkOf("forked", "fork", now), forkOf("fork", "fork-of-fork", null)]);
-    yield* start("native", { lineage: lineage(false) });
-    yield* ingest([
-      nodeUpdatedEvent(
-        "event:native:root",
-        makeNode(ThreadId.make("thread:native"), NodeId.make("node:native"), now, {
-          kind: "root_turn",
-          status: "running",
-        }),
-      ),
-    ]);
-    const working = ThreadId.make("thread:working");
-    yield* ingest([
-      runEvent(
-        "event:working:run",
-        "run.created",
-        makeRun(working, RunId.make("run:working"), now, { status: "running" }),
-      ),
-    ]);
-    const all = ["read", "unnamed", "failed", "page", "recording", "answer"];
-    const kept = all.slice(2);
-    const remaining = Effect.forEach(
-      ["child", "main", "side", "working", "forked", "native"],
-      (id) =>
-        Effect.map(itemIds(ThreadId.make(`thread:${id}`)), (ids) =>
-          ids.map((itemId) => itemId.slice(id.length + 1)),
         ),
-    );
-
-    yield* TestClock.adjust("47 hours");
-    yield* pruneSteps;
-    assert.deepEqual(yield* remaining, [all, all, all, all, all, all]);
-    yield* TestClock.adjust("1 hour");
-    assert.equal((yield* pruneSteps).deletedStepCount, 2);
-    assert.deepEqual(yield* remaining, [kept, all, all, all, all, all]);
-    yield* TestClock.adjust("28 days");
-    yield* pruneSteps;
-    // A file restore reads a side chat's steps, a running thread is not idle, and a live fork of a
-    // deleted fork still shows the first thread's steps.
-    assert.deepEqual(yield* remaining, [kept, kept, all, all, all, all]);
-  }).pipe(Effect.provide(layerTest)),
-);
-
-it.effect("output from before a compaction shrinks two days later, once", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const threadId = ThreadId.make("thread:compacted");
-    const base = (name: string, ordinal: number) => {
-      const {
-        toolName: _toolName,
-        input: _input,
-        output: _output,
-        type: _type,
-        ...item
-      } = makeDynamicToolItem(threadId, TurnItemId.make(name), now, { ordinal });
-      return item;
-    };
-    const log = `${"line\n".repeat(4_000)}exited with exit code 2`;
-    const items: ReadonlyArray<OrchestrationV2TurnItem> = [
-      { ...base("command", 1), type: "command_execution", input: "make", output: log },
-      makeDynamicToolItem(threadId, TurnItemId.make("tool"), now, {
-        ordinal: 2,
-        input: { path: "a.ts", content: "x".repeat(20_000) },
-        output: { threadId: "thread:linked", text: log },
-      }),
-      makeDynamicToolItem(threadId, TurnItemId.make("recording"), now, {
-        ordinal: 3,
-        toolName: "mcp__t3-code__preview_recording_stop",
-        output: { id: "recording", note: log },
-      }),
-      makeDynamicToolItem(threadId, TurnItemId.make("other-conversation"), now, {
-        ordinal: 4,
-        providerThreadId: ProviderThreadId.make("provider-thread:other"),
-        output: log,
-      }),
-      {
-        ...base("finished-after", 5),
-        type: "command_execution",
-        input: "make",
-        output: log,
-        updatedAt: DateTime.add(now, { minutes: 1 }),
-      },
-      { ...base("compaction", 6), type: "compaction", driver: TEST_PROVIDER_DRIVER },
-      { ...base("later", 7), type: "command_execution", input: "make", output: log },
-    ];
-    yield* ingest([
-      threadCreatedEvent("event:compacted", makeFixtureThread(threadId, now)),
-      ...items.map((item) => turnItemUpdatedEvent(`event:${item.id}`, item)),
-    ]);
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const read = Effect.map(
-      projections.getThreadProjection(threadId),
-      (projection) => projection.turnItems,
-    );
-    const before = yield* read;
-    const side = ThreadId.make("thread:compacted-side");
-    yield* ingest([
-      threadCreatedEvent(
-        "event:compacted-side",
-        makeFixtureThread(side, now, {
-          lineage: {
-            parentThreadId: threadId,
-            rootThreadId: threadId,
-            relationshipToParent: "fork",
-            sideChat: true,
-          },
+        turnItemUpdatedEvent("event:compacted:compaction", {
+          ...base("compaction", 3),
+          type: "compaction",
+          driver: TEST_PROVIDER_DRIVER,
         }),
-      ),
-      ...items.map((item) =>
-        turnItemUpdatedEvent(`event:side:${item.id}`, {
-          ...item,
-          id: TurnItemId.make(`side:${item.id}`),
-          threadId: side,
-        }),
-      ),
-    ]);
-    const sideRead = Effect.map(
-      projections.getThreadProjection(side),
-      (projection) => projection.turnItems,
-    );
-    const sideBefore = yield* sideRead;
-    const handoff = (item: OrchestrationV2TurnItem) => historicalMessage(limitCommandOutput(item));
+      ]);
 
-    yield* TestClock.adjust("47 hours");
-    assert.equal((yield* pruneSteps).expiredOutputCount, 0);
-    yield* TestClock.adjust("1 hour");
-    assert.equal((yield* pruneSteps).expiredOutputCount, 2);
-    const [command, tool, ...rest] = yield* read;
-    assert.deepEqual(rest, before.slice(2));
-    assert.deepEqual(yield* sideRead, sideBefore);
-    // Another provider gets the same text, and the red mark outlives the output it was read from.
-    assert.deepEqual(handoff(command!), handoff(before[0]!));
-    assert.deepInclude(command, { outputIndicatesFailure: true });
-    assert.deepInclude(tool, { output: { threadId: "thread:linked" }, outputExpired: true });
-    assert.isBelow(JSON.stringify(tool).length, 6_000);
-    assert.equal((yield* pruneSteps).expiredOutputCount, 0);
-  }).pipe(Effect.provide(layerTest)),
-);
-
-it.effect("clients see the same thread after finished step nodes are dropped", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const threadId = ThreadId.make("thread:nodes");
-    const runId = RunId.make("run:nodes");
-    const root = (attempt: number) => NodeId.make(`node:root:${attempt}`);
-    const attempts = [1, 2].map((attemptOrdinal): OrchestrationV2DomainEvent => ({
-      id: EventId.make(`event:attempt:${attemptOrdinal}`),
-      type: "run-attempt.created",
-      threadId,
-      runId,
-      occurredAt: now,
-      payload: {
-        id: RunAttemptId.make(`attempt:${attemptOrdinal}`),
-        runId,
-        attemptOrdinal,
-        providerInstanceId: TEST_PROVIDER_INSTANCE_ID,
-        providerThreadId: ProviderThreadId.make("provider-thread:nodes"),
-        providerTurnId: null,
-        rootNodeId: root(attemptOrdinal),
-        reason: attemptOrdinal === 1 ? "initial" : "steering_restart",
-        status: attemptOrdinal === 1 ? "superseded" : "completed",
-        startedAt: now,
-        completedAt: now,
-      },
-    }));
-    const step = (name: string, attempt: number, ordinal: number, parentNodeId = root(attempt)) => {
-      const nodeId = NodeId.make(`node:${name}`);
-      return [
-        nodeUpdatedEvent(
-          `event:node:${name}`,
-          makeNode(threadId, nodeId, now, {
+      const runId = RunId.make("run:nodes");
+      const rootNodeId = NodeId.make("node:root:1");
+      const stepNodeId = NodeId.make("node:step:1");
+      yield* ingest([
+        threadCreatedEvent("event:nodes", makeFixtureThread(nodesId, now)),
+        runEvent("event:nodes:run", "run.created", makeRun(nodesId, runId, now)),
+        {
+          id: EventId.make("event:nodes:attempt:1"),
+          type: "run-attempt.created",
+          threadId: nodesId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id: RunAttemptId.make("attempt:nodes:1"),
             runId,
-            parentNodeId,
-            rootNodeId: root(attempt),
+            attemptOrdinal: 1,
+            providerInstanceId: TEST_PROVIDER_INSTANCE_ID,
+            providerThreadId: ProviderThreadId.make("provider-thread:nodes"),
+            providerTurnId: null,
+            rootNodeId,
+            reason: "initial",
+            status: "completed",
+            startedAt: now,
+            completedAt: now,
+          },
+        },
+        nodeUpdatedEvent(
+          "event:nodes:root",
+          makeNode(nodesId, rootNodeId, now, { runId, kind: "root_turn", status: "completed" }),
+        ),
+        nodeUpdatedEvent(
+          "event:nodes:step",
+          makeNode(nodesId, stepNodeId, now, {
+            runId,
+            parentNodeId: rootNodeId,
+            rootNodeId,
             kind: "tool_call",
             status: "completed",
           }),
         ),
         turnItemUpdatedEvent(
-          `event:item:${name}`,
-          makeDynamicToolItem(threadId, TurnItemId.make(name), now, { runId, nodeId, ordinal }),
+          "event:nodes:item",
+          makeDynamicToolItem(nodesId, TurnItemId.make("nodes-step"), now, {
+            runId,
+            nodeId: stepNodeId,
+            ordinal: 1,
+          }),
         ),
-      ];
-    };
-    yield* ingest([
-      threadCreatedEvent("event:nodes", makeFixtureThread(threadId, now)),
-      runEvent("event:run", "run.created", makeRun(threadId, runId, now)),
-      ...attempts,
-      ...[1, 2].map((attempt) =>
-        nodeUpdatedEvent(
-          `event:root:${attempt}`,
-          makeNode(threadId, root(attempt), now, { runId, kind: "root_turn", status: "completed" }),
-        ),
-      ),
-      ...step("superseded", 1, 1),
-      ...step("current", 2, 2),
-      ...step("nested", 2, 3, NodeId.make("node:current")),
-    ]);
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const read = Effect.map(projections.getThreadProjection(threadId), (projection) => ({
-      ...projection,
-      nodes: projection.nodes.toSorted((left, right) => left.id.localeCompare(right.id)),
-    }));
-    const before = yield* read;
-    // Only the current top-level step can recover its parent from the run.
-    assert.equal((yield* pruneSteps).deletedNodeCount, 1);
-    assert.deepEqual(yield* read, before);
-    assert.equal((yield* pruneSteps).deletedNodeCount, 0);
-  }).pipe(Effect.provide(layerTest)),
-);
+      ]);
 
-it.effect("a subagent that ended without an answer keeps its status", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const threadId = ThreadId.make("thread:cancelled-child");
-    const root = NodeId.make("node:child-root");
-    const nodeId = NodeId.make("node:child-step");
-    const node = (id: NodeId, kind: "root_turn" | "tool_call") =>
-      nodeUpdatedEvent(
-        `event:${id}`,
-        makeNode(threadId, id, now, { rootNodeId: root, kind, status: "cancelled" }),
+      const readAll = Effect.forEach([childId, mainId, compactedId, nodesId], (threadId) =>
+        projections.getThreadProjection(threadId),
       );
-    yield* ingest([
-      threadCreatedEvent("event:child", makeFixtureThread(threadId, now)),
-      node(root, "root_turn"),
-      node(nodeId, "tool_call"),
-      // Claude's child tools name neither a run nor a provider turn.
-      turnItemUpdatedEvent(
-        "event:child-item",
-        makeDynamicToolItem(threadId, TurnItemId.make("child-step"), now, {
-          nodeId,
-          status: "cancelled",
-        }),
-      ),
-    ]);
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const rootStatus = Effect.map(
-      projections.getThreadSnapshotWindow(threadId, { rowLimit: 75 }),
-      ({ projection }) => projection.nodes.find((entry) => entry.id === root)?.status,
-    );
-    assert.equal(yield* rootStatus, "cancelled");
-    assert.equal((yield* pruneSteps).deletedNodeCount, 1);
-    assert.equal(yield* rootStatus, "cancelled");
-  }).pipe(Effect.provide(layerTest)),
+      const before = yield* readAll;
+
+      yield* TestClock.adjust("31 days");
+      assert.deepEqual(yield* pruneSteps, {
+        deletedStepCount: 0,
+        expiredOutputCount: 0,
+        deletedNodeCount: 0,
+      });
+
+      const later = yield* DateTime.now;
+      const retention = makeStepRetention(sql);
+      assert.equal(yield* retention.deleteIdleSteps(later, Effect.void), 0);
+      assert.equal(yield* retention.expireCompactedOutput(later, Effect.void), 0);
+      assert.equal(yield* retention.deleteStepNodes(Effect.void), 0);
+
+      assert.deepEqual(yield* readAll, before);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a deleted thread keeps only its tombstone", () =>

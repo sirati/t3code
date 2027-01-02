@@ -88,4 +88,17 @@ describe("filterSettingsSections", () => {
       expect(filterSettingsSections(sections, query)).toEqual(sections);
     }
   });
+
+  it("gates Delete old tool calls on explicit row terms", () => {
+    const withoutTerm = [{ rows: [{ id: "SettingsLabs", label: "Labs" }] }];
+    expect(filterSettingsSections(withoutTerm, "delete old tool calls")).toEqual([]);
+    const withTerm = [
+      { rows: [{ id: "SettingsLabs", label: "Labs", terms: ["Delete old tool calls"] }] },
+    ];
+    expect(
+      filterSettingsSections(withTerm, "delete old tool calls").flatMap((s) =>
+        s.rows.map((r) => r.id),
+      ),
+    ).toEqual(["SettingsLabs"]);
+  });
 });

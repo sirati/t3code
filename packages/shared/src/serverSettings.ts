@@ -531,6 +531,7 @@ export function applyServerSettingsPatch(
     mailboxQueueDeferrals: mailboxQueueDeferralsPatch,
     mailboxQueueDeferralsUpdatedAt: mailboxQueueDeferralsUpdatedAtPatch,
     emergency: emergencyPatch,
+    deleteOldToolCalls: _ignoredDeleteOldToolCalls,
     ...patchForMerge
   } = patch;
   let codexMcpToolApprovals = current.codexMcpToolApprovals;
@@ -671,6 +672,10 @@ export function applyServerSettingsPatch(
     threadViewsUpdatedAt: mergedThreadViews.updatedAt,
     mailboxQueueDeferrals: mergedMailboxQueueDeferrals.value,
     mailboxQueueDeferralsUpdatedAt: mergedMailboxQueueDeferrals.updatedAt,
+    // FORK POLICY: Force deleteOldToolCalls off in shared patch application.
+    // ON EVERY UPSTREAM MERGE: recheck if upstream promoted deleteOldToolCalls to default,
+    // renamed or bypassed the flag, or added another pruning setting, and undo it.
+    deleteOldToolCalls: false,
     disabledAgentMcpServers: setAgentMcpServerOff
       ? setMembership(
           next.disabledAgentMcpServers,

@@ -2412,6 +2412,8 @@
   "43d4ed1d0f0b2b36": "Otwórz nadrzędny",
   "79439ef13d052933": "Kolejka wstrzymana",
   "9df6e76c54408bf3": "Wznów kolejkę",
+  "0c8ce837097695ac": "Wyślij wszystkie",
+  "5762b81c5ebb5adc": ["Nie udało się wysłać wiadomości z kolejki. ", ["reason"]],
   "5ac735f4140f3a07": ["Nie udało się wysłać wiadomości z kolejki. ", ["reason"]],
   "6d49600afc9dede2": "Brak wiadomości czekających w tej kolejce.",
   "509a461bc24d0107": "Załączniki",
@@ -3954,6 +3956,8 @@
   "1519e7e4a83d00bb": "Nie udało się połączyć. Łączenie ponownie...",
   "8429b8325dd012e1": "Brak połączenia · ponawianie",
   "279a88b41264b2ee": "Preferencje routingu pull requestów są niedostępne na tym kliencie.",
+  "db2ab9179ba7afa9": "Nie udało się zatrzymać serwera",
+  "09756246b4f00416": ["Zatrzymaj localhost:", ["port"]],
   "6321741d2a855181": "To środowisko nie ma zapisanego punktu końcowego połączenia.",
   "d1e6755c9ba29266": ["Ten adres podaje się za ", ["host"], ", który jest już zapisany. Dodaj go jako trasę w ustawieniach tego środowiska."],
   "dbd54874f8c4c135": "Kolejność tras musi wymieniać każdą zapisaną trasę raz.",
@@ -4228,8 +4232,6 @@
   ],
   "c81b5fc1ee2bc0e6": ["Utworzenie ", ["shortLabel"], " jest obecnie niedostępne."],
   "bc98e8d56c68de29": "Commit i push na domyślną gałąź?",
-  "db2ab9179ba7afa9": "Nie udało się zatrzymać serwera",
-  "09756246b4f00416": ["Zatrzymaj localhost:", ["port"]],
   "7421576012c25066": ["Ta akcja zcommituje i wypchnie zmiany na „", ["branch"], "”. Możesz kontynuować na tej gałęzi albo utworzyć gałąź funkcji i wykonać tę samą akcję tam."],
   "cf48122cc0de72b7": ["Commit i push na ", ["branch"]],
   "c6a62a801b7b9054": "Push na domyślną gałąź?",
@@ -7374,8 +7376,22 @@
   "234faf7d865dd9e7": "Nie udało się przeszukać wiadomości wątku",
   "de4527462589ccca": ["Brak wątków w ", ["project"]],
   "660cc8dae49b790d": "Nie udało się wysłać wiadomości z kolejki",
+  "dda30421d5aadcde": "Nie udało się wysłać wiadomości z kolejki",
   "5d10a3131a8d5949": "Automatyzacja",
   "4fb2612d7b539d95": "Nie udało się wznowić kolejki",
+  "59a5986fcb74e47f": "Zakończ edycję przed wysłaniem wszystkich wiadomości w kolejce",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "few": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"],
+        "many": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"],
+        "one": ["Wyślij ", ["count"], " wiadomość z kolejki do bieżącej tury"],
+        "other": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"]
+      }
+    ]
+  ],
   "88fd7892a67d9bac": "Otwiera tę wiadomość w composerze do edycji",
   "b5e9dcc6e500bf20": ["Wyślij teraz, wiadomość w kolejce ", ["number"]],
   "2ef0a0cae25e2ffd": "Kolejka wstrzymana",

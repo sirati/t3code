@@ -22615,6 +22615,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       case "thread.delete": {
         const now = yield* DateTime.now;
+        const deletedThreadIds = [command.threadId, ...cascadeIds];
+        const stoppedSessionIds = new Set<ProviderSessionId>();
         const planDeletion = Effect.fn("Orchestrator.planDeletion")(function* (
           deletion: typeof command,
         ) {
@@ -22639,17 +22641,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (cause) => new OrchestratorProjectionError({ threadId: deletion.threadId, cause }),
               ),
             );
-          return yield* mapDispatchError(command)(
+          const candidateStopIds = projection.providerSessions
+            .filter(
+              (session) =>
+                session.status !== "stopped" &&
+                session.status !== "error" &&
+                !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+                !stoppedSessionIds.has(session.id),
+            )
+            .map((session) => session.id);
+          const externallyShared =
+            candidateStopIds.length > 0 && projectionStore.getSharedProviderSessionIds !== undefined
+              ? yield* projectionStore
+                  .getSharedProviderSessionIds(candidateStopIds, deletedThreadIds)
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestratorProjectionError({ threadId: deletion.threadId, cause }),
+                    ),
+                  )
+              : new Set<ProviderSessionId>();
+          const sharedSessionIds = new Set<ProviderSessionId>([
+            ...externallyShared,
+            ...stoppedSessionIds,
+          ]);
+          const plan = yield* mapDispatchError(command)(
             planThreadDeletion({
               command: deletion,
               projection,
               attachmentIds: yield* projectionStore
                 .getThreadAttachmentIds(deletion.threadId)
                 .pipe(mapDispatchError(command)),
+              sharedSessionIds,
               now,
               idAllocator,
             }),
           );
+          for (const sessionId of candidateStopIds) {
+            if (!sharedSessionIds.has(sessionId)) {
+              stoppedSessionIds.add(sessionId);
+            }
+          }
+          return plan;
         });
         // Checked under the thread lock: a message sent since the client looked keeps the thread.
         if (command.onlyIfUnused === true) {

@@ -11,7 +11,8 @@ type LifecycleEventInput =
   | Omit<Extract<ServerLifecycleStreamEvent, { type: "welcome" }>, "sequence">
   | Omit<Extract<ServerLifecycleStreamEvent, { type: "ready" }>, "sequence">
   | Omit<Extract<ServerLifecycleStreamEvent, { type: "legacyThreadMigration" }>, "sequence">
-  | Omit<Extract<ServerLifecycleStreamEvent, { type: "forkCacheMiss" }>, "sequence">;
+  | Omit<Extract<ServerLifecycleStreamEvent, { type: "forkCacheMiss" }>, "sequence">
+  | Omit<Extract<ServerLifecycleStreamEvent, { type: "userMessage" }>, "sequence">;
 
 interface SnapshotState {
   readonly sequence: number;
@@ -45,9 +46,9 @@ const make = Effect.gen(function* () {
           ...event,
           sequence: nextSequence,
         } satisfies ServerLifecycleStreamEvent;
-        // Fork cache-miss alerts are transient live notifications, not sticky startup state.
+        // Fork cache-miss and user-message alerts are transient live notifications, not sticky startup state.
         const nextEvents =
-          nextEvent.type === "forkCacheMiss"
+          nextEvent.type === "forkCacheMiss" || nextEvent.type === "userMessage"
             ? current.events
             : [nextEvent, ...current.events.filter((entry) => entry.type !== nextEvent.type)];
         return [nextEvent, { sequence: nextSequence, events: nextEvents }] as const;

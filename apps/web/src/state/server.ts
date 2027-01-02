@@ -8,12 +8,17 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
+import type { UrgentThreadMap } from "@t3tools/contracts/userMessage";
 import {
   AVAILABLE_CONNECTION_STATE,
   presentConnectionState,
   type EnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
-import { createServerEnvironmentAtoms } from "@t3tools/client-runtime/state/server";
+import {
+  createServerEnvironmentAtoms,
+  mergeUrgentThreadMaps,
+  sameUrgentThreadMaps,
+} from "@t3tools/client-runtime/state/server";
 import { createOutdatedServerUpdateCommand } from "@t3tools/client-runtime/state/outdatedServerUpdate";
 import { createEnvironmentServerConfigsAtom } from "@t3tools/client-runtime/state/shell";
 import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
@@ -47,6 +52,15 @@ export const environmentServerConfigsAtom = createEnvironmentServerConfigsAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
+
+export const urgentThreadsAtom = Atom.make((get): UrgentThreadMap => {
+  const maps: Array<UrgentThreadMap> = [];
+  for (const environmentId of get(environmentCatalog.catalogValueAtom).entries.keys()) {
+    const map = get(serverEnvironment.urgentThreadsAtom(environmentId));
+    if (map.size > 0) maps.push(map);
+  }
+  return mergeUrgentThreadMaps(maps);
+}).pipe(Atom.withEquality(sameUrgentThreadMaps), Atom.withLabel("web-urgent-threads"));
 
 interface PrimaryServerState {
   readonly config: ServerConfig | null;

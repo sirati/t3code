@@ -37,6 +37,8 @@ export const PROXY_LIMIT_RECOVERY_CAPABILITY = "proxyLimitRecovery";
  * (`source: "provider_error"`). Clients omitting it receive a vanilla usage-limit projection.
  */
 export const PROVIDER_ERROR_RECOVERY_CAPABILITY = "providerErrorRecovery";
+/** Client renders clickable inter-agent sender links directly in the folded message header. */
+export const CLICKABLE_AGENT_SENDER_CAPABILITY = "clickableAgentSender";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",

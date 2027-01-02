@@ -238,7 +238,9 @@ import {
 import { moveThreadToCaptain } from "./threadCaptainActions.ts";
 import { threadStreamHaptics } from "./threadStreamHaptics.ts";
 import {
+  agentRowId,
   automationRowId,
+  isAgentMessage,
   isAutomationMessage,
   isForkDisruptionMessage,
   LoadEarlier,
@@ -269,6 +271,7 @@ const ENTRY_CELL_TYPES = [
   "user-message",
   "automation-message",
   "fork-disruption",
+  "agent-message",
   "assistant-message",
   "run-fold",
   "thinking",
@@ -292,6 +295,7 @@ function entryCellType(entry: TimelineRow["entry"]): EntryCellType {
   switch (entry.type) {
     case "message":
       if (entry.message.role !== "user") return "assistant-message";
+      if (isAgentMessage(entry.message)) return "agent-message";
       if (isAutomationMessage(entry.message)) return "automation-message";
       return isForkDisruptionMessage(entry.message) ? "fork-disruption" : "user-message";
     case "run-fold":
@@ -533,7 +537,9 @@ function expandedIdsForEntry(
 ): ReadonlyArray<string> {
   if (expandedRows.size === 0) return NO_EXPANDED_ROWS;
   if (entry.type === "message") {
-    const rowId = automationRowId(entry.message.id);
+    const rowId = isAgentMessage(entry.message)
+      ? agentRowId(entry.message.id)
+      : automationRowId(entry.message.id);
     return expandedRows.has(rowId) ? [rowId] : NO_EXPANDED_ROWS;
   }
   if (entry.type !== "activity-group") return NO_EXPANDED_ROWS;

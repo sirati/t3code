@@ -277,6 +277,8 @@ export interface SettingsClient {
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
   /** Client renders transient provider-error auto-retry natively instead of vanilla fallback. */
   readonly providerErrorRecovery?: boolean;
+  /** Client renders clickable inter-agent sender links directly in the folded message header. */
+  readonly clickableAgentSender?: boolean;
 }
 
 export function redactServerSettingsForClient(

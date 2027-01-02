@@ -1,6 +1,7 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import {
+  CLICKABLE_AGENT_SENDER_CAPABILITY,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
@@ -56,6 +57,7 @@ export function appendOrchestrationProtocol(socketUrl: string): string {
       WORKSPACE_PROFILES_CAPABILITY,
       PROXY_LIMIT_RECOVERY_CAPABILITY,
       PROVIDER_ERROR_RECOVERY_CAPABILITY,
+      CLICKABLE_AGENT_SENDER_CAPABILITY,
     ].join(","),
   });
 }

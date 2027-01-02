@@ -29,6 +29,7 @@ import {
 import { isHTMLElementOfAnyWindow, useOwnerWindow } from "../../lib/ownerWindow";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
+import type { CitationDictationTargetConfig } from "~/lib/dictationCitation";
 import { ContextChip, ContextChipAction, ContextChipLabel } from "../ContextChip";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import {
@@ -247,6 +248,7 @@ export function AssistantCitationChip({
     open: boolean;
     sourceAnchor?: AssistantCitationSourceAnchor | undefined;
     speechTarget?: AssistantCitationSpeechTarget | undefined;
+    dictationTarget?: CitationDictationTargetConfig | undefined;
     onOpenChange: (open: boolean) => void;
     onCancel?: () => void;
     onSave: (comment: string) => boolean;
@@ -297,15 +299,19 @@ export function AssistantCitationChip({
   // Closing unmounts the editor, which would discard its dictation, so it stays open until that lands.
   const settleDraftOnClose = (reason: string): boolean => {
     if (reason === "escape-key") {
+      if (editorRef.current?.cancelPendingDictationSend()) return false;
       if (editorRef.current?.confirmDiscard()) return false;
       editorRef.current?.cancelDictation();
       return settleDraft(reason);
     }
+    if (editorRef.current?.isWaitingForDictation()) return false;
     const finishing = editorRef.current?.finish((comment) => {
       draftCommentRef.current = comment;
       if (settleDraft(reason)) commentEditor?.onOpenChange(false);
     });
-    return !finishing && settleDraft(reason);
+    if (finishing) return false;
+    editorRef.current?.markDictationSaved();
+    return settleDraft(reason);
   };
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes the cited DOM source while the comment editor is open and reacts when it disappears
   useEffect(() => {
@@ -422,12 +428,15 @@ export function AssistantCitationChip({
           onOpenChange={(open, eventDetails) => {
             if (
               !open &&
-              eventDetails.reason === "escape-key" &&
-              (eventDetails.event.repeat ||
-                eventDetails.event.metaKey ||
-                eventDetails.event.ctrlKey ||
-                eventDetails.event.altKey ||
-                eventDetails.event.shiftKey)
+              ((eventDetails.reason === "escape-key" &&
+                (eventDetails.event.repeat ||
+                  eventDetails.event.metaKey ||
+                  eventDetails.event.ctrlKey ||
+                  eventDetails.event.altKey ||
+                  eventDetails.event.shiftKey)) ||
+                (eventDetails.reason === "outside-press" &&
+                  eventDetails.event.target instanceof Element &&
+                  eventDetails.event.target.closest("[data-dictation-indicators]") !== null))
             ) {
               eventDetails.cancel();
               return;
@@ -551,6 +560,7 @@ export function AssistantCitationChip({
                 inputRef={commentInputRef}
                 editorRef={editorRef}
                 speechTarget={commentEditor.speechTarget}
+                dictationTarget={commentEditor.dictationTarget}
                 onVoiceSetupOpenChange={setVoiceSetupOpen}
                 onDraftChange={(comment) => {
                   draftCommentRef.current = comment;

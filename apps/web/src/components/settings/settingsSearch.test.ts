@@ -201,6 +201,11 @@ describe("searchSettings", () => {
       id: "keybinding-thread.copyReference",
       to: "/settings/keybindings",
     });
+    expect(searchSettings("f2")[0]).toMatchObject({
+      id: "keybinding-thread.rename",
+      to: "/settings/keybindings",
+    });
+    expect(searchSettings("thread.rename")[0]?.id).toBe("keybinding-thread.rename");
   });
 
   it("opens Labs search results under All environments", () => {

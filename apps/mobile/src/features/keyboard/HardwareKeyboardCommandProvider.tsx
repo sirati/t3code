@@ -1,4 +1,5 @@
 import { StackActions, useNavigation } from "@react-navigation/native";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { msg, useMessages } from "gt-react-native";
 import { Platform } from "react-native";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -27,7 +28,9 @@ import { T3KeyboardCommands } from "../../native/T3KeyboardCommands";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useQuietThreadShell } from "../../state/entities";
 import { threadArrangementOpenAtom } from "../../state/thread-order";
+import { useEnvironmentScope } from "../../state/session";
 import type { GitActionProgress } from "../../state/use-vcs-action-state";
+import { useRenameThread } from "../home/useThreadListActions";
 import { GitActionProgressOverlay } from "../threads/GitActionProgressOverlay";
 import { CommandPalette } from "./CommandPalette";
 import {
@@ -65,6 +68,12 @@ export function HardwareKeyboardCommandProvider({
   const activeThreadRef = useMemo(() => parseActiveThreadPath(pathname), [pathname]);
   // Quiet, so a streaming thread does not rebuild the copy target, `onCommand` and the palette.
   const activeThread = useQuietThreadShell(activeThreadRef);
+  const hasActiveThread = activeThread !== null;
+  const canOperateThread = useEnvironmentScope(
+    activeThreadRef?.environmentId ?? null,
+    AuthOrchestrationOperateScope,
+  );
+  const renameThread = useRenameThread();
   const copyTarget = useMemo(
     () =>
       activeThreadRef === null
@@ -131,10 +140,20 @@ export function HardwareKeyboardCommandProvider({
       commands.add("agents");
       commands.add("terminal");
       commands.add("review");
-      if (pathname.split("/")[4] !== "terminal") commands.add("copyThreadReference");
+      if (pathname.split("/")[4] !== "terminal") {
+        commands.add("copyThreadReference");
+        if (hasActiveThread && canOperateThread) commands.add("renameThread");
+      }
     }
     return [...commands];
-  }, [activeThreadRef, pathname, registeredCommands, navigation]);
+  }, [
+    activeThreadRef,
+    canOperateThread,
+    hasActiveThread,
+    pathname,
+    registeredCommands,
+    navigation,
+  ]);
 
   const onCommand = useCallback(
     (command: HardwareKeyboardCommand) => {
@@ -180,6 +199,12 @@ export function HardwareKeyboardCommandProvider({
         appAtomRegistry.set(threadArrangementOpenAtom, true);
         return;
       }
+
+      if (command === "renameThread") {
+        if (activeThread === null || !canOperateThread) return;
+        renameThread(activeThread);
+        return;
+      }
       if (command === "newTask") {
         navigation.dispatch(selectWorkspaceDetail({ name: "Thread", params: { draft: {} } }));
         return;
@@ -211,7 +236,16 @@ export function HardwareKeyboardCommandProvider({
         navigation.navigate("ThreadReview", thread);
       }
     },
-    [messages, copyTarget, navigation, pathname, showCopyFeedback],
+    [
+      activeThread,
+      canOperateThread,
+      messages,
+      copyTarget,
+      navigation,
+      pathname,
+      renameThread,
+      showCopyFeedback,
+    ],
   );
 
   const palette = useMemo(

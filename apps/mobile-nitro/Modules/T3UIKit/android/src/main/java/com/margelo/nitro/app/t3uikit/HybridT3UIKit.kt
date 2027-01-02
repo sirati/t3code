@@ -1636,6 +1636,7 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
       val callback = hardwareCommandCallback ?: return false
       if (enabledHardwareCommands.isEmpty()) return false
       val command = hardwareCommandFor(event) ?: return false
+      if (command == "renameThread" && activeSheet != null) return false
       if (!enabledHardwareCommands.contains(command)) return false
       callback.callAndForget(command)
       return true
@@ -1686,6 +1687,7 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
           KeyEvent.KEYCODE_DPAD_UP -> "palettePrevious"
           KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "paletteSubmit"
           KeyEvent.KEYCODE_ESCAPE -> "paletteDismiss"
+          KeyEvent.KEYCODE_F2 -> "renameThread"
           else -> null
         }
       }

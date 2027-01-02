@@ -12654,9 +12654,21 @@
   "55f81785ee2fcdfc": "Moving dictation here",
   "107cabd9097d011f": "Inserting…",
   "d2157dd121107ec4": "Waiting for speech engine…",
-  "4450203b405149cb": ["Offline; retrying in ", ["seconds"], "s…"],
+  "4450203b405149cb": [
+    "Offline; retrying in ",
+    [
+      "seconds"
+    ],
+    "s…"
+  ],
   "4649f2e3d94d47b3": "Offline; retrying…",
-  "bc2d2093c786e4f3": ["Retrying in ", ["seconds"], "s…"],
+  "bc2d2093c786e4f3": [
+    "Retrying in ",
+    [
+      "seconds"
+    ],
+    "s…"
+  ],
   "ee3d9f83f7b1f447": "Copy file path",
   "f0f10661820bdfea": "Copied",
   "3ca50086601d8df1": "Copy path",
@@ -15042,8 +15054,18 @@
   "9b1326a11cfe3308": "No terminal sessions for this thread yet.",
   "79c4dd79faa75af0": "Status update",
   "e14d370b309eee2e": "Feedback requested",
-  "6f42fb8fefd4d209": ["Urgent: ", ["summary"]],
-  "8571840d34a1902f": [["urgentCount"], " urgent"],
+  "6f42fb8fefd4d209": [
+    "Urgent: ",
+    [
+      "summary"
+    ]
+  ],
+  "8571840d34a1902f": [
+    [
+      "urgentCount"
+    ],
+    " urgent"
+  ],
   "f49a87f1d9610d58": "Runs when a worktree thread starts, and when its folder is restored",
   "98afc858aabb8604": "Runs when a thread's worktree is removed",
   "7e8476e7306acabe": "Let this project run its worktree commands?",
@@ -17541,10 +17563,33 @@
   "81f5c0d8437b628d": "Recording. This provider does not supply voice levels.",
   "4f97978e6d33e576": "text field",
   "e530f384a0d19632": "Cancel dictation",
-  "64669b9a3e55de45": [["status"], ": ", ["field"]],
+  "64669b9a3e55de45": [
+    [
+      "status"
+    ],
+    ": ",
+    [
+      "field"
+    ]
+  ],
   "f03e8cc5b9869a42": "Finish dictation",
-  "80247643b737d0ce": ["Move dictation here: ", ["field"], " (", ["provider"], ")"],
-  "70c5b954c0103523": ["Move dictation here: ", ["field"]],
+  "80247643b737d0ce": [
+    "Move dictation here: ",
+    [
+      "field"
+    ],
+    " (",
+    [
+      "provider"
+    ],
+    ")"
+  ],
+  "70c5b954c0103523": [
+    "Move dictation here: ",
+    [
+      "field"
+    ]
+  ],
   "01d4f8a1078871df": "Move ongoing dictation here",
   "f654a6a426bc8bcb": "Move dictation here",
   "bcf43ae7b6c16ae5": "Cleaning up…",
@@ -28754,7 +28799,13 @@
   "a0115a6c72e4a254": "Sessions bill the project's Expo account. \"From the thread's project\" reads extra.eas.projectId from the project's app config.",
   "0e195fc3051aab63": "Expo Simulators needs a paid Expo account. A session runs for up to 115 minutes and stops early when it is idle for the idle minutes, so idle minutes must be less than session minutes.",
   "51871067d54921fa": "Saving restarts this host and stops its running sessions.",
-  "1134dfc6a7a9bb74": ["QUIC · ", ["lanes"], "L"],
+  "1134dfc6a7a9bb74": [
+    "QUIC · ",
+    [
+      "lanes"
+    ],
+    "L"
+  ],
   "8a8808879b2ec8e2": "QUIC",
   "2f7e62bb403f3ba0": "HTTPS",
   "98c345b96af7c66c": "No active QUIC tunnel for this endpoint yet (using HTTPS/TCP until a QUIC session connects).",
@@ -28769,7 +28820,13 @@
   "894619c1f1ca711a": "Packet duplication mode",
   "219a7340b1260b2c": "QUIC down · HTTPS fallback",
   "50d897bf543fdeef": "Lossy",
-  "154362ef31a4ea4f": ["Protected ", ["factor"], "x"],
+  "154362ef31a4ea4f": [
+    "Protected ",
+    [
+      "factor"
+    ],
+    "x"
+  ],
   "e2564071fd4217cc": "Healthy",
   "a266ad2b8f8a73e2": "Connectivity",
   "9a5aa02d8eaac4ea": "QUIC transport is switched off on this device. This endpoint is using direct HTTPS/TCP.",
@@ -31160,30 +31217,199 @@
   "ae4761ddc038b102": "Machines you trust here can read PR data through each other's source control access. Enable both machines. Read and act may use broader permissions than the machine that owns them. This applies only to this device.",
   "45630dc026d9a1b3": "Collecting samples...",
   "2bb7bdedcbc8d3c8": "now",
-  "7ca68c61081862d2": ["RTT ", ["rtt"], "ms · loss ", ["loss"], "% · ", ["factor"], "x dup"],
-  "c37b77f80c0f073a": ["down ", ["down"], " · up ", ["up"], " · video ", ["fps"], " fps"],
-  "64dab6f69e8761c9": ["interactive ", ["interactive"], " · preview ", ["preview"], " · bulk ", ["bulk"], " · video ", ["video"]],
+  "7ca68c61081862d2": [
+    "RTT ",
+    [
+      "rtt"
+    ],
+    "ms · loss ",
+    [
+      "loss"
+    ],
+    "% · ",
+    [
+      "factor"
+    ],
+    "x dup"
+  ],
+  "c37b77f80c0f073a": [
+    "down ",
+    [
+      "down"
+    ],
+    " · up ",
+    [
+      "up"
+    ],
+    " · video ",
+    [
+      "fps"
+    ],
+    " fps"
+  ],
+  "64dab6f69e8761c9": [
+    "interactive ",
+    [
+      "interactive"
+    ],
+    " · preview ",
+    [
+      "preview"
+    ],
+    " · bulk ",
+    [
+      "bulk"
+    ],
+    " · video ",
+    [
+      "video"
+    ]
+  ],
   "d047734794557e2c": "Logical QUIC RPC streams",
-  "94a0b73bd449611f": [["count"], " streams across ", ["lanes"], " isolated lanes"],
-  "c5bebd34ebf52372": [["active"], " active · ", ["total"]],
-  "ee2121fbb5144446": [["count"], " streams"],
+  "94a0b73bd449611f": [
+    [
+      "count"
+    ],
+    " streams across ",
+    [
+      "lanes"
+    ],
+    " isolated lanes"
+  ],
+  "c5bebd34ebf52372": [
+    [
+      "active"
+    ],
+    " active · ",
+    [
+      "total"
+    ]
+  ],
+  "ee2121fbb5144446": [
+    [
+      "count"
+    ],
+    " streams"
+  ],
   "7c068188eb6cbcca": "Traffic type",
   "eadbfb61f144eb30": "Transport",
   "5ed05240027442f0": "Health",
   "6717c2453827cb55": "Live detail",
-  "729e77721e9988cf": ["Use QUIC for ", ["category"]],
-  "9545408c1b77b684": [["alpn"], " + bulk (", ["lanes"], " lanes)"],
-  "b738801321b78991": ["RTT ", ["rtt"], " ms | loss ", ["loss"], "% | mig ", ["migrations"], " | ↓", ["down"], " ↑", ["up"]],
-  "ea1522373bbea754": [["factor"], "x | RTT ", ["rtt"], " ms | loss ", ["loss"], "% | dup ", ["sent"], "/", ["dropped"], " | mig ", ["migrations"], " | ↓", ["down"], " ↑", ["up"]],
-  "b07472be085e2561": ["0-RTT ", ["accepted"], "/", ["attempts"], ["_gt_1"]],
-  "78fd3c3ca1e1133c": ["QUIC session down; ", ["count"], " connections served over direct HTTPS while it retries."],
+  "729e77721e9988cf": [
+    "Use QUIC for ",
+    [
+      "category"
+    ]
+  ],
+  "9545408c1b77b684": [
+    [
+      "alpn"
+    ],
+    " + bulk (",
+    [
+      "lanes"
+    ],
+    " lanes)"
+  ],
+  "b738801321b78991": [
+    "RTT ",
+    [
+      "rtt"
+    ],
+    " ms | loss ",
+    [
+      "loss"
+    ],
+    "% | mig ",
+    [
+      "migrations"
+    ],
+    " | ↓",
+    [
+      "down"
+    ],
+    " ↑",
+    [
+      "up"
+    ]
+  ],
+  "ea1522373bbea754": [
+    [
+      "factor"
+    ],
+    "x | RTT ",
+    [
+      "rtt"
+    ],
+    " ms | loss ",
+    [
+      "loss"
+    ],
+    "% | dup ",
+    [
+      "sent"
+    ],
+    "/",
+    [
+      "dropped"
+    ],
+    " | mig ",
+    [
+      "migrations"
+    ],
+    " | ↓",
+    [
+      "down"
+    ],
+    " ↑",
+    [
+      "up"
+    ]
+  ],
+  "b07472be085e2561": [
+    "0-RTT ",
+    [
+      "accepted"
+    ],
+    "/",
+    [
+      "attempts"
+    ],
+    [
+      "_gt_1"
+    ]
+  ],
+  "78fd3c3ca1e1133c": [
+    "QUIC session down; ",
+    [
+      "count"
+    ],
+    " connections served over direct HTTPS while it retries."
+  ],
   "f7bd34caf15c8a88": "QUIC session down and no direct HTTPS fallback is configured; retrying.",
-  "5e88a24f395fae4a": [" Last dial error: ", ["error"]],
+  "5e88a24f395fae4a": [
+    " Last dial error: ",
+    [
+      "error"
+    ]
+  ],
   "a14f676c5fcda0cd": "The server only speaks t3-quic/1 (older bridge build): all traffic shares raw QUIC streams without per-type routing, datagram video or the bulk sidecar. Update the server to get t3-quic/2.",
   "b3d28d8444cc8323": "Last 1 hour",
-  "6918fb2745271dea": ["30s buckets (", ["count"], ")"],
+  "6918fb2745271dea": [
+    "30s buckets (",
+    [
+      "count"
+    ],
+    ")"
+  ],
   "a90c9796ecfe5fa4": "Last 5 minutes",
-  "c61d0aef89aa2a6a": ["2s live (", ["count"], ")"],
+  "c61d0aef89aa2a6a": [
+    "2s live (",
+    [
+      "count"
+    ],
+    ")"
+  ],
   "1da36a90875f462f": "Per-category QUIC routing (no active remote QUIC tunnel yet)",
   "ff3bc859b6f39f6d": "Connection telemetry & per-type transport health",
   "7e4d4c303d2efe80": "Throughput",
@@ -31192,7 +31418,13 @@
   "6b4232163a47c123": "Shell",
   "ba30c3458cd360f5": "Reads",
   "1104f044b5f27489": "HTTPS fallback",
-  "275f8b1a3ca328cf": ["Dup ", ["factor"], "x"],
+  "275f8b1a3ca328cf": [
+    "Dup ",
+    [
+      "factor"
+    ],
+    "x"
+  ],
   "89861d533120de4d": "Raw stream",
   "a3a80cbb00f78a9d": "No datagrams",
   "e682c151a657654e": "Dropping",
@@ -31202,7 +31434,12 @@
   "4b2beae04f2c556a": "Sidecar reconnecting",
   "27b5de42be5aaa86": "Heavy FEC",
   "7596e1d887aa927d": "MDS FEC Active",
-  "c281701ee83edc1d": [["lanes"], " Lanes Ready"],
+  "c281701ee83edc1d": [
+    [
+      "lanes"
+    ],
+    " Lanes Ready"
+  ],
   "688ace9967ebe3a0": "t3-quic/1 raw stream · server has no per-type routing",
   "23fe603292bfac36": "HTTP over QUIC stream (bulk sidecar reconnecting)",
   "34f59af3c0189945": "QUIC reconnecting · direct HTTPS/TCP meanwhile",
@@ -31210,34 +31447,130 @@
   "3576091d5c4ec528": "Bypassed",
   "16c8ae36fb79d740": "Control",
   "bfe75622d4b6de46": "WebTransport h3 · isolated RPC streams",
-  "ac69a33aca306aed": ["t3-quic/1 raw stream · adaptive ", ["factor"], "x dup"],
-  "86cc8518dc1bc5a7": ["t3-quic/2 stream P100 · adaptive ", ["factor"], "x dup"],
-  "2261752c608ebafd": [["count"], " streams · ", ["size"], " · ", ["rtt"], " ms RTT"],
+  "ac69a33aca306aed": [
+    "t3-quic/1 raw stream · adaptive ",
+    [
+      "factor"
+    ],
+    "x dup"
+  ],
+  "86cc8518dc1bc5a7": [
+    "t3-quic/2 stream P100 · adaptive ",
+    [
+      "factor"
+    ],
+    "x dup"
+  ],
+  "2261752c608ebafd": [
+    [
+      "count"
+    ],
+    " streams · ",
+    [
+      "size"
+    ],
+    " · ",
+    [
+      "rtt"
+    ],
+    " ms RTT"
+  ],
   "a7c3073e132ce917": "RPC & orchestration",
   "2e01a3e31c7e84f4": "WebTransport h3 · priority stream",
   "a743b0be1eb6cc27": "Dedicated /api/terminals/ws P85 · isolated from /ws",
-  "da7ae47465fcaf7b": [["count"], " sessions · ", ["size"]],
+  "da7ae47465fcaf7b": [
+    [
+      "count"
+    ],
+    " sessions · ",
+    [
+      "size"
+    ]
+  ],
   "41350227df74cba9": "Interactive PTY sockets",
   "e379e56b2e341e98": "Realtime Audio",
-  "e94c9ea2a6113da4": ["QUIC stream P80 · adaptive ", ["factor"], "x dup"],
-  "39833d211f51128b": [["count"], " streams · ", ["size"]],
+  "e94c9ea2a6113da4": [
+    "QUIC stream P80 · adaptive ",
+    [
+      "factor"
+    ],
+    "x dup"
+  ],
+  "39833d211f51128b": [
+    [
+      "count"
+    ],
+    " streams · ",
+    [
+      "size"
+    ]
+  ],
   "a93ef3cee87831ba": "Live voice streams",
   "153da9847f5b1521": "Realtime Video",
   "f90ca577ace272bc": "Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop",
-  "1e8df1a07fab8f68": [["delivered"], " ok · ", ["fec"], " FEC · ", ["dropped"], " drop (", ["pct"], "%)"],
+  "1e8df1a07fab8f68": [
+    [
+      "delivered"
+    ],
+    " ok · ",
+    [
+      "fec"
+    ],
+    " FEC · ",
+    [
+      "dropped"
+    ],
+    " drop (",
+    [
+      "pct"
+    ],
+    "%)"
+  ],
   "4ab5a3e8a59e8a6a": "Live preview video frames",
   "a1efd43b02ddda60": "Preview Tunnel",
   "78730b946a940b4a": "QUIC stream P25 · ordered local dev TCP",
-  "ccb72bc229b88947": [["count"], " tunnels · ", ["size"]],
+  "ccb72bc229b88947": [
+    [
+      "count"
+    ],
+    " tunnels · ",
+    [
+      "size"
+    ]
+  ],
   "5ebd25ab23aad645": "Forwarded dev ports",
   "d1fb1010274ae090": "Bulk Snapshot",
   "6a34a4c80874c91b": "WebTransport h3 · HTTP stream",
   "da143df9934647a2": "t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC",
-  "9e9b096ec5ab9800": [["p0"], " P0 express · ", ["batches"], " DAG batches · ", ["size"]],
+  "9e9b096ec5ab9800": [
+    [
+      "p0"
+    ],
+    " P0 express · ",
+    [
+      "batches"
+    ],
+    " DAG batches · ",
+    [
+      "size"
+    ]
+  ],
   "e0b3831f62281b70": "Diffs, scrollback & git state",
   "4d70d72dc925f7db": "Bulk File",
   "685caa031d214527": "t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw",
-  "6c06b26a68fe2886": [["total"], " objects (", ["direct"], " direct) · ", ["size"]],
+  "6c06b26a68fe2886": [
+    [
+      "total"
+    ],
+    " objects (",
+    [
+      "direct"
+    ],
+    " direct) · ",
+    [
+      "size"
+    ]
+  ],
   "aba507f1ab421561": "Attachments, files & updates",
   "3dd61e2003828165": "RTT",
   "908c5ab5753015f0": "Loss %",
@@ -35840,9 +36173,21 @@
   "a294d1740aa48375": "Press shortcut…",
   "9648647691fbd9e4": "Change shortcut",
   "5d79960ab601b701": "Choose shortcut",
-  "5a129fafe5a63443": ["Click to relaunch T3 Code (", ["version"], ")"],
+  "5a129fafe5a63443": [
+    "Click to relaunch T3 Code (",
+    [
+      "version"
+    ],
+    ")"
+  ],
   "f6220284572c54c3": "Click to relaunch T3 Code",
-  "68f339ae21233eff": ["Update available (", ["version"], ")"],
+  "68f339ae21233eff": [
+    "Update available (",
+    [
+      "version"
+    ],
+    ")"
+  ],
   "2fbd421139ce3c29": "Go back",
   "c4828c33d09ed09c": "Go forward",
   "18600b36873c0a35": "T3 Code home",
@@ -44230,5 +44575,6 @@
       }
     ]
   ],
-  "82b017dc68eb9865": "System alerts when a thread finishes, fails, or needs a secret or approval. Applies to this device while T3 Code is open."
+  "82b017dc68eb9865": "System alerts when a thread finishes, fails, or needs a secret or approval. Applies to this device while T3 Code is open.",
+  "2ca34c1c298d51df": "Thread: Rename"
 }

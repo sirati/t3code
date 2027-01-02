@@ -854,4 +854,88 @@ describe("Regressions: Provider turn startup", () => {
       );
     },
   );
+
+  it.effect(
+    "delivers another thread's freshContext task verbatim to Codex and still compacts follow-ups",
+    () => {
+      const thread = Thread.ref("inter-thread-fresh-receiver");
+      const senderThreadId = Thread.ref("inter-thread-fresh-sender");
+      const freshBody = `MARKER_FRESH_TASK_BODY ${"fresh session task details ".repeat(80)}`;
+      const followUpBody = `MARKER_FOLLOWUP_BODY ${"subsequent update details ".repeat(80)}`;
+      return Story.make({
+        name: "inter-thread-fresh-receiver",
+        providers: { codex: { prefersMessageReferences: true } },
+      })(
+        Story.runningTurn(thread, "Baseline"),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.when(
+          Thread.send(thread, freshBody, {
+            freshContext: true,
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId,
+          }),
+        ),
+        Story.turnStarts(thread, /^(?![\s\S]*t3_thread_read)[\s\S]*MARKER_FRESH_TASK_BODY/),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.projection(thread, ({ providerThreads, runs }) => {
+          assert.equal(providerThreads.length, 2);
+          assert.notEqual(providerThreads[0]?.id, providerThreads[1]?.id);
+          assert.equal(providerThreads[1]?.firstRunOrdinal, 2);
+          assert.equal(runs[0]?.providerThreadId, providerThreads[0]?.id);
+          assert.equal(runs[1]?.providerThreadId, providerThreads[1]?.id);
+        }),
+        Story.when(
+          Thread.send(thread, followUpBody, {
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId,
+          }),
+        ),
+        Story.turnStarts(
+          thread,
+          /^(?![\s\S]*MARKER_FOLLOWUP_BODY)[\s\S]*t3_thread_read .*"itemId":"turn-item:message:/,
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "delivers an undelivered freshContext agent task verbatim to Codex on manual retry",
+    () => {
+      const thread = Thread.ref("inter-thread-fresh-retry");
+      const senderThreadId = Thread.ref("inter-thread-fresh-retry-sender");
+      const freshBody = `MARKER_RETRY_FRESH_TASK ${"fresh session retry details ".repeat(80)}`;
+      return Story.make({
+        name: "inter-thread-fresh-retry",
+        providers: { codex: { prefersMessageReferences: true, supportsResumeTurn: true } },
+      })(
+        Story.runningTurn(thread, "Baseline"),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.when(
+          Thread.send(thread, freshBody, {
+            freshContext: true,
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId,
+          }),
+        ),
+        Story.call(Provider.startTurn, {
+          threadId: thread,
+          text: /^(?![\s\S]*t3_thread_read)[\s\S]*MARKER_RETRY_FRESH_TASK/,
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(thread)),
+        Story.emit(Provider.turnInterrupted(thread, { promptDropped: true })),
+        Story.runs(thread, ["completed", "interrupted"]),
+
+        Story.when(Thread.continue(thread)),
+        Story.turnStarts(
+          thread,
+          /^(?![\s\S]*Read the message with t3_thread_read)[\s\S]*User message:\n\[T3 Code:[^\n]*\n\nMARKER_RETRY_FRESH_TASK/,
+        ),
+        Story.runs(thread, ["completed", "interrupted", "running"]),
+      );
+    },
+  );
 });

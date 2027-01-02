@@ -52,12 +52,13 @@ function threadMessageReference(message: PromptMessage): string {
 }
 
 /**
- * Another thread's message, unless it opens this thread: that one is the thread's task. Commands
- * and skill mentions get no sender note and must reach the provider as sent.
+ * Another thread's message, unless it opens this thread or fresh-context session: that one is the
+ * session's task. Commands and skill mentions get no sender note and must reach the provider as
+ * sent.
  */
-function isThreadMessage(message: PromptMessage, opensThread: boolean) {
+function isThreadMessage(message: PromptMessage, opensSession: boolean) {
   return (
-    !opensThread &&
+    !opensSession &&
     // t3_thread_read returns the stored text without attached composer records.
     !message.context?.records.length &&
     message.createdBy === "agent" &&
@@ -69,7 +70,7 @@ function isThreadMessage(message: PromptMessage, opensThread: boolean) {
 export function withMessageReferences<Message extends PromptMessage>(
   message: Message,
   session: ProviderAdapterSessionRuntime,
-  opensThread: boolean,
+  opensSession: boolean,
 ): Message {
   if (session.prefersMessageReferences !== true) return message;
   if ("delegatedCompletion" in message && message.delegatedCompletion !== undefined) {
@@ -80,7 +81,7 @@ export function withMessageReferences<Message extends PromptMessage>(
         delegatedCompletionText(message.delegatedCompletion.taskIds),
     };
   }
-  if (!isThreadMessage(message, opensThread)) return message;
+  if (!isThreadMessage(message, opensSession)) return message;
   const text = threadMessageReference(message);
   return text.length < message.text.length ? { ...message, text } : message;
 }

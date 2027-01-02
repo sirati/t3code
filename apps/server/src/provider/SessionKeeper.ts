@@ -434,6 +434,8 @@ const KeptSession = Schema.Struct({
   acpRunningBackgroundTaskIds: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Full ACP background tracking state preserved across consecutive reloads. */
   acpBackground: Schema.optionalKey(KeptAcpBackgroundSnapshot),
+  /** Optional ACP runtime mode key (e.g. local gateway vs OAuth) preserved across reloads. */
+  acpRuntimeModeKey: Schema.optionalKey(Schema.String),
   /** SHA-256 hashes and scopes of MCP bearer tokens still held by the kept subprocess. */
   mcpCredentials: Schema.optionalKey(Schema.Array(PersistedMcpCredential)),
 });
@@ -462,6 +464,7 @@ export interface SessionActivity {
   readonly codexSubagents?: ReadonlyArray<KeptCodexSubagentSnapshot>;
   readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string>;
   readonly acpBackground?: KeptAcpBackgroundSnapshot;
+  readonly acpRuntimeModeKey?: string;
   /** False when no active turn is in flight (e.g. idle or background work between turns). */
   readonly continueRun?: boolean;
 }
@@ -974,6 +977,9 @@ const make = Effect.gen(function* () {
       ...(latestActivity.acpBackground === undefined
         ? {}
         : { acpBackground: latestActivity.acpBackground }),
+      ...(latestActivity.acpRuntimeModeKey === undefined
+        ? {}
+        : { acpRuntimeModeKey: latestActivity.acpRuntimeModeKey }),
       ...(mcpCredentials.length === 0 ? {} : { mcpCredentials }),
     };
     const file = NodePath.join(recordsDir, `${hash(session.providerSessionId)}.json`);

@@ -34,6 +34,8 @@ import * as Stream from "effect/Stream";
 import type * as Scope from "effect/Scope";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as CliproxyLocalModels from "../usage/CliproxyLocalModels.ts";
+import type { CliproxyLocalModelHarness } from "../usage/cliproxyApi.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import type { EffectOutboxError } from "./EffectOutbox.ts";
 
@@ -448,6 +450,21 @@ interface Account {
   >;
 }
 
+function localHarnessForDriver(
+  driver: ProviderDriverKind | undefined,
+): CliproxyLocalModelHarness | undefined {
+  if (driver === "antigravity") return "antigravity";
+  if (driver === "claudeAgent") return "claude-code";
+  if (driver === "codex") return "codex";
+  return undefined;
+}
+
+const LOCAL_POOL_PREFIX = "local:\0";
+
+function isLocalPoolKey(key: string): boolean {
+  return key.startsWith(LOCAL_POOL_PREFIX);
+}
+
 // OpenCode routes provider/model names to separate upstream credentials.
 // Its Console usage snapshot cannot lift another provider's deadline.
 function launchKey(binding: string, model: string | undefined) {
@@ -616,7 +633,52 @@ const make = Effect.gen(function* () {
   const usageLimitSources = Option.getOrUndefined(
     yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources),
   );
+  const cliproxyLocalModels = Option.getOrUndefined(
+    yield* Effect.serviceOption(CliproxyLocalModels.CliproxyLocalModels),
+  );
   const accounts = new Map<string, Account>();
+  const isLocalLaunchModel = Effect.fnUntraced(function* (
+    driver: ProviderDriverKind | undefined,
+    provider: ServerProvider | undefined,
+    model: string | undefined,
+  ): Effect.fn.Return<boolean> {
+    const trimmed = model?.trim();
+    if (!trimmed) return false;
+    const harness = localHarnessForDriver(driver ?? provider?.driver);
+    if (harness !== undefined && cliproxyLocalModels !== undefined) {
+      const endpoint = harness === "antigravity" ? undefined : provider?.auth.endpoint?.trim();
+      if (harness === "antigravity" || (endpoint !== undefined && endpoint.length > 0)) {
+        const resolved = yield* cliproxyLocalModels.resolveLaunchSpec(harness, trimmed, endpoint);
+        if (resolved !== undefined) {
+          if (harness === "antigravity") return true;
+          const proxyProvider = (resolved.launch as { readonly proxyProvider?: string })
+            .proxyProvider;
+          return proxyProvider === undefined || proxyProvider === "local";
+        }
+      }
+    }
+    const lower = trimmed.toLowerCase();
+    return (
+      provider?.models.some(
+        (entry) =>
+          entry.localModel !== undefined &&
+          (entry.slug.toLowerCase() === lower ||
+            entry.aliases?.some((alias) => alias.toLowerCase() === lower) === true),
+      ) === true
+    );
+  });
+
+  const resolvePoolKey = Effect.fnUntraced(function* (
+    binding: string,
+    driver: ProviderDriverKind | undefined,
+    provider: ServerProvider | undefined,
+    model: string | undefined,
+  ): Effect.fn.Return<string> {
+    if (yield* isLocalLaunchModel(driver, provider, model)) {
+      return `${LOCAL_POOL_PREFIX}${binding}`;
+    }
+    return launchKey(binding, model);
+  });
   const knownAccounts = new WeakMap<
     ProviderInstance,
     { key: string; credential: string | undefined }
@@ -780,11 +842,10 @@ const make = Effect.gen(function* () {
   const movePending = Effect.fn("DelegateLaunches.movePending")(function* (
     bindingFor: (id: ProviderInstanceId) => string | undefined,
   ) {
-    const pending = accounts
-      .values()
-      .flatMap((account) => account.pending.values())
-      .toArray();
-    for (const job of pending) {
+    const pending = [...accounts.entries()].flatMap(([poolKey, account]) =>
+      [...account.pending].map((job) => ({ poolKey, job })),
+    );
+    for (const { poolKey, job } of pending) {
       const binding = bindingFor(job.instanceId);
       if (!binding) continue;
       const { account, instanceId, slot } = job;
@@ -792,7 +853,9 @@ const make = Effect.gen(function* () {
       const key = (yield* instances.getInstance(instanceId))?.usageLimitKeyForCwd
         ? (yield* accountKey(instanceId, undefined, slot.cwd)).key
         : binding;
-      const next = launchKey(key, job.model);
+      const next = isLocalPoolKey(poolKey)
+        ? `${LOCAL_POOL_PREFIX}${key}`
+        : launchKey(key, job.model);
       // The wait may have ended while we read the workspace settings.
       if (accounts.get(next) === account || !account.pending.delete(job)) continue;
       job.account = accountFor(next);
@@ -1306,19 +1369,46 @@ const make = Effect.gen(function* () {
         const { instanceId, driverKind, snapshot } = instance;
         const { key } = yield* accountKey(instanceId);
         const account = accounts.get(key);
+        const providerSnapshot = yield* snapshot.getSnapshot;
         if (driverKind !== "opencode") {
           if (parks(quotaDeadline(account?.quota))) {
-            blocked.push([instanceId, null]);
+            const harness = localHarnessForDriver(driverKind);
+            const endpoint =
+              harness === "antigravity" ? undefined : providerSnapshot.auth.endpoint?.trim();
+            const localModelsFromService =
+              harness !== undefined &&
+              cliproxyLocalModels !== undefined &&
+              (harness === "antigravity" || (endpoint !== undefined && endpoint.length > 0))
+                ? yield* cliproxyLocalModels.getModelsForHarness(harness, endpoint)
+                : [];
+            const hasLocalModels =
+              localModelsFromService.length > 0 ||
+              providerSnapshot.models.some((model) => model.localModel !== undefined);
+            if (!hasLocalModels) {
+              blocked.push([instanceId, null]);
+              continue;
+            }
+            const seenLocalScoped = new Set<string>();
+            for (const entry of providerSnapshot.models) {
+              if (entry.localModel !== undefined) continue;
+              for (const model of [entry.slug, ...(entry.aliases ?? [])]) {
+                if (seenLocalScoped.has(model)) continue;
+                if (yield* isLocalLaunchModel(driverKind, providerSnapshot, model)) continue;
+                seenLocalScoped.add(model);
+                blocked.push([instanceId, model]);
+              }
+            }
             continue;
           }
           if (!account?.modelResets.size) continue;
         }
         const seen = new Set<string>();
         // A delegate's run keeps the model name its parent typed, which can be an alias.
-        for (const { slug, aliases = [] } of (yield* snapshot.getSnapshot).models ?? [])
-          for (const model of [slug, ...aliases]) {
+        for (const entry of providerSnapshot.models ?? [])
+          for (const model of [entry.slug, ...(entry.aliases ?? [])]) {
             if (seen.has(model)) continue;
-            const pool = accounts.get(launchKey(key, model));
+            const poolKey = yield* resolvePoolKey(key, driverKind, providerSnapshot, model);
+            const pool = accounts.get(poolKey);
             if (
               pool &&
               parks(
@@ -1383,10 +1473,12 @@ const make = Effect.gen(function* () {
         const job = yield* Effect.acquireRelease(
           Effect.gen(function* () {
             const parkedAtMs = yield* Clock.currentTimeMillis;
-            const poolKey = launchKey(key, model);
+            const poolKey = yield* resolvePoolKey(key, driver, provider, model);
             const account = accountFor(poolKey);
             if (driver) account.driver = driver;
-            if (provider) yield* applyLoginUpdate(poolKey, account, provider);
+            if (provider && !isLocalPoolKey(poolKey)) {
+              yield* applyLoginUpdate(poolKey, account, provider);
+            }
             const queued: Job = {
               parent,
               arrival: ++sequence,
@@ -1433,8 +1525,14 @@ const make = Effect.gen(function* () {
           yield* signal;
           let reset = yield* Deferred.await(job.ready);
           if (reset !== undefined && (yield* recheck(job))) {
-            const { key } = yield* lookup;
-            job.account = accountFor(launchKey(key, model));
+            const current = yield* lookup;
+            const poolKey = yield* resolvePoolKey(
+              current.key,
+              current.driver,
+              current.provider,
+              model,
+            );
+            job.account = accountFor(poolKey);
             job.ready = Deferred.makeUnsafe<number | undefined>();
             job.account.pending.add(job);
             yield* signal;
@@ -1452,10 +1550,17 @@ const make = Effect.gen(function* () {
           yield* movePending((id) => (id === instanceId ? current.key : undefined));
           // Transfer the grant back into the queue without a gap for a younger sibling.
           job.account.launches.delete(attemptId);
-          const poolKey = launchKey(current.key, model);
+          const poolKey = yield* resolvePoolKey(
+            current.key,
+            current.driver,
+            current.provider,
+            model,
+          );
           job.account = accountFor(poolKey);
           if (current.driver) job.account.driver = current.driver;
-          if (current.provider) yield* applyLoginUpdate(poolKey, job.account, current.provider);
+          if (current.provider && !isLocalPoolKey(poolKey)) {
+            yield* applyLoginUpdate(poolKey, job.account, current.provider);
+          }
           job.parkedAtMs = yield* Clock.currentTimeMillis;
           job.ready = Deferred.makeUnsafe<number | undefined>();
           job.account.pending.add(job);
@@ -1464,10 +1569,17 @@ const make = Effect.gen(function* () {
         const valid = Effect.gen(function* () {
           const current = yield* lookup;
           const { account } = job;
-          const poolKey = launchKey(current.key, model);
+          const poolKey = yield* resolvePoolKey(
+            current.key,
+            current.driver,
+            current.provider,
+            model,
+          );
           if (accounts.get(poolKey) !== account) return false;
           if (current.driver) account.driver = current.driver;
-          if (current.provider) yield* applyLoginUpdate(poolKey, account, current.provider);
+          if (current.provider && !isLocalPoolKey(poolKey)) {
+            yield* applyLoginUpdate(poolKey, account, current.provider);
+          }
           const now = yield* Clock.currentTimeMillis;
           const launch = account.launches.get(attemptId);
           if (
@@ -1548,6 +1660,17 @@ const make = Effect.gen(function* () {
         return;
       const model = restoring ? item.model : context?.model;
       const observedModel = restoring ? item.model : (modelCooldown?.model ?? context?.model);
+      const isLocalModel = yield* isLocalLaunchModel(
+        source.driver ?? instance?.driverKind,
+        source.provider,
+        observedModel,
+      );
+      if (isLocalModel) {
+        if (!checkQuota && !modelCooldown) {
+          limit(accountFor(`${LOCAL_POOL_PREFIX}${source.key}`), now, until);
+        }
+        return yield* signal;
+      }
       const key = launchKey(source.key, model);
       const current =
         "workspaceKey" in source && source.provider

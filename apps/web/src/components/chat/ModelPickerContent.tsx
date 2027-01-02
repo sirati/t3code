@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts/keybindings";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderLocalModelInfo } from "@t3tools/contracts/server";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -90,6 +91,7 @@ type ModelPickerItem = {
   isLegacy?: boolean | undefined;
   notice?: string;
   isUnavailable?: boolean | undefined;
+  localModel?: ServerProviderLocalModelInfo | undefined;
 };
 
 export function resolveModelPickerSelectedModel(input: {
@@ -628,6 +630,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           ...(model.isLegacy ? { isLegacy: true } : {}),
           ...(model.notice ? { notice: model.notice } : {}),
           ...(model.isUnavailable ? { isUnavailable: true } : {}),
+          ...(model.localModel ? { localModel: model.localModel } : {}),
           instanceId,
           driverKind: entry.driverKind,
           instanceDisplayName: entry.displayName,
@@ -921,6 +924,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     badgedInstanceIds,
     badgeTextByInstanceId,
     favoritesSet,
+    filteredModelByKey,
     modelJumpLabelByKey,
     activeModelKey,
     selectedModelKeySet,
@@ -1283,6 +1287,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     showNewBadge={model.badge === "new"}
                     unavailable={model.isUnavailable === true}
                     notice={model.notice}
+                    localModel={model.localModel}
                     jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
                     disabledReason={disabledReason}
                     onToggleFavorite={toggleFavorite}

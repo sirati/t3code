@@ -3,7 +3,7 @@ import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderThreadNativeMetadata } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -11,6 +11,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -20,6 +21,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
@@ -80,12 +82,14 @@ import {
   diagnoseAntigravityExit,
 } from "../../provider/acp/AntigravityPromptFailure.ts";
 import {
+  buildAntigravityGatewayUrl,
   CliproxyAccountPinStore,
   deriveAntigravityRelayInstanceId,
   extractAntigravityRelayAccountFromLog,
   isAntigravitySignInRequiredError,
   sanitizeAntigravityRelayInstance,
   sanitizeAntigravityRelayPinAccount,
+  type AntigravityLocalGatewayConfig,
   type CliproxyAccountPinStoreShape,
 } from "../../provider/antigravityAuthSupport.ts";
 import {
@@ -93,11 +97,17 @@ import {
   type AcpAdapterFlavor,
   type AcpAdapterRuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
+import { cliproxyEndpointMatchesSource } from "../../usage/cliproxyApi.ts";
 
 import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityConfig.ts";
 
 const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
+const ANTIGRAVITY_DEFAULT_LOCAL_QUEUE_WAIT_TIMEOUT_MS = 86_400_000;
+const ANTIGRAVITY_PROMPT_INACTIVITY_TIMEOUT_MS = 15 * 60_000;
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
+const ANTIGRAVITY_SUBSCRIPTION_MODE_KEY = "subscription";
+const ANTIGRAVITY_LOCAL_GATEWAY_MODE_PREFIX = "local_gateway:";
 // Updates agy sends only once it works on a prompt, unlike session metadata.
 const ANTIGRAVITY_PROMPT_ACTIVITY: ReadonlySet<string> = new Set([
   "user_message_chunk",
@@ -125,7 +135,7 @@ const ANTIGRAVITY_BUILTIN_SLASH_COMMANDS = [
 /** Thread variables reach the driver here; `makeAntigravityAcpRuntime` never reads them. */
 export type AntigravityAdapterRuntimeInput = Omit<
   AntigravityAcpRuntimeInput,
-  "spawn" | "childProcessSpawner"
+  "spawn" | "childProcessSpawner" | "localGateway"
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
@@ -135,7 +145,97 @@ export type AntigravityAdapterRuntimeInput = Omit<
   readonly session?: NonNullable<AcpAdapterRuntimeInput["session"]>;
   readonly pinAccount?: string;
   readonly relayInstance?: string;
+  readonly localGateway?: AntigravityLocalGatewayConfig;
+  readonly isLocalGateway?: boolean;
 };
+
+export interface ResolvedAntigravityLocalGateway {
+  readonly gatewayUrl: string;
+  readonly apiKey: string;
+  readonly modelId: string;
+  readonly disableIdleTimeout?: boolean | undefined;
+  readonly queueWaitTimeoutMs?: number | undefined;
+}
+
+function readEnvCaseInsensitive(
+  env: NodeJS.ProcessEnv | undefined,
+  name: string,
+): string | undefined {
+  if (env === undefined) return undefined;
+  const direct = env[name]?.trim();
+  if (direct) return direct;
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper) {
+      const trimmed = value?.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+export function antigravityLocalGatewayModeKey(gatewayUrl: string): string {
+  return `${ANTIGRAVITY_LOCAL_GATEWAY_MODE_PREFIX}${gatewayUrl}`;
+}
+
+export function isAntigravityLocalGatewayModeKey(modeKey: string | undefined): boolean {
+  return modeKey?.startsWith(ANTIGRAVITY_LOCAL_GATEWAY_MODE_PREFIX) === true;
+}
+
+export function resolveAntigravityLocalGatewayFromLaunch(input: {
+  readonly instanceId: ProviderInstanceId;
+  readonly resolved: CliproxyLocalModels.ResolvedLocalModelLaunch<"antigravity">;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+}): Effect.Effect<ResolvedAntigravityLocalGateway, ProviderSetupError> {
+  const gatewayUrl = buildAntigravityGatewayUrl(
+    input.resolved.hubOrigin,
+    input.resolved.launch.gatewayUrlPath,
+  );
+  const envGatewayUrl = readEnvCaseInsensitive(input.env, "AGY_LLM_GATEWAY_URL");
+  const envGatewayKey =
+    envGatewayUrl === undefined ||
+    cliproxyEndpointMatchesSource(envGatewayUrl, input.resolved.hubUrl)
+      ? readEnvCaseInsensitive(input.env, "AGY_LLM_GATEWAY_API_KEY")
+      : undefined;
+  const envAnthropicUrl = readEnvCaseInsensitive(input.env, "ANTHROPIC_BASE_URL");
+  const envAnthropicKey =
+    envAnthropicUrl !== undefined &&
+    cliproxyEndpointMatchesSource(envAnthropicUrl, input.resolved.hubUrl)
+      ? (readEnvCaseInsensitive(input.env, "ANTHROPIC_AUTH_TOKEN") ??
+        readEnvCaseInsensitive(input.env, "ANTHROPIC_API_KEY"))
+      : undefined;
+  const envOpenAiUrl = readEnvCaseInsensitive(input.env, "OPENAI_BASE_URL");
+  const envOpenAiKey =
+    envOpenAiUrl !== undefined && cliproxyEndpointMatchesSource(envOpenAiUrl, input.resolved.hubUrl)
+      ? readEnvCaseInsensitive(input.env, "OPENAI_API_KEY")
+      : undefined;
+  const apiKey =
+    input.resolved.launch.apiKey?.trim() ||
+    input.resolved.fallbackClientApiKey?.trim() ||
+    envGatewayKey ||
+    envAnthropicKey ||
+    envOpenAiKey;
+  if (!apiKey) {
+    return Effect.fail(
+      new ProviderSetupError({
+        instanceId: input.instanceId,
+        operation: "configure",
+        detail: `Local Antigravity model '${input.resolved.model.id}' requires a CLIProxyAPI gateway API key. Configure a management key on the CLIProxyAPI source or a matching-origin client API key.`,
+      }),
+    );
+  }
+  return Effect.succeed({
+    gatewayUrl,
+    apiKey,
+    modelId: input.resolved.launch.modelId,
+    ...(input.resolved.launch.disableIdleTimeout === undefined
+      ? {}
+      : { disableIdleTimeout: input.resolved.launch.disableIdleTimeout }),
+    ...(input.resolved.launch.queueWaitTimeoutMs === undefined
+      ? {}
+      : { queueWaitTimeoutMs: input.resolved.launch.queueWaitTimeoutMs }),
+  });
+}
 
 export interface AntigravityRelayAccountLookupInput {
   readonly threadId?: string | undefined;
@@ -189,18 +289,23 @@ export interface AntigravityAdapterOptions {
   readonly onSessionStarted?: (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd: string,
-    session?: { readonly resumed: boolean },
+    session?: { readonly resumed: boolean; readonly localGateway?: boolean },
   ) => Effect.Effect<void>;
   readonly onSessionEvent?: AcpAdapterFlavor["onSessionEvent"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapter>[0]["nativeLogging"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Provider instance environment merged before thread overrides for local gateway key fallback. */
+  readonly processEnvironment?: NodeJS.ProcessEnv | undefined;
+  readonly cliproxyLocalModels?: CliproxyLocalModels.CliproxyLocalModels["Service"] | undefined;
   /** Picks up a session the session keeper held through a server restart. */
   readonly keptTurn?: AcpAdapterFlavor["keptTurn"];
   readonly isDetaching?: AcpAdapterFlavor["isDetaching"];
   readonly releaseIdleKeptSession?: AcpAdapterFlavor["releaseIdleKeptSession"];
   readonly isReattaching?: (providerSessionId: ProviderSessionId) => boolean;
+  readonly isReattachingLocalGateway?: (providerSessionId: ProviderSessionId) => boolean;
+  readonly keptRuntimeModeKey?: AcpAdapterFlavor["keptRuntimeModeKey"];
   readonly resolveRelayAccount?: (
     input: AntigravityRelayAccountLookupInput,
   ) => Effect.Effect<string | undefined>;
@@ -241,22 +346,49 @@ interface AntigravityFlavorServices {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly cliproxyLocalModels?: CliproxyLocalModels.CliproxyLocalModels["Service"] | undefined;
 }
 
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
-  interface ActiveAntigravityRelayRuntime {
-    readonly relayInstance: string;
-    readonly pinStore: CliproxyAccountPinStoreShape;
-    readonly resolveAccount: () => Effect.Effect<string | undefined>;
-    acpSessionId: string | undefined;
-    ownerSessionId: string | undefined;
-    lastProbedAccount: string | undefined;
-    accountProbeDirty: boolean;
-  }
+  const cliproxyLocalModels = options.cliproxyLocalModels;
+  type ActiveAntigravityRelayRuntime =
+    | { readonly mode: "local_gateway" }
+    | {
+        readonly mode: "subscription";
+        readonly relayInstance: string;
+        readonly pinStore: CliproxyAccountPinStoreShape;
+        readonly resolveAccount: () => Effect.Effect<string | undefined>;
+        acpSessionId: string | undefined;
+        ownerSessionId: string | undefined;
+        lastProbedAccount: string | undefined;
+        accountProbeDirty: boolean;
+      };
   const relayRuntimes = new Map<ProviderSessionId, ActiveAntigravityRelayRuntime>();
+  const resolveTargetModelId = Effect.fnUntraced(function* (model: string | undefined) {
+    if (model === undefined) return undefined;
+    if (model === ANTIGRAVITY_DEFAULT_MODEL || model === "default") {
+      return yield* options.defaultModel;
+    }
+    return model;
+  });
+  const lookupLocalLaunch = Effect.fnUntraced(function* (model: string | undefined) {
+    if (cliproxyLocalModels === undefined) return undefined;
+    const resolvedModel = yield* resolveTargetModelId(model);
+    if (resolvedModel === undefined) return undefined;
+    return yield* cliproxyLocalModels.resolveLaunchSpec("antigravity", resolvedModel);
+  });
+  const resolveRuntimeModeKey = Effect.fnUntraced(function* (
+    selection: ModelSelection | undefined,
+  ): Effect.fn.Return<string> {
+    const localLaunch = yield* lookupLocalLaunch(selection?.model);
+    if (localLaunch === undefined) return ANTIGRAVITY_SUBSCRIPTION_MODE_KEY;
+    return antigravityLocalGatewayModeKey(
+      buildAntigravityGatewayUrl(localLaunch.hubOrigin, localLaunch.launch.gatewayUrlPath),
+    );
+  });
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -280,135 +412,181 @@ export function makeAntigravityAcpAdapterFlavor(
       const reattaching =
         input.session !== undefined &&
         options.isReattaching?.(input.session.providerSessionId) === true;
+      const reattachingLocalGateway =
+        input.session !== undefined &&
+        (options.isReattachingLocalGateway?.(input.session.providerSessionId) === true ||
+          isAntigravityLocalGatewayModeKey(
+            options.keptRuntimeModeKey?.(input.session.providerSessionId),
+          ));
       // A reattached agy process already finished its initial MCP startup before the restart.
       let profileMcpChecked = profileDirectory === undefined || reattaching;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
-      const requestedModel = input.initialModelSelection?.model;
-      const targetModel =
-        requestedModel === undefined
+      const targetModel = yield* resolveTargetModelId(input.initialModelSelection?.model);
+      const localLaunch =
+        targetModel === undefined || cliproxyLocalModels === undefined
           ? undefined
-          : requestedModel === ANTIGRAVITY_DEFAULT_MODEL || requestedModel === "default"
-            ? yield* options.defaultModel
-            : requestedModel;
-      const resumedRelayInstance =
-        input.resumeSessionId === undefined
+          : yield* cliproxyLocalModels.resolveLaunchSpec("antigravity", targetModel);
+      const mergedEnv =
+        options.processEnvironment === undefined
+          ? input.processEnvironment
+          : input.processEnvironment === undefined
+            ? options.processEnvironment
+            : { ...options.processEnvironment, ...input.processEnvironment };
+      const resolvedLocalGateway =
+        localLaunch === undefined
           ? undefined
-          : (sanitizeAntigravityRelayInstance(
-              input.resumeNativeMetadata?.cliproxyRelayInstanceId,
-            ) ?? deriveAntigravityRelayInstanceId(input.resumeSessionId));
-      const relayInstance = resumedRelayInstance ?? (yield* options.random.uuidV4());
-      const scopedThreadId = yield* AgentScopeThreadId;
-      const pinStore = yield* CliproxyAccountPinStore;
-      const persistedServingAccount =
-        input.resumeSessionId === undefined
-          ? undefined
-          : sanitizeAntigravityRelayPinAccount(
-              input.resumeNativeMetadata?.cliproxyServingAccountId,
-            );
-      let pinAccount =
-        input.resumeSessionId === undefined
-          ? scopedThreadId === undefined
+          : yield* resolveAntigravityLocalGatewayFromLaunch({
+              instanceId: options.instanceId,
+              resolved: localLaunch,
+              env: mergedEnv,
+            });
+      const isLocalGateway = resolvedLocalGateway !== undefined || reattachingLocalGateway;
+      const providerSessionId = input.session?.providerSessionId;
+      let runtimeState: ActiveAntigravityRelayRuntime;
+      let pinAccount: string | undefined;
+      let relayInstance: string | undefined;
+
+      if (isLocalGateway) {
+        runtimeState = { mode: "local_gateway" };
+        if (providerSessionId !== undefined) {
+          relayRuntimes.set(providerSessionId, runtimeState);
+          yield* Scope.addFinalizer(
+            scope,
+            Effect.sync(() => {
+              if (relayRuntimes.get(providerSessionId) === runtimeState) {
+                relayRuntimes.delete(providerSessionId);
+              }
+            }),
+          );
+        }
+      } else {
+        const resumedRelayInstance =
+          input.resumeSessionId === undefined
             ? undefined
-            : pinStore.getPinnedAccount(scopedThreadId)
-          : ((scopedThreadId === undefined
+            : (sanitizeAntigravityRelayInstance(
+                input.resumeNativeMetadata?.cliproxyRelayInstanceId,
+              ) ?? deriveAntigravityRelayInstanceId(input.resumeSessionId));
+        const resolvedRelayInstance = resumedRelayInstance ?? (yield* options.random.uuidV4());
+        relayInstance = resolvedRelayInstance;
+        const scopedThreadId = yield* AgentScopeThreadId;
+        const pinStore = yield* CliproxyAccountPinStore;
+        const persistedServingAccount =
+          input.resumeSessionId === undefined
+            ? undefined
+            : sanitizeAntigravityRelayPinAccount(
+                input.resumeNativeMetadata?.cliproxyServingAccountId,
+              );
+        pinAccount =
+          input.resumeSessionId === undefined
+            ? scopedThreadId === undefined
               ? undefined
-              : pinStore.getBoundAccount(scopedThreadId)) ??
-            persistedServingAccount ??
-            (scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId)));
-      if (
-        pinAccount === undefined &&
-        !reattaching &&
-        input.resumeSessionId !== undefined &&
-        options.resolveRelayAccount !== undefined
-      ) {
-        const discoveredAccount = sanitizeAntigravityRelayPinAccount(
-          yield* options
-            .resolveRelayAccount({
-              threadId: scopedThreadId,
-              relayInstance,
-              acpSessionId: input.resumeSessionId,
-              processEnvironment: input.processEnvironment,
-            })
-            .pipe(Effect.orElseSucceed(() => undefined)),
-        );
-        if (discoveredAccount !== undefined) {
-          pinAccount = discoveredAccount;
-          if (scopedThreadId !== undefined) {
-            pinStore.recordBoundAccount(scopedThreadId, discoveredAccount);
+              : pinStore.getPinnedAccount(scopedThreadId)
+            : ((scopedThreadId === undefined
+                ? undefined
+                : pinStore.getBoundAccount(scopedThreadId)) ??
+              persistedServingAccount ??
+              (scopedThreadId === undefined
+                ? undefined
+                : pinStore.getPinnedAccount(scopedThreadId)));
+        if (
+          pinAccount === undefined &&
+          !reattaching &&
+          input.resumeSessionId !== undefined &&
+          options.resolveRelayAccount !== undefined
+        ) {
+          const discoveredAccount = sanitizeAntigravityRelayPinAccount(
+            yield* options
+              .resolveRelayAccount({
+                threadId: scopedThreadId,
+                relayInstance: resolvedRelayInstance,
+                acpSessionId: input.resumeSessionId,
+                processEnvironment: input.processEnvironment,
+              })
+              .pipe(Effect.orElseSucceed(() => undefined)),
+          );
+          if (discoveredAccount !== undefined) {
+            pinAccount = discoveredAccount;
+            if (scopedThreadId !== undefined) {
+              pinStore.recordBoundAccount(scopedThreadId, discoveredAccount);
+            }
           }
         }
-      }
-      const readLogAccount = Effect.suspend(() =>
-        profileMcpLogFile === undefined
-          ? Effect.undefined
-          : options.fileSystem.readFileString(profileMcpLogFile).pipe(
-              Effect.map(extractAntigravityRelayAccountFromLog),
-              Effect.orElseSucceed(() => undefined),
-            ),
-      );
-      const resolveAccount = Effect.fn("AntigravityAdapter.resolveRelayAccount")(function* () {
-        const fromRelay =
-          options.resolveRelayAccount === undefined
-            ? undefined
-            : yield* options
-                .resolveRelayAccount({
-                  threadId: scopedThreadId,
-                  relayInstance,
-                  acpSessionId: runtimeState.acpSessionId,
-                  profileMcpLogFile,
-                  processEnvironment: input.processEnvironment,
-                })
-                .pipe(Effect.orElseSucceed(() => undefined));
-        const safeFromRelay = sanitizeAntigravityRelayPinAccount(fromRelay);
-        if (safeFromRelay !== undefined) return safeFromRelay;
-        return yield* readLogAccount;
-      });
-      const runtimeState: ActiveAntigravityRelayRuntime = {
-        relayInstance,
-        pinStore,
-        resolveAccount,
-        acpSessionId: input.resumeSessionId,
-        ownerSessionId: input.resumeSessionId,
-        lastProbedAccount: undefined,
-        accountProbeDirty: true,
-      };
-      const providerSessionId = input.session?.providerSessionId;
-      if (providerSessionId !== undefined) {
-        relayRuntimes.set(providerSessionId, runtimeState);
-        yield* Scope.addFinalizer(
-          scope,
-          Effect.sync(() => {
-            if (relayRuntimes.get(providerSessionId) === runtimeState) {
-              relayRuntimes.delete(providerSessionId);
-            }
-          }),
+        const readLogAccount = Effect.suspend(() =>
+          profileMcpLogFile === undefined
+            ? Effect.undefined
+            : options.fileSystem.readFileString(profileMcpLogFile).pipe(
+                Effect.map(extractAntigravityRelayAccountFromLog),
+                Effect.orElseSucceed(() => undefined),
+              ),
         );
-      }
-      if (scopedThreadId !== undefined) {
-        const resolver = Effect.gen(function* () {
-          if (!runtimeState.accountProbeDirty && runtimeState.lastProbedAccount !== undefined) {
-            return runtimeState.lastProbedAccount;
-          }
-          const resolved = yield* runtimeState.resolveAccount();
-          if (resolved !== undefined) {
-            runtimeState.lastProbedAccount = resolved;
-            runtimeState.accountProbeDirty = false;
-          }
-          return resolved;
-        });
-        pinStore.registerAccountResolver(scopedThreadId, resolver);
-        yield* Scope.addFinalizer(
-          scope,
-          Effect.gen(function* () {
-            if (pinStore.getBoundAccount(scopedThreadId) === undefined) {
-              const fromLog = yield* readLogAccount;
-              if (fromLog !== undefined) {
-                pinStore.recordBoundAccount(scopedThreadId, fromLog);
+        const subscriptionState: Extract<ActiveAntigravityRelayRuntime, { mode: "subscription" }> =
+          {
+            mode: "subscription",
+            relayInstance: resolvedRelayInstance,
+            pinStore,
+            resolveAccount: Effect.fn("AntigravityAdapter.resolveRelayAccount")(function* () {
+              const fromRelay =
+                options.resolveRelayAccount === undefined
+                  ? undefined
+                  : yield* options
+                      .resolveRelayAccount({
+                        threadId: scopedThreadId,
+                        relayInstance: resolvedRelayInstance,
+                        acpSessionId: subscriptionState.acpSessionId,
+                        profileMcpLogFile,
+                        processEnvironment: input.processEnvironment,
+                      })
+                      .pipe(Effect.orElseSucceed(() => undefined));
+              const safeFromRelay = sanitizeAntigravityRelayPinAccount(fromRelay);
+              if (safeFromRelay !== undefined) return safeFromRelay;
+              return yield* readLogAccount;
+            }),
+            acpSessionId: input.resumeSessionId,
+            ownerSessionId: input.resumeSessionId,
+            lastProbedAccount: undefined,
+            accountProbeDirty: true,
+          };
+        runtimeState = subscriptionState;
+        if (providerSessionId !== undefined) {
+          relayRuntimes.set(providerSessionId, runtimeState);
+          yield* Scope.addFinalizer(
+            scope,
+            Effect.sync(() => {
+              if (relayRuntimes.get(providerSessionId) === runtimeState) {
+                relayRuntimes.delete(providerSessionId);
               }
+            }),
+          );
+        }
+        if (scopedThreadId !== undefined) {
+          const resolver = Effect.gen(function* () {
+            if (
+              !subscriptionState.accountProbeDirty &&
+              subscriptionState.lastProbedAccount !== undefined
+            ) {
+              return subscriptionState.lastProbedAccount;
             }
-            pinStore.unregisterAccountResolver(scopedThreadId, resolver);
-          }),
-        );
+            const resolved = yield* subscriptionState.resolveAccount();
+            if (resolved !== undefined) {
+              subscriptionState.lastProbedAccount = resolved;
+              subscriptionState.accountProbeDirty = false;
+            }
+            return resolved;
+          });
+          pinStore.registerAccountResolver(scopedThreadId, resolver);
+          yield* Scope.addFinalizer(
+            scope,
+            Effect.gen(function* () {
+              if (pinStore.getBoundAccount(scopedThreadId) === undefined) {
+                const fromLog = yield* readLogAccount;
+                if (fromLog !== undefined) {
+                  pinStore.recordBoundAccount(scopedThreadId, fromLog);
+                }
+              }
+              pinStore.unregisterAccountResolver(scopedThreadId, resolver);
+            }),
+          );
+        }
       }
       const runtime = yield* options
         .withProcess(
@@ -418,8 +596,22 @@ export function makeAntigravityAcpAdapterFlavor(
             ...(newLogFile === undefined ? {} : { profileMcpLogFile: newLogFile }),
             ...(newCsrfToken === undefined ? {} : { profileMcpCsrfToken: newCsrfToken }),
             ...(targetModel === undefined ? {} : { targetModel }),
-            ...(pinAccount === undefined ? {} : { pinAccount }),
-            relayInstance,
+            ...(isLocalGateway
+              ? {
+                  isLocalGateway: true,
+                  ...(resolvedLocalGateway === undefined
+                    ? {}
+                    : {
+                        localGateway: {
+                          gatewayUrl: resolvedLocalGateway.gatewayUrl,
+                          apiKey: resolvedLocalGateway.apiKey,
+                        },
+                      }),
+                }
+              : {
+                  ...(pinAccount === undefined ? {} : { pinAccount }),
+                  ...(relayInstance === undefined ? {} : { relayInstance }),
+                }),
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
             eagerMcpServers: ["t3-code"],
@@ -483,7 +675,9 @@ export function makeAntigravityAcpAdapterFlavor(
           promptOptions?: Parameters<typeof runtime.prompt>[1],
         ) {
           if (startupDone || profileDirectory === undefined || profileMcpLogFile === undefined) {
-            runtimeState.accountProbeDirty = true;
+            if (runtimeState.mode === "subscription") {
+              runtimeState.accountProbeDirty = true;
+            }
             reads.reset();
             return yield* prompt(payload, promptOptions);
           }
@@ -518,7 +712,9 @@ export function makeAntigravityAcpAdapterFlavor(
                 }
                 profileMcpChecked = true;
               }
-              runtimeState.accountProbeDirty = true;
+              if (runtimeState.mode === "subscription") {
+                runtimeState.accountProbeDirty = true;
+              }
               reads.reset();
               const first = startupDone ? undefined : yield* Deferred.make<void>();
               startupActivity = first;
@@ -593,9 +789,11 @@ export function makeAntigravityAcpAdapterFlavor(
           },
           Effect.tap((started) =>
             Effect.sync(() => {
-              runtimeState.acpSessionId = started.sessionId;
-              if (runtimeState.ownerSessionId === undefined) {
-                runtimeState.ownerSessionId = started.sessionId;
+              if (runtimeState.mode === "subscription") {
+                runtimeState.acpSessionId = started.sessionId;
+                if (runtimeState.ownerSessionId === undefined) {
+                  runtimeState.ownerSessionId = started.sessionId;
+                }
               }
             }).pipe(
               Effect.andThen(
@@ -603,6 +801,7 @@ export function makeAntigravityAcpAdapterFlavor(
                   resumed:
                     input.resumeSessionId !== undefined &&
                     started.sessionId === input.resumeSessionId,
+                  ...(isLocalGateway ? { localGateway: true } : {}),
                 }) ?? Effect.void,
               ),
             ),
@@ -661,21 +860,25 @@ export function makeAntigravityAcpAdapterFlavor(
         sourceNativeMetadata,
       }) {
         const runtimeState = relayRuntimes.get(providerSessionId);
-        if (runtimeState !== undefined) {
-          runtimeState.acpSessionId = sessionId;
+        if (runtimeState?.mode === "local_gateway") {
+          return undefined;
         }
-        const pinStore = runtimeState?.pinStore ?? (yield* CliproxyAccountPinStore);
+        const subscriptionState = runtimeState?.mode === "subscription" ? runtimeState : undefined;
+        if (subscriptionState !== undefined) {
+          subscriptionState.acpSessionId = sessionId;
+        }
+        const pinStore = subscriptionState?.pinStore ?? (yield* CliproxyAccountPinStore);
         if (
           afterTurn === true &&
-          runtimeState !== undefined &&
-          (runtimeState.accountProbeDirty || runtimeState.lastProbedAccount === undefined)
+          subscriptionState !== undefined &&
+          (subscriptionState.accountProbeDirty || subscriptionState.lastProbedAccount === undefined)
         ) {
-          const probed = yield* runtimeState
+          const probed = yield* subscriptionState
             .resolveAccount()
             .pipe(Effect.orElseSucceed(() => undefined));
           if (probed !== undefined) {
-            runtimeState.lastProbedAccount = probed;
-            runtimeState.accountProbeDirty = false;
+            subscriptionState.lastProbedAccount = probed;
+            subscriptionState.accountProbeDirty = false;
             if (threadId !== null) {
               pinStore.recordBoundAccount(threadId, probed);
             }
@@ -687,26 +890,26 @@ export function makeAntigravityAcpAdapterFlavor(
         let cliproxyRelayInstanceId: string | undefined;
         if (sourceSessionId !== undefined) {
           const runtimeRelay =
-            runtimeState !== undefined &&
-            runtimeState.ownerSessionId !== sourceSessionId &&
-            runtimeState.relayInstance !== sourceRelayInstanceId
-              ? runtimeState.relayInstance
+            subscriptionState !== undefined &&
+            subscriptionState.ownerSessionId !== sourceSessionId &&
+            subscriptionState.relayInstance !== sourceRelayInstanceId
+              ? subscriptionState.relayInstance
               : undefined;
-          if (runtimeRelay !== undefined && runtimeState !== undefined) {
-            runtimeState.ownerSessionId = sessionId;
+          if (runtimeRelay !== undefined && subscriptionState !== undefined) {
+            subscriptionState.ownerSessionId = sessionId;
           }
           cliproxyRelayInstanceId = runtimeRelay ?? deriveAntigravityRelayInstanceId(sessionId);
         } else {
-          if (runtimeState !== undefined && runtimeState.ownerSessionId === undefined) {
-            runtimeState.ownerSessionId = sessionId;
+          if (subscriptionState !== undefined && subscriptionState.ownerSessionId === undefined) {
+            subscriptionState.ownerSessionId = sessionId;
           }
           cliproxyRelayInstanceId =
-            runtimeState?.relayInstance ??
+            subscriptionState?.relayInstance ??
             sanitizeAntigravityRelayInstance(current?.cliproxyRelayInstanceId) ??
             deriveAntigravityRelayInstanceId(sessionId);
         }
         const cliproxyServingAccountId =
-          runtimeState?.lastProbedAccount ??
+          subscriptionState?.lastProbedAccount ??
           (threadId === null ? undefined : pinStore.getBoundAccount(threadId)) ??
           sanitizeAntigravityRelayPinAccount(current?.cliproxyServingAccountId) ??
           (threadId === null ? undefined : pinStore.getPinnedAccount(threadId)) ??
@@ -733,6 +936,9 @@ export function makeAntigravityAcpAdapterFlavor(
     ...(options.keptTurn === undefined ? {} : { keptTurn: options.keptTurn }),
     ...(options.isDetaching === undefined ? {} : { isDetaching: options.isDetaching }),
     ...(options.isReattaching === undefined ? {} : { isReattaching: options.isReattaching }),
+    ...(options.keptRuntimeModeKey === undefined
+      ? {}
+      : { keptRuntimeModeKey: options.keptRuntimeModeKey }),
     ...(options.releaseIdleKeptSession === undefined
       ? {}
       : { releaseIdleKeptSession: options.releaseIdleKeptSession }),
@@ -750,6 +956,50 @@ export function makeAntigravityAcpAdapterFlavor(
     // Loading history replays tool calls; resume avoids replay.
     preferResumeSession: true,
     idleTimeoutMs: ANTIGRAVITY_IDLE_TIMEOUT_MS,
+    runtimeSessionModeKey: resolveRuntimeModeKey,
+    planSelectionTransition: Effect.fn("AntigravityAdapter.planSelectionTransition")(
+      function* (transition) {
+        const [currentMode, targetMode] = yield* Effect.all([
+          resolveRuntimeModeKey(transition.current),
+          resolveRuntimeModeKey(transition.target),
+        ]);
+        if (currentMode !== targetMode) {
+          return { type: "create_with_handoff" } as const;
+        }
+        return acpSelectionTransition(transition);
+      },
+    ),
+    resolveIdleTimeoutMs: Effect.fn("AntigravityAdapter.resolveIdleTimeoutMs")(
+      function* (selection) {
+        const localLaunch = yield* lookupLocalLaunch(selection?.model);
+        if (
+          localLaunch !== undefined &&
+          (localLaunch.launch.disableIdleTimeout === true ||
+            localLaunch.launch.queueWaitTimeoutMs !== undefined)
+        ) {
+          return Math.max(
+            ANTIGRAVITY_IDLE_TIMEOUT_MS,
+            localLaunch.launch.queueWaitTimeoutMs ??
+              ANTIGRAVITY_DEFAULT_LOCAL_QUEUE_WAIT_TIMEOUT_MS,
+          );
+        }
+        return ANTIGRAVITY_IDLE_TIMEOUT_MS;
+      },
+    ),
+    resolvePromptInactivityTimeoutMs: Effect.fn(
+      "AntigravityAdapter.resolvePromptInactivityTimeoutMs",
+    )(function* (selection) {
+      const localLaunch = yield* lookupLocalLaunch(selection?.model);
+      if (localLaunch === undefined) return undefined;
+      if (localLaunch.launch.disableIdleTimeout === true) return null;
+      if (localLaunch.launch.queueWaitTimeoutMs !== undefined) {
+        return Math.max(
+          ANTIGRAVITY_PROMPT_INACTIVITY_TIMEOUT_MS,
+          localLaunch.launch.queueWaitTimeoutMs,
+        );
+      }
+      return undefined;
+    }),
     // agy auto-resumes interrupted sessions during startup before session/resume attaches T3 MCP;
     // cancelling before the restart continuation keeps MCP tools bound to the resumed turn.
     cancelResumedSessionBeforeRestartContinuation: true,
@@ -776,17 +1026,34 @@ export function makeAntigravityAcpAdapterFlavor(
     // `agy acp` reads a prompt sent mid-turn as a steer; cancel-and-restart killed its subagents.
     steersWithPrompt: antigravitySteersWithPrompt,
     promptSteerBoundary: createAntigravityPromptSteerBoundary,
-    ...(options.onSessionEvent === undefined ? {} : { onSessionEvent: options.onSessionEvent }),
+    ...(options.onSessionEvent === undefined
+      ? {}
+      : {
+          onSessionEvent: (event, cwd, context) => {
+            const isLocalSession =
+              isAntigravityLocalGatewayModeKey(context?.runtimeModeKey) ||
+              (context?.providerSessionId !== undefined &&
+                relayRuntimes.get(context.providerSessionId)?.mode === "local_gateway");
+            if (isLocalSession && event._tag === "ConfigOptionsUpdated") {
+              return Effect.void;
+            }
+            return options.onSessionEvent!(event, cwd, context);
+          },
+        }),
     applyModelSelection: Effect.fn("AntigravityAdapter.applyModelSelection")(function* ({
       runtime,
       modelSelection,
     }) {
       const defaultModel = yield* options.defaultModel;
+      const requestedModel =
+        modelSelection.model === ANTIGRAVITY_DEFAULT_MODEL ? undefined : modelSelection.model;
+      const localLaunch =
+        requestedModel === undefined ? undefined : yield* lookupLocalLaunch(requestedModel);
       const appliedModel = yield* applyAntigravityAcpModelSelection({
         runtime,
-        model:
-          modelSelection.model === ANTIGRAVITY_DEFAULT_MODEL ? undefined : modelSelection.model,
+        model: localLaunch?.launch.modelId ?? requestedModel,
         defaultModel,
+        ...(localLaunch === undefined ? {} : { localGateway: true }),
         mapError: (cause) => cause,
       });
       yield* applyAntigravityThinkingLevel({
@@ -912,6 +1179,9 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
+    cliproxyLocalModels:
+      options.cliproxyLocalModels ??
+      Option.getOrUndefined(yield* Effect.serviceOption(CliproxyLocalModels.CliproxyLocalModels)),
   };
   return yield* makeAcpAdapter({
     instanceId: options.instanceId,

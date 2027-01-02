@@ -4,6 +4,7 @@ import {
   type GuestShareId,
   type ProjectId,
   type GuestMessageId,
+  type IsoDateTime,
   NodeId,
   type ProviderSessionId,
   type ProviderThreadId,
@@ -59,6 +60,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2UsageLimitSource,
   isListedThreadLineage,
   sameThreadGroup,
   ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
@@ -350,10 +352,12 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import { isEnabledCliproxySource } from "../usage/cliproxyApi.ts";
 import {
   explicitLimitResume,
   limitRecoveryCommand,
   MAX_OVERDUE_ARM_MS,
+  recoveryMatchesLatestRun,
 } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -751,6 +755,14 @@ export interface OrchestratorV2Shape {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly limitRecovery: OrchestrationV2LimitRecoveryUpdate;
+  }) => Effect.Effect<void, OrchestratorV2Error>;
+  readonly updateLimitRecoveryEta: (input: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly resetAt: IsoDateTime | null;
+    readonly source: OrchestrationV2UsageLimitSource;
+    readonly budgetBucket?: string | null | undefined;
   }) => Effect.Effect<void, OrchestratorV2Error>;
   /** Recheck explicit unsettle and new PR watches under the thread lock before settling or archiving. */
   readonly closeThreadIfUnchanged: (input: {
@@ -6981,9 +6993,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         { turnItemTypes: ["error"] },
       );
       const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
+      const failure = latestRootProviderFailure(run, projection.turnItems);
       const resetAt = usageLimitRecoveryResetAt(run, projection.runs, projection.turnItems);
-      const resetMs = Date.parse(command.limitRecovery.resetAt);
-      if (command.limitRecovery.snooze === true && resetMs <= DateTime.toEpochMillis(now)) {
+      const resetMs =
+        command.limitRecovery.resetAt === null
+          ? Number.POSITIVE_INFINITY
+          : Date.parse(command.limitRecovery.resetAt);
+      if (
+        command.limitRecovery.snooze === true &&
+        (command.limitRecovery.resetAt === null || resetMs <= DateTime.toEpochMillis(now))
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -6997,11 +7016,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "The thread is settled. Un-settle it to resume at the reset.",
         });
       }
+      const isCliproxyUpdate = command.limitRecovery.source === "cliproxy";
+      const expectedResetAt = failure?.proxyRecoveryId ? (failure.resetAt ?? null) : resetAt;
       if (
-        !Number.isFinite(resetMs) ||
+        (command.limitRecovery.resetAt !== null && !Number.isFinite(resetMs)) ||
+        (command.limitRecovery.resetAt === null &&
+          !command.limitRecovery.proxyRecoveryId &&
+          !isCliproxyUpdate) ||
         thread.archivedAt !== null ||
         run?.id !== command.limitRecovery.runId ||
-        resetAt !== command.limitRecovery.resetAt ||
+        failure?.class !== "usage_limit" ||
+        (!isCliproxyUpdate && expectedResetAt !== command.limitRecovery.resetAt) ||
+        failure.proxyRecoveryId !== command.limitRecovery.proxyRecoveryId ||
+        (!failure.proxyRecoveryId &&
+          !isCliproxyUpdate &&
+          resetMs <= DateTime.toEpochMillis(run.completedAt ?? run.requestedAt)) ||
         projection.runtimeRequests.some((request) => request.status === "pending")
       ) {
         return yield* new OrchestratorDispatchError({
@@ -7016,11 +7045,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } else if (previous?.autoResume === true) {
         // A refused retry keeps the choice; a limit with a later reset is a new one.
         const carries =
-          (previous.runId === run.id && previous.resetAt === resetAt) ||
+          (previous.runId === run.id &&
+            (previous.resetAt === expectedResetAt ||
+              previous.source === "cliproxy" ||
+              isCliproxyUpdate)) ||
           (previous.runId === run.usageLimitContinuationOfRunId &&
             // An early try refused ahead of its reset still waits for the same one.
-            (isRefusedContinuationRetry(run, resetAt) ||
-              Math.abs(resetMs - Date.parse(previous.resetAt)) < SAME_RESET_MS));
+            ((resetAt !== null && isRefusedContinuationRetry(run, resetAt)) ||
+              (previous.resetAt !== null &&
+                Number.isFinite(resetMs) &&
+                Math.abs(resetMs - Date.parse(previous.resetAt)) < SAME_RESET_MS)));
         explicitResume = carries && explicitLimitResume(previous, projection.runs);
       }
       if (thread.lineage.workflowStep && command.automaticLimitRecovery && !explicitResume) {
@@ -7135,7 +7169,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             recovery?.autoResume === true &&
             DateTime.toEpochMillis(now) -
               Math.max(
-                Date.parse(recovery.resetAt),
+                recovery.resetAt !== null
+                  ? Date.parse(recovery.resetAt)
+                  : DateTime.toEpochMillis(thread.updatedAt),
                 thread.snoozedUntil == null ? 0 : DateTime.toEpochMillis(thread.snoozedUntil),
               ) >
               MAX_OVERDUE_ARM_MS;
@@ -7317,7 +7353,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         case "thread.metadata.update": {
           const previousRecovery =
             thread.limitRecovery?.runId === command.limitRecovery?.runId &&
-            thread.limitRecovery?.resetAt === command.limitRecovery?.resetAt
+            thread.limitRecovery?.proxyRecoveryId === command.limitRecovery?.proxyRecoveryId &&
+            (command.limitRecovery?.source === "cliproxy" ||
+              thread.limitRecovery?.resetAt === command.limitRecovery?.resetAt)
               ? thread.limitRecovery
               : null;
           const limitRecovery =
@@ -7327,6 +7365,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? null
                 : {
                     ...command.limitRecovery,
+                    ...(command.limitRecovery.source === undefined &&
+                    previousRecovery?.source !== undefined
+                      ? { source: previousRecovery.source }
+                      : {}),
+                    ...(command.limitRecovery.budgetBucket === undefined &&
+                    previousRecovery?.budgetBucket !== undefined
+                      ? { budgetBucket: previousRecovery.budgetBucket }
+                      : {}),
                     autoResume:
                       !workflowRetries &&
                       (command.limitRecovery.autoResume ??
@@ -7342,9 +7388,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.limitRecovery === undefined ? {} : { limitRecovery }),
             ...(command.limitRecovery !== undefined &&
             limitRecovery?.snooze === true &&
-            Date.parse(limitRecovery.resetAt) > DateTime.toEpochMillis(now)
+            Date.parse(limitRecovery.resetAt ?? "") > DateTime.toEpochMillis(now)
               ? {
-                  snoozedUntil: DateTime.makeUnsafe(limitRecovery.resetAt),
+                  snoozedUntil: DateTime.makeUnsafe(limitRecovery.resetAt!),
                   // Recovery updates acknowledge the same stopped run; their timestamps must not trigger fresh failure wakes.
                   snoozedAt: now,
                 }
@@ -7352,7 +7398,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   thread.limitRecovery?.snooze &&
                   thread.snoozedUntil != null &&
                   DateTime.toEpochMillis(thread.snoozedUntil) ===
-                    Date.parse(thread.limitRecovery.resetAt)
+                    Date.parse(thread.limitRecovery.resetAt ?? "")
                 ? { snoozedUntil: null, snoozedAt: null, lastSnoozeWakeAt: now }
                 : {}),
             ...(command.branch === undefined ? {} : { branch: command.branch }),
@@ -9974,24 +10020,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (command.usageLimitContinuationOfRunId !== undefined) {
       const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
+      const failure = latestRootProviderFailure(run, projection.turnItems);
       const recovery = projection.thread.limitRecovery;
       const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const expectedResetAt = failure?.proxyRecoveryId
+        ? (failure.resetAt ?? null)
+        : usageLimitRecoveryResetAt(run, projection.runs, projection.turnItems);
+      const isCliproxyRecovery = recovery?.source === "cliproxy";
+      const proxyCleared =
+        command.proxyRouteAvailable === true ||
+        (command.proxyRecoveryAvailableId !== undefined &&
+          command.proxyRecoveryAvailableId === recovery?.proxyRecoveryId);
+      const snoozedUntilMs =
+        projection.thread.snoozedUntil != null
+          ? DateTime.toEpochMillis(projection.thread.snoozedUntil)
+          : null;
+      const recoveryOwnsSnooze =
+        recovery?.snooze === true &&
+        snoozedUntilMs !== null &&
+        recovery.resetAt !== null &&
+        snoozedUntilMs === Date.parse(recovery.resetAt);
+      const blockedBySnooze =
+        snoozedUntilMs !== null && snoozedUntilMs > nowMs && !recoveryOwnsSnooze;
       if (
         run?.id !== command.usageLimitContinuationOfRunId ||
         threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
         !recovery?.autoResume ||
         recovery.requestId !== command.usageLimitRecoveryRequestId ||
         recovery.runId !== run.id ||
-        recovery.resetAt !==
-          usageLimitRecoveryResetAt(run, projection.runs, projection.turnItems) ||
+        (!isCliproxyRecovery && recovery.resetAt !== expectedResetAt) ||
+        recovery.proxyRecoveryId !== failure?.proxyRecoveryId ||
+        (command.proxyRecoveryAvailableId !== undefined &&
+          command.proxyRecoveryAvailableId !== recovery.proxyRecoveryId) ||
+        (!proxyCleared &&
+          (recovery.resetAt === null ||
+            Date.parse(recovery.resetAt) <=
+              DateTime.toEpochMillis(run.completedAt ?? run.requestedAt))) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         projection.thread.settledOverride === "settled" ||
         projection.thread.providerInstanceId !== run.providerInstanceId ||
         projection.runtimeRequests.some((request) => request.status === "pending") ||
-        (!recovery.snooze &&
-          projection.thread.snoozedUntil != null &&
-          DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
+        blockedBySnooze
       ) {
         yield* emit(
           events,
@@ -10008,9 +10079,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (projection.thread.archivedAt !== null ||
               projection.thread.providerInstanceId !== run?.providerInstanceId ||
               projection.runtimeRequests.some((request) => request.status === "pending") ||
-              (projection.thread.snoozedUntil != null &&
-                DateTime.toEpochMillis(projection.thread.snoozedUntil) >
-                  DateTime.toEpochMillis(now)))
+              blockedBySnooze)
               ? { limitRecovery: { ...recovery, requestId: command.commandId } }
               : {}),
           },
@@ -18593,16 +18662,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .pipe(mapDispatchError(input.command));
       const failure = latestRootProviderFailure(latest, turnItems);
       const resetAt =
-        usageLimitRecoveryResetAt(latest, runs, turnItems) ??
-        (failure?.class === "usage_limit" ? failure.resetAt : null);
+        failure?.proxyRecoveryId !== undefined
+          ? (failure.resetAt ?? null)
+          : (usageLimitRecoveryResetAt(latest, runs, turnItems) ??
+            (failure?.class === "usage_limit" ? (failure.resetAt ?? null) : null));
       if (
-        resetAt != null &&
-        Number.isFinite(Date.parse(resetAt)) &&
-        (recovery?.runId !== latest.id || recovery.resetAt !== resetAt)
+        failure?.class === "usage_limit" &&
+        !(recovery?.runId === latest.id && recovery.source === "cliproxy") &&
+        (failure.proxyRecoveryId !== undefined ||
+          (resetAt != null && Number.isFinite(Date.parse(resetAt))) ||
+          resetAt === null) &&
+        (recovery?.runId !== latest.id ||
+          recovery.resetAt !== resetAt ||
+          recovery.proxyRecoveryId !== failure.proxyRecoveryId)
       ) {
         recovery = {
           runId: latest.id,
           resetAt,
+          ...(failure.proxyRecoveryId ? { proxyRecoveryId: failure.proxyRecoveryId } : {}),
+          ...(resetAt === null && !failure.proxyRecoveryId ? { source: "cliproxy" as const } : {}),
           autoResume: false,
           snooze: false,
         };
@@ -21340,6 +21418,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       autoResume: settings.autoResumeLimitedThreads,
       snooze: settings.snoozeLimitedThreads,
       includePendingResumes: true,
+      proxySourcesConfigured: Object.values(settings.usageLimitSources).some(
+        isEnabledCliproxySource,
+      ),
     });
     if (candidate === undefined) return false;
     const { limitRecovery, lineage } = candidate;
@@ -21350,12 +21431,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       limitRecovery.explicitResume === undefined
     )
       return false;
-    if (
-      limitRecovery?.autoResume &&
-      limitRecovery.runId === candidate.latestRunId &&
-      limitRecovery.resetAt === candidate.usageLimitResetAt
-    )
-      return true;
+    if (limitRecovery?.autoResume && recoveryMatchesLatestRun(candidate)) return true;
     const arm = limitRecoveryCommand(
       candidate,
       settings.autoResumeLimitedThreads,
@@ -22801,6 +22877,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           limitRecovery: {
             runId: recovery.runId,
             resetAt: recovery.resetAt,
+            ...(recovery.proxyRecoveryId ? { proxyRecoveryId: recovery.proxyRecoveryId } : {}),
+            ...(recovery.source ? { source: recovery.source } : {}),
+            ...(recovery.budgetBucket !== undefined ? { budgetBucket: recovery.budgetBucket } : {}),
             autoResume: true,
             snooze: false,
           },
@@ -24603,7 +24682,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (
             !legacyWorkflowArm &&
             thread.limitRecovery?.runId === input.limitRecovery.runId &&
-            thread.limitRecovery.resetAt === input.limitRecovery.resetAt
+            thread.limitRecovery.proxyRecoveryId === input.limitRecovery.proxyRecoveryId &&
+            (thread.limitRecovery.resetAt === input.limitRecovery.resetAt ||
+              thread.limitRecovery.source === "cliproxy")
           )
             return;
           const armCommand = { type: "thread.metadata.update", ...input } as const;
@@ -24612,7 +24693,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // An automatic arm never replaces a snooze the user chose after the run ended, nor
           // shortens an older one. The failure already woke the thread from an older one.
           let keepsSnooze =
-            snoozedUntilMs !== null && snoozedUntilMs > Date.parse(input.limitRecovery.resetAt);
+            snoozedUntilMs !== null &&
+            input.limitRecovery.resetAt !== null &&
+            snoozedUntilMs > Date.parse(input.limitRecovery.resetAt);
           if (
             !keepsSnooze &&
             snoozedUntilMs !== null &&
@@ -24656,6 +24739,77 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 }
               : command,
           );
+        }),
+      );
+    }),
+    updateLimitRecoveryEta: Effect.fn("OrchestratorV2.updateLimitRecoveryEta")(function (input) {
+      return threadDispatch.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const thread = yield* projectionStore
+            .getThread(input.threadId)
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+              ),
+            );
+          const existing = thread.limitRecovery;
+          if (existing?.runId !== input.runId || !existing.autoResume) return;
+          if (
+            existing.resetAt === input.resetAt &&
+            existing.source === input.source &&
+            (input.budgetBucket === undefined ||
+              (existing.budgetBucket ?? null) === input.budgetBucket)
+          ) {
+            return;
+          }
+          const now = yield* DateTime.now;
+          const nowMs = DateTime.toEpochMillis(now);
+          const keepsManualSnooze =
+            thread.snoozedUntil != null &&
+            input.resetAt !== null &&
+            DateTime.toEpochMillis(thread.snoozedUntil) > Date.parse(input.resetAt) &&
+            !(
+              existing.snooze === true &&
+              existing.resetAt !== null &&
+              DateTime.toEpochMillis(thread.snoozedUntil) === Date.parse(existing.resetAt)
+            );
+          const snooze =
+            !keepsManualSnooze &&
+            existing.snooze === true &&
+            input.resetAt !== null &&
+            Date.parse(input.resetAt) > nowMs;
+          let command = {
+            type: "thread.metadata.update",
+            commandId: input.commandId,
+            threadId: input.threadId,
+            automaticLimitRecovery: true,
+            limitRecovery: {
+              runId: input.runId,
+              resetAt: input.resetAt,
+              source: input.source,
+              ...(existing.proxyRecoveryId ? { proxyRecoveryId: existing.proxyRecoveryId } : {}),
+              ...(input.budgetBucket !== undefined
+                ? { budgetBucket: input.budgetBucket }
+                : existing.budgetBucket !== undefined
+                  ? { budgetBucket: existing.budgetBucket }
+                  : {}),
+              autoResume: true,
+              snooze,
+            },
+          } as const;
+          const receipt = yield* commandReceipts
+            .getByCommandId(command.commandId)
+            .pipe(mapDispatchError(command));
+          if (Option.isSome(receipt)) {
+            command = {
+              ...command,
+              commandId: yield* idAllocator.allocate
+                .command({ fixtureName: "usage-limit-recovery", commandName: "eta-update" })
+                .pipe(mapDispatchError(command)),
+            };
+          }
+          yield* dispatchWithReceiptEffect(command);
         }),
       );
     }),

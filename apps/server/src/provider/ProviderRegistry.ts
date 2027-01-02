@@ -41,6 +41,11 @@ import * as ModelManifest from "./ModelManifest.ts";
 import { applyProviderCompatibility } from "./providerCompatibility.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as CliproxyLocalModels from "../usage/CliproxyLocalModels.ts";
+import {
+  mergeLocalModelsIntoProviderModels,
+  type CliproxyLocalModelHarness,
+} from "../usage/cliproxyApi.ts";
 import { refreshPathFromLoginShell, refreshWindowsPath } from "../os-jank.ts";
 import * as ProviderInstallationGate from "./ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
@@ -350,6 +355,7 @@ const mergeProviderModels = (
   const retainablePreviousModels = previousModels.filter(
     (model) =>
       !model.isCustom &&
+      model.localModel === undefined &&
       !updateRequiredSlugs.has(model.slug) &&
       !unavailableSubProviders.has(model.subProvider ?? ""),
   );
@@ -583,6 +589,75 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const cliproxyLocalModels = Option.getOrUndefined(
+      yield* Effect.serviceOption(CliproxyLocalModels.CliproxyLocalModels),
+    );
+
+    const localModelTargetForProvider = (
+      provider: ServerProvider,
+    ):
+      | { readonly harness: CliproxyLocalModelHarness; readonly endpointUrl?: string }
+      | undefined => {
+      if (!provider.enabled) return undefined;
+      if (provider.driver === ProviderDriverKind.make("antigravity")) {
+        return provider.installed ? { harness: "antigravity" } : undefined;
+      }
+      if (provider.driver === ProviderDriverKind.make("claudeAgent")) {
+        return provider.auth.endpoint === undefined
+          ? undefined
+          : { harness: "claude-code", endpointUrl: provider.auth.endpoint };
+      }
+      if (provider.driver === ProviderDriverKind.make("codex")) {
+        return provider.auth.endpoint === undefined
+          ? undefined
+          : { harness: "codex", endpointUrl: provider.auth.endpoint };
+      }
+      return undefined;
+    };
+
+    const plainValuesEqual = (left: unknown, right: unknown): boolean => {
+      if (Object.is(left, right)) return true;
+      if (
+        typeof left !== "object" ||
+        typeof right !== "object" ||
+        left === null ||
+        right === null
+      ) {
+        return false;
+      }
+      if (Array.isArray(left) || Array.isArray(right)) {
+        if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
+          return false;
+        }
+        return left.every((item, index) => plainValuesEqual(item, right[index]));
+      }
+      const leftObj = left as Record<string, unknown>;
+      const rightObj = right as Record<string, unknown>;
+      const leftKeys = Object.keys(leftObj);
+      const rightKeys = Object.keys(rightObj);
+      if (leftKeys.length !== rightKeys.length) return false;
+      return leftKeys.every(
+        (key) => Object.hasOwn(rightObj, key) && plainValuesEqual(leftObj[key], rightObj[key]),
+      );
+    };
+
+    const overlayLocalModels = Effect.fnUntraced(function* (provider: ServerProvider) {
+      if (cliproxyLocalModels === undefined) return provider;
+      const target = localModelTargetForProvider(provider);
+      if (target === undefined) return provider;
+      const localModels = yield* cliproxyLocalModels.getModelsForHarness(
+        target.harness,
+        target.endpointUrl,
+      );
+      const mergedModels = mergeLocalModelsIntoProviderModels(
+        target.harness,
+        provider.models,
+        localModels,
+      );
+      return plainValuesEqual(provider.models, mergedModels)
+        ? provider
+        : { ...provider, models: mergedModels };
+    });
 
     const changesPubSub = yield* Effect.acquireRelease(
       PubSub.unbounded<ReadonlyArray<ServerProvider>>(),
@@ -775,6 +850,13 @@ export const layer = Layer.effect(
       },
     ) {
       const manifest = yield* manifestService.current;
+      const nextProvidersWithLocalModels = yield* Effect.forEach(
+        nextProviders,
+        (provider) => overlayLocalModels(provider),
+        {
+          concurrency: "unbounded",
+        },
+      );
       const { changed, providers, providersToPersist } = yield* Ref.modify(
         providersRef,
         (previousProviders) => {
@@ -795,7 +877,7 @@ export const layer = Layer.effect(
           );
           const updatedKeys = new Set<ProviderInstanceId>();
 
-          for (const rawProvider of nextProviders) {
+          for (const rawProvider of nextProvidersWithLocalModels) {
             const provider = applyProviderUpdateState(rawProvider);
             const key = snapshotInstanceKey(provider);
             updatedKeys.add(key);
@@ -1414,6 +1496,53 @@ export const layer = Layer.effect(
       Stream.fromSubscription(instanceChanges),
       () => syncLiveSourcesAndContinue,
     ).pipe(Effect.forkScoped);
+
+    if (cliproxyLocalModels !== undefined) {
+      const applyCliproxyLocalModels = Ref.get(providersRef).pipe(
+        Effect.flatMap((current) =>
+          Effect.forEach(
+            current,
+            (provider) => {
+              const target = localModelTargetForProvider(provider);
+              if (target === undefined) return Effect.undefined;
+              return cliproxyLocalModels
+                .getModelsForHarness(target.harness, target.endpointUrl)
+                .pipe(Effect.map((models) => [provider.instanceId, { target, models }] as const));
+            },
+            { concurrency: "unbounded" },
+          ),
+        ),
+        Effect.flatMap((entries) => {
+          const byInstance = new Map(
+            entries.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined),
+          );
+          return Ref.modify(providersRef, (previous) => {
+            const next = previous.map((provider) => {
+              const fetched = byInstance.get(provider.instanceId);
+              if (fetched === undefined) return provider;
+              const mergedModels = mergeLocalModelsIntoProviderModels(
+                fetched.target.harness,
+                provider.models,
+                fetched.models,
+              );
+              return plainValuesEqual(provider.models, mergedModels)
+                ? provider
+                : { ...provider, models: mergedModels };
+            });
+            return [[previous, next] as const, next];
+          });
+        }),
+        Effect.tap(([previous, next]) =>
+          haveProvidersChanged(previous, next) ? PubSub.publish(changesPubSub, next) : Effect.void,
+        ),
+        Effect.ignoreCause({ log: true }),
+      );
+      yield* cliproxyLocalModels.streamChanges.pipe(
+        Stream.runForEach(() => applyCliproxyLocalModels),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* applyCliproxyLocalModels;
+    }
 
     const recoverRefreshFailure = Effect.fn("recoverRefreshFailure")(function* (
       cause: Cause.Cause<unknown>,

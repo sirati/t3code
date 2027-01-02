@@ -188,6 +188,7 @@ import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.t
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
+import * as CliproxyLocalModels from "./usage/CliproxyLocalModels.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
@@ -307,6 +308,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
 import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./startupAccess.ts";
 import * as OrchestrationHttp from "./orchestration-v2/http.ts";
+import * as ProxyLimitRecoveryWire from "./orchestration-v2/ProxyLimitRecoveryWire.ts";
 import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -984,6 +986,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       AntigravityInstallation.AntigravityInstallation.layer.pipe(
         Layer.provide(layerServerSettings),
       ),
+      CliproxyLocalModels.layer.pipe(Layer.provide(layerServerSettings)),
       CodexInstallation.CodexInstallation.layer.pipe(Layer.provide(layerServerSettings)),
       VendorCliInstallation.layer,
     ),
@@ -1105,6 +1108,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(WebhookRoute.layer.pipe(Layer.provide(RelayDeliveryProof.layer))),
       Layer.provide(AuthHttp.layerAuthenticatedAuth),
       Layer.provide(ServerHttp.layerApiBodyLimit),
+      Layer.provide(ProxyLimitRecoveryWire.layerApiResponses),
     ),
     ServerHttp.layerOtlpTracesProxyRoute,
     ServerHttp.layerDesktopReadinessProofRoute,

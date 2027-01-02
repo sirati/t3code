@@ -1,3 +1,4 @@
+import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   UsageLimitSourceError,
@@ -5,9 +6,16 @@ import {
   type ServerProviderUsageWindow,
   type UsageLimitSourceAccount,
 } from "@t3tools/contracts/providerUsageLimits";
+import type {
+  LocalModelServingDetail,
+  LocalModelServingState,
+  ServerProviderLocalModelInfo,
+  ServerProviderModel,
+} from "@t3tools/contracts/server";
 import { UsageLimitSourceConfig, type ServerSettings } from "@t3tools/contracts/settings";
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import { createModelCapabilities } from "@t3tools/shared/model";
 import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -38,6 +46,7 @@ import {
 import { AntigravityHubQuota, antigravityHubLimits } from "./antigravityHubLimits.ts";
 import {
   sanitizeCliproxyPinAccount,
+  sanitizeCliproxyProvider,
   sanitizeCliproxySessionId,
 } from "./cliproxyAccountAffinity.ts";
 
@@ -80,6 +89,51 @@ export const CliproxySessionAffinityFetch = Context.Reference<typeof fetch>(
   },
 );
 
+export interface CliproxyProviderModelEntry {
+  readonly id: string;
+  readonly displayName?: string | undefined;
+  readonly bucket?: string | undefined;
+  readonly available: boolean;
+  readonly retryAt?: string | undefined;
+  readonly supportingCredentials: number;
+  readonly availableCredentials: number;
+  readonly tiers: ReadonlyArray<string>;
+  readonly freeTierSupported: boolean;
+  readonly isLocal?: boolean | undefined;
+}
+
+export interface CliproxyProviderModelsCatalog {
+  readonly provider: string;
+  readonly observedAt?: string | undefined;
+  readonly credentialsTotal: number;
+  readonly credentialsEnabled: number;
+  readonly tiers: ReadonlyArray<string>;
+  readonly models: ReadonlyArray<CliproxyProviderModelEntry>;
+}
+
+export interface CliproxyProviderModelsLookupInput {
+  readonly provider: string;
+  readonly endpointUrl?: string | undefined;
+}
+
+export interface CliproxyProviderModelsLookupShape {
+  readonly fetchProviderModels: (
+    input: CliproxyProviderModelsLookupInput,
+  ) => Effect.Effect<CliproxyProviderModelsCatalog | null>;
+}
+
+export class CliproxyProviderModelsLookup extends Context.Reference<
+  CliproxyProviderModelsLookupShape | undefined
+>("t3/usage/CliproxyProviderModelsLookup", {
+  defaultValue: () => undefined,
+}) {}
+
+export const CliproxyProviderModelsFetch = Context.Reference<typeof fetch>(
+  "t3/usage/CliproxyProviderModelsFetch",
+  {
+    defaultValue: () => globalThis.fetch,
+  },
+);
 export type CliproxySourceLike =
   | CliproxyHub
   | (Pick<UsageLimitSourceConfig, "url" | "managementKey"> & {
@@ -89,6 +143,30 @@ export type CliproxySourceLike =
     });
 
 const SESSION_AFFINITY_TIMEOUT_MS = 2_000;
+const PROVIDER_MODELS_TIMEOUT_MS = 3_000;
+
+const CliproxyProviderModelSummaryWire = Schema.Struct({
+  id: Schema.String,
+  display_name: Schema.optional(Schema.NullOr(Schema.String)),
+  bucket: Schema.optional(Schema.NullOr(Schema.String)),
+  available: Schema.optional(Schema.Boolean),
+  retry_at: Schema.optional(Schema.NullOr(Schema.String)),
+  supporting_credentials: Schema.optional(Schema.Number),
+  available_credentials: Schema.optional(Schema.Number),
+  tiers: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  free_tier_supported: Schema.optional(Schema.Boolean),
+  is_local: Schema.optional(Schema.Boolean),
+});
+
+const CliproxyProviderModelsResponseWire = Schema.Struct({
+  provider: Schema.String,
+  observed_at: Schema.optional(Schema.NullOr(Schema.String)),
+  credentials_total: Schema.optional(Schema.Number),
+  credentials_enabled: Schema.optional(Schema.Number),
+  tiers: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  models: Schema.optional(Schema.NullOr(Schema.Array(CliproxyProviderModelSummaryWire))),
+});
+const decodeProviderModelsResponse = Schema.decodeUnknownOption(CliproxyProviderModelsResponseWire);
 
 const SessionAffinityResponse = Schema.Struct({
   bound: Schema.optional(Schema.NullOr(Schema.Boolean)),
@@ -165,6 +243,520 @@ export function cliproxyHubOrigin(hubUrl: string): string | undefined {
   return cliproxyBaseUrl(hubUrl)?.origin;
 }
 
+export type CliproxyLocalModelHarness = "antigravity" | "claude-code" | "codex";
+
+export interface CliproxyLocalModelCapabilities {
+  readonly thinking?: boolean | undefined;
+  readonly toolSearch?: boolean | undefined;
+  readonly vision?: boolean | undefined;
+  readonly reasoningEfforts: ReadonlyArray<string>;
+}
+
+export interface CliproxyLocalModelAntigravityLaunch {
+  readonly mode: string;
+  readonly gatewayUrlPath: string;
+  readonly wireProtocol?: string | undefined;
+  readonly modelId: string;
+  /** Server-only scoped gateway key. Never expose in client-facing contracts or logs. */
+  readonly apiKey?: string | undefined;
+  readonly disableIdleTimeout?: boolean | undefined;
+  readonly queueWaitTimeoutMs?: number | undefined;
+}
+
+export interface CliproxyLocalModelClaudeCodeLaunch {
+  readonly baseUrlPath: string;
+  readonly modelId: string;
+  readonly proxyProvider?: string | undefined;
+  readonly disableToolSearch?: boolean | undefined;
+  readonly maxContextTokens?: number | undefined;
+  readonly disableIdleTimeout?: boolean | undefined;
+  readonly queueWaitTimeoutMs?: number | undefined;
+}
+
+export interface CliproxyLocalModelCodexLaunch {
+  readonly baseUrlPath: string;
+  readonly modelId: string;
+  readonly proxyProvider?: string | undefined;
+  readonly disableIdleTimeout?: boolean | undefined;
+  readonly queueWaitTimeoutMs?: number | undefined;
+}
+
+export interface CliproxyLocalModelLaunchMap {
+  readonly antigravity?: CliproxyLocalModelAntigravityLaunch | undefined;
+  readonly "claude-code"?: CliproxyLocalModelClaudeCodeLaunch | undefined;
+  readonly codex?: CliproxyLocalModelCodexLaunch | undefined;
+}
+
+export interface CliproxyLocalModelEntry {
+  readonly id: string;
+  readonly displayName: string;
+  readonly provider: string;
+  readonly isLocal: true;
+  readonly harnesses: ReadonlyArray<string>;
+  readonly contextLength?: number | undefined;
+  readonly maxOutputTokens?: number | undefined;
+  readonly capabilities: CliproxyLocalModelCapabilities;
+  readonly servingState: LocalModelServingState;
+  readonly servingDetail?: LocalModelServingDetail | undefined;
+  readonly launch: CliproxyLocalModelLaunchMap;
+}
+
+export interface CliproxyLocalModelsSnapshot {
+  readonly revision: bigint;
+  readonly observedAt?: string | undefined;
+  readonly providers: ReadonlyArray<unknown>;
+  readonly models: ReadonlyArray<CliproxyLocalModelEntry>;
+}
+
+export function cliproxyLocalModelsEndpointUrl(
+  hubUrl: string,
+  options?: {
+    readonly endpoint?: "management" | "client" | undefined;
+    readonly harness?: string | undefined;
+    readonly watch?: boolean | undefined;
+  },
+): string | undefined {
+  const path = options?.endpoint === "client" ? "v1/local/models" : "v8/management/local/models";
+  const resolved = cliproxyManagementEndpointUrl(hubUrl, path);
+  if (resolved === undefined) return undefined;
+  const url = URL.parse(resolved);
+  if (url === null) return undefined;
+  const harness = options?.harness?.trim();
+  if (harness) url.searchParams.set("harness", harness);
+  if (options?.watch === true) url.searchParams.set("watch", "true");
+  return url.toString();
+}
+
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function optionalTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function optionalPositiveInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const truncated = Math.trunc(value);
+  return truncated >= 1 ? truncated : undefined;
+}
+
+function optionalNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const truncated = Math.trunc(value);
+  return truncated >= 0 ? truncated : undefined;
+}
+
+export function parseCliproxyLocalModelsRevision(value: unknown): bigint | undefined {
+  if (typeof value === "bigint") {
+    return value >= 0n ? value : undefined;
+  }
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return BigInt(Math.trunc(value));
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return BigInt(trimmed);
+    }
+  }
+  return undefined;
+}
+
+function parseServingState(value: unknown): LocalModelServingState {
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "serving" || normalized === "queued" || normalized === "inactive") {
+      return normalized;
+    }
+  }
+  return "inactive";
+}
+
+function parseServingDetail(value: unknown): LocalModelServingDetail | undefined {
+  if (!isPlainObjectRecord(value)) return undefined;
+  const phase =
+    typeof value.phase === "string" ? value.phase : value.phase === null ? null : undefined;
+  const reason =
+    typeof value.reason === "string" ? value.reason : value.reason === null ? null : undefined;
+  const queuePosition =
+    value.queue_position === null ? null : optionalNonNegativeInt(value.queue_position);
+  const inFlightRequests =
+    value.in_flight_requests === null ? null : optionalNonNegativeInt(value.in_flight_requests);
+  const heldRequests =
+    value.held_requests === null ? null : optionalNonNegativeInt(value.held_requests);
+  const estimatedStartAt =
+    typeof value.estimated_start_at === "string"
+      ? value.estimated_start_at
+      : value.estimated_start_at === null
+        ? null
+        : undefined;
+  const detail: LocalModelServingDetail = {
+    ...(phase === undefined ? {} : { phase }),
+    ...(reason === undefined ? {} : { reason }),
+    ...(queuePosition === undefined ? {} : { queuePosition }),
+    ...(inFlightRequests === undefined ? {} : { inFlightRequests }),
+    ...(heldRequests === undefined ? {} : { heldRequests }),
+    ...(estimatedStartAt === undefined ? {} : { estimatedStartAt }),
+  };
+  return Object.keys(detail).length > 0 ? detail : undefined;
+}
+
+function parseLocalModelCapabilities(value: unknown): CliproxyLocalModelCapabilities {
+  if (!isPlainObjectRecord(value)) {
+    return { reasoningEfforts: [] };
+  }
+  const reasoningEfforts = Array.isArray(value.reasoning_efforts)
+    ? [
+        ...new Set(
+          value.reasoning_efforts
+            .map((entry) => (typeof entry === "string" ? entry.trim().toLowerCase() : ""))
+            .filter((entry) => entry.length > 0),
+        ),
+      ]
+    : [];
+  return {
+    ...(typeof value.thinking === "boolean" ? { thinking: value.thinking } : {}),
+    ...(typeof value.tool_search === "boolean" ? { toolSearch: value.tool_search } : {}),
+    ...(typeof value.vision === "boolean" ? { vision: value.vision } : {}),
+    reasoningEfforts,
+  };
+}
+
+function parseAntigravityLaunch(
+  value: unknown,
+  fallbackModelId: string,
+): CliproxyLocalModelAntigravityLaunch | undefined {
+  if (!isPlainObjectRecord(value)) return undefined;
+  const gatewayUrlPath = optionalTrimmedString(value.gateway_url_path);
+  if (gatewayUrlPath === undefined) return undefined;
+  const mode = optionalTrimmedString(value.mode) ?? "gateway";
+  const wireProtocol = optionalTrimmedString(value.wire_protocol);
+  const modelId = optionalTrimmedString(value.model_id) ?? fallbackModelId;
+  const apiKey = optionalTrimmedString(value.api_key);
+  const disableIdleTimeout =
+    typeof value.disable_idle_timeout === "boolean" ? value.disable_idle_timeout : undefined;
+  const queueWaitTimeoutMs = optionalPositiveInt(value.queue_wait_timeout_ms);
+  return {
+    mode,
+    gatewayUrlPath,
+    ...(wireProtocol === undefined ? {} : { wireProtocol }),
+    modelId,
+    ...(apiKey === undefined ? {} : { apiKey }),
+    ...(disableIdleTimeout === undefined ? {} : { disableIdleTimeout }),
+    ...(queueWaitTimeoutMs === undefined ? {} : { queueWaitTimeoutMs }),
+  };
+}
+
+function parseClaudeCodeLaunch(
+  value: unknown,
+  fallbackModelId: string,
+): CliproxyLocalModelClaudeCodeLaunch | undefined {
+  if (!isPlainObjectRecord(value)) return undefined;
+  const baseUrlPath = typeof value.base_url_path === "string" ? value.base_url_path.trim() : "";
+  const modelId = optionalTrimmedString(value.model_id) ?? fallbackModelId;
+  const proxyProvider = sanitizeCliproxyProvider(
+    typeof value.proxy_provider === "string" ? value.proxy_provider : undefined,
+  );
+  const disableToolSearch =
+    typeof value.disable_tool_search === "boolean" ? value.disable_tool_search : undefined;
+  const maxContextTokens = optionalPositiveInt(value.max_context_tokens);
+  const disableIdleTimeout =
+    typeof value.disable_idle_timeout === "boolean" ? value.disable_idle_timeout : undefined;
+  const queueWaitTimeoutMs = optionalPositiveInt(value.queue_wait_timeout_ms);
+  return {
+    baseUrlPath,
+    modelId,
+    ...(proxyProvider === undefined ? {} : { proxyProvider }),
+    ...(disableToolSearch === undefined ? {} : { disableToolSearch }),
+    ...(maxContextTokens === undefined ? {} : { maxContextTokens }),
+    ...(disableIdleTimeout === undefined ? {} : { disableIdleTimeout }),
+    ...(queueWaitTimeoutMs === undefined ? {} : { queueWaitTimeoutMs }),
+  };
+}
+
+function parseCodexLaunch(
+  value: unknown,
+  fallbackModelId: string,
+): CliproxyLocalModelCodexLaunch | undefined {
+  if (!isPlainObjectRecord(value)) return undefined;
+  const baseUrlPath = typeof value.base_url_path === "string" ? value.base_url_path.trim() : "/v1";
+  const modelId = optionalTrimmedString(value.model_id) ?? fallbackModelId;
+  const proxyProvider = sanitizeCliproxyProvider(
+    typeof value.proxy_provider === "string" ? value.proxy_provider : undefined,
+  );
+  const disableIdleTimeout =
+    typeof value.disable_idle_timeout === "boolean" ? value.disable_idle_timeout : undefined;
+  const queueWaitTimeoutMs = optionalPositiveInt(value.queue_wait_timeout_ms);
+  return {
+    baseUrlPath,
+    modelId,
+    ...(proxyProvider === undefined ? {} : { proxyProvider }),
+    ...(disableIdleTimeout === undefined ? {} : { disableIdleTimeout }),
+    ...(queueWaitTimeoutMs === undefined ? {} : { queueWaitTimeoutMs }),
+  };
+}
+
+export function parseCliproxyLocalModelsPayload(
+  body: unknown,
+  fallbackRevision?: bigint,
+): CliproxyLocalModelsSnapshot | null {
+  if (!isPlainObjectRecord(body)) return null;
+  if (!Array.isArray(body.models) && body.models !== null && body.models !== undefined) {
+    return null;
+  }
+  const revision = parseCliproxyLocalModelsRevision(body.revision) ?? fallbackRevision ?? 0n;
+  const observedAt = optionalTrimmedString(body.observed_at);
+  const providers = Array.isArray(body.providers) ? body.providers : [];
+  const rawModels = Array.isArray(body.models) ? body.models : [];
+  const seen = new Set<string>();
+  const models: Array<CliproxyLocalModelEntry> = [];
+  for (const raw of rawModels) {
+    if (!isPlainObjectRecord(raw)) continue;
+    if (raw.is_local === false) continue;
+    const id = optionalTrimmedString(raw.id);
+    if (id === undefined) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const displayName = optionalTrimmedString(raw.display_name) ?? id;
+    const provider = optionalTrimmedString(raw.provider) ?? "local";
+    const harnesses = Array.isArray(raw.harnesses)
+      ? [
+          ...new Set(
+            raw.harnesses
+              .map((entry) => (typeof entry === "string" ? entry.trim().toLowerCase() : ""))
+              .filter((entry) => entry.length > 0),
+          ),
+        ]
+      : [];
+    const contextLength = optionalPositiveInt(raw.context_length);
+    const maxOutputTokens = optionalPositiveInt(raw.max_output_tokens);
+    const capabilities = parseLocalModelCapabilities(raw.capabilities);
+    const servingState = parseServingState(raw.serving_state);
+    const servingDetail = parseServingDetail(raw.serving_detail);
+    const rawLaunch = isPlainObjectRecord(raw.launch) ? raw.launch : undefined;
+    const antigravity = parseAntigravityLaunch(rawLaunch?.antigravity, id);
+    const claudeCode = parseClaudeCodeLaunch(rawLaunch?.["claude-code"], id);
+    const codex = parseCodexLaunch(rawLaunch?.codex, id);
+    models.push({
+      id,
+      displayName,
+      provider,
+      isLocal: true,
+      harnesses,
+      ...(contextLength === undefined ? {} : { contextLength }),
+      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      capabilities,
+      servingState,
+      ...(servingDetail === undefined ? {} : { servingDetail }),
+      launch: {
+        ...(antigravity === undefined ? {} : { antigravity }),
+        ...(claudeCode === undefined ? {} : { "claude-code": claudeCode }),
+        ...(codex === undefined ? {} : { codex }),
+      },
+    });
+  }
+  return {
+    revision,
+    ...(observedAt === undefined ? {} : { observedAt }),
+    providers,
+    models,
+  };
+}
+
+const LOCAL_MODEL_EFFORT_LABELS: Readonly<Record<string, string>> = {
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+
+const ANTIGRAVITY_LOCAL_EFFORT_PREFERENCE = [
+  "high",
+  "medium",
+  "xhigh",
+  "low",
+  "minimal",
+  "max",
+] as const;
+
+const STANDARD_LOCAL_EFFORT_PREFERENCE = [
+  "medium",
+  "high",
+  "low",
+  "xhigh",
+  "minimal",
+  "max",
+] as const;
+
+function formatEffortLabel(effort: string): string {
+  return (
+    LOCAL_MODEL_EFFORT_LABELS[effort] ??
+    (effort.length > 0 ? `${effort[0]!.toUpperCase()}${effort.slice(1)}` : effort)
+  );
+}
+
+function pickDefaultLocalEffort(
+  efforts: ReadonlyArray<string>,
+  preference: ReadonlyArray<string>,
+): string | undefined {
+  for (const preferred of preference) {
+    if (efforts.includes(preferred)) return preferred;
+  }
+  return efforts[0];
+}
+
+/**
+ * Converts a discovered CLIProxyAPI local model into a client-safe `ServerProviderModel`.
+ * Strictly omits server-only `launch` details (including `launch.antigravity.apiKey`).
+ */
+export function localModelToServerProviderModel(
+  harness: CliproxyLocalModelHarness,
+  entry: CliproxyLocalModelEntry,
+): ServerProviderModel {
+  const localModel: ServerProviderLocalModelInfo = {
+    provider: entry.provider,
+    servingState: entry.servingState,
+    ...(entry.servingDetail === undefined ? {} : { servingDetail: entry.servingDetail }),
+    ...(entry.contextLength === undefined ? {} : { contextLength: entry.contextLength }),
+    ...(entry.maxOutputTokens === undefined ? {} : { maxOutputTokens: entry.maxOutputTokens }),
+  };
+  const efforts = entry.capabilities.reasoningEfforts;
+  const optionDescriptors: Array<ProviderOptionDescriptor> = [];
+
+  if (harness === "antigravity") {
+    if (efforts.length > 0) {
+      const defaultEffort = pickDefaultLocalEffort(efforts, ANTIGRAVITY_LOCAL_EFFORT_PREFERENCE);
+      optionDescriptors.push({
+        id: "thought_level",
+        label: "Thinking Level",
+        type: "select",
+        role: "reasoning",
+        options: efforts.map((effort) => ({
+          id: effort,
+          label: formatEffortLabel(effort),
+          ...(effort === defaultEffort ? { isDefault: true } : {}),
+        })),
+        ...(defaultEffort === undefined ? {} : { currentValue: defaultEffort }),
+      });
+    } else if (entry.capabilities.thinking === true) {
+      optionDescriptors.push({
+        id: "thinking",
+        label: "Thinking",
+        type: "boolean",
+        currentValue: true,
+      });
+    }
+  } else if (harness === "claude-code") {
+    if (efforts.length > 0) {
+      const defaultEffort = pickDefaultLocalEffort(efforts, STANDARD_LOCAL_EFFORT_PREFERENCE);
+      optionDescriptors.push({
+        id: "effort",
+        label: "Reasoning",
+        type: "select",
+        role: "reasoning",
+        options: efforts.map((effort) => ({
+          id: effort,
+          label: formatEffortLabel(effort),
+          ...(effort === defaultEffort ? { isDefault: true } : {}),
+        })),
+        ...(defaultEffort === undefined ? {} : { currentValue: defaultEffort }),
+      });
+    }
+    if (entry.capabilities.thinking === true) {
+      optionDescriptors.push({
+        id: "thinking",
+        label: "Thinking",
+        type: "boolean",
+        currentValue: true,
+      });
+    }
+  } else if (harness === "codex") {
+    if (efforts.length > 0) {
+      const defaultEffort = pickDefaultLocalEffort(efforts, STANDARD_LOCAL_EFFORT_PREFERENCE);
+      optionDescriptors.push({
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select",
+        options: efforts.map((effort) => ({
+          id: effort,
+          label: formatEffortLabel(effort),
+          ...(effort === defaultEffort ? { isDefault: true } : {}),
+        })),
+        ...(defaultEffort === undefined ? {} : { currentValue: defaultEffort }),
+      });
+    }
+  }
+
+  return {
+    slug: entry.id,
+    name: entry.displayName,
+    subProvider: entry.provider,
+    isCustom: false,
+    capabilities: createModelCapabilities({ optionDescriptors }),
+    localModel,
+  };
+}
+
+/**
+ * Overlays discovered CLIProxyAPI local models onto a provider's model list, replacing stale local
+ * entries and enriching any overlapping slug without duplicating entries.
+ */
+export function mergeLocalModelsIntoProviderModels(
+  harness: CliproxyLocalModelHarness,
+  baseModels: ReadonlyArray<ServerProviderModel>,
+  localModels: ReadonlyArray<CliproxyLocalModelEntry>,
+): ReadonlyArray<ServerProviderModel> {
+  const localBySlug = new Map<string, ServerProviderModel>();
+  const orderedLocal: Array<ServerProviderModel> = [];
+  for (const entry of localModels) {
+    const key = entry.id.toLowerCase();
+    if (localBySlug.has(key)) continue;
+    const converted = localModelToServerProviderModel(harness, entry);
+    localBySlug.set(key, converted);
+    orderedLocal.push(converted);
+  }
+
+  const emitted = new Set<string>();
+  const result: Array<ServerProviderModel> = [];
+  for (const model of baseModels) {
+    const key = model.slug.toLowerCase();
+    const replacement = localBySlug.get(key);
+    if (replacement !== undefined) {
+      if (!emitted.has(key)) {
+        emitted.add(key);
+        result.push({
+          ...replacement,
+          ...(model.isDefault === true ? { isDefault: true } : {}),
+          ...(model.aliases === undefined ? {} : { aliases: model.aliases }),
+        });
+      }
+      continue;
+    }
+    if (model.localModel !== undefined) {
+      continue;
+    }
+    if (!emitted.has(key)) {
+      emitted.add(key);
+      result.push(model);
+    }
+  }
+  for (const model of orderedLocal) {
+    const key = model.slug.toLowerCase();
+    if (!emitted.has(key)) {
+      emitted.add(key);
+      result.push(model);
+    }
+  }
+  return result;
+}
+
 export function cliproxyManagementKeyOf(config: UsageLimitSourceConfig): string {
   return typeof config.managementKey === "string" ? config.managementKey.trim() : "";
 }
@@ -172,6 +764,258 @@ export function cliproxyManagementKeyOf(config: UsageLimitSourceConfig): string 
 export function isEnabledCliproxySource(source: UsageLimitSourceConfig): boolean {
   return source.kind === "cliproxy" && source.enabled && cliproxyManagementKeyOf(source) !== "";
 }
+
+function normalizeCliproxyProviderModelsResponse(
+  body: unknown,
+  expectedProvider: string,
+): CliproxyProviderModelsCatalog | null {
+  const decoded = Option.getOrUndefined(decodeProviderModelsResponse(body));
+  if (decoded === undefined) return null;
+  const responseProvider = sanitizeCliproxyProvider(decoded.provider);
+  if (responseProvider !== expectedProvider) return null;
+  const tiers = [
+    ...new Set((decoded.tiers ?? []).map((tier) => tier.trim()).filter(Boolean)),
+  ].toSorted();
+  const seenModels = new Set<string>();
+  const models: Array<CliproxyProviderModelEntry> = [];
+  for (const item of decoded.models ?? []) {
+    const id = item.id.trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seenModels.has(key)) continue;
+    seenModels.add(key);
+    const displayName = item.display_name?.trim() || undefined;
+    const bucket = item.bucket?.trim() || undefined;
+    const retryAt = item.retry_at?.trim() || undefined;
+    const itemTiers = [
+      ...new Set((item.tiers ?? []).map((tier) => tier.trim()).filter(Boolean)),
+    ].toSorted();
+    models.push({
+      id,
+      ...(displayName === undefined ? {} : { displayName }),
+      ...(bucket === undefined ? {} : { bucket }),
+      available: item.available === true,
+      ...(retryAt === undefined ? {} : { retryAt }),
+      supportingCredentials:
+        typeof item.supporting_credentials === "number" &&
+        Number.isFinite(item.supporting_credentials)
+          ? Math.max(0, Math.trunc(item.supporting_credentials))
+          : 0,
+      availableCredentials:
+        typeof item.available_credentials === "number" &&
+        Number.isFinite(item.available_credentials)
+          ? Math.max(0, Math.trunc(item.available_credentials))
+          : 0,
+      tiers: itemTiers,
+      freeTierSupported: item.free_tier_supported === true,
+      ...(item.is_local === true ? { isLocal: true } : {}),
+    });
+  }
+  const observedAt = decoded.observed_at?.trim() || undefined;
+  return {
+    provider: responseProvider,
+    ...(observedAt === undefined ? {} : { observedAt }),
+    credentialsTotal:
+      typeof decoded.credentials_total === "number" && Number.isFinite(decoded.credentials_total)
+        ? Math.max(0, Math.trunc(decoded.credentials_total))
+        : 0,
+    credentialsEnabled:
+      typeof decoded.credentials_enabled === "number" &&
+      Number.isFinite(decoded.credentials_enabled)
+        ? Math.max(0, Math.trunc(decoded.credentials_enabled))
+        : 0,
+    tiers,
+    models,
+  };
+}
+
+function mergeCliproxyProviderModelCatalogs(
+  catalogs: ReadonlyArray<CliproxyProviderModelsCatalog>,
+): CliproxyProviderModelsCatalog | null {
+  const first = catalogs[0];
+  if (first === undefined) return null;
+  if (catalogs.length === 1) return first;
+  const tiers = new Set<string>();
+  let credentialsTotal = 0;
+  let credentialsEnabled = 0;
+  let latestObservedAt: string | undefined;
+  const byModel = new Map<string, CliproxyProviderModelEntry>();
+
+  for (const catalog of catalogs) {
+    credentialsTotal += catalog.credentialsTotal;
+    credentialsEnabled += catalog.credentialsEnabled;
+    for (const tier of catalog.tiers) tiers.add(tier);
+    if (
+      catalog.observedAt !== undefined &&
+      (latestObservedAt === undefined || catalog.observedAt > latestObservedAt)
+    ) {
+      latestObservedAt = catalog.observedAt;
+    }
+    for (const model of catalog.models) {
+      const key = model.id.toLowerCase();
+      const existing = byModel.get(key);
+      if (existing === undefined) {
+        byModel.set(key, model);
+        continue;
+      }
+      const available = existing.available || model.available;
+      const mergedTiers = [...new Set([...existing.tiers, ...model.tiers])].toSorted();
+      const retryAt = available
+        ? undefined
+        : existing.retryAt !== undefined && model.retryAt !== undefined
+          ? Date.parse(existing.retryAt) <= Date.parse(model.retryAt)
+            ? existing.retryAt
+            : model.retryAt
+          : (existing.retryAt ?? model.retryAt);
+      const displayName = existing.displayName ?? model.displayName;
+      const bucket = existing.bucket ?? model.bucket;
+      byModel.set(key, {
+        id: existing.id,
+        ...(displayName === undefined ? {} : { displayName }),
+        ...(bucket === undefined ? {} : { bucket }),
+        available,
+        ...(retryAt === undefined ? {} : { retryAt }),
+        supportingCredentials: existing.supportingCredentials + model.supportingCredentials,
+        availableCredentials: existing.availableCredentials + model.availableCredentials,
+        tiers: mergedTiers,
+        freeTierSupported: existing.freeTierSupported || model.freeTierSupported,
+        ...(existing.isLocal || model.isLocal ? { isLocal: true } : {}),
+      });
+    }
+  }
+  return {
+    provider: first.provider,
+    ...(latestObservedAt === undefined ? {} : { observedAt: latestObservedAt }),
+    credentialsTotal,
+    credentialsEnabled,
+    tiers: [...tiers].toSorted(),
+    models: [...byModel.values()],
+  };
+}
+
+const resolveCliproxyManagementKey = Effect.fn("CliproxyApi.resolveManagementKey")(function* (
+  config: CliproxySourceLike,
+  secretResolver?: SecretResolver.SecretResolver["Service"] | undefined,
+): Effect.fn.Return<string> {
+  if (typeof config.managementKey === "string") {
+    return config.managementKey.trim();
+  }
+  if (secretResolver === undefined) {
+    return "";
+  }
+  const source: UsageLimitSourceConfig = {
+    kind: ("kind" in config ? config.kind : undefined) ?? "cliproxy",
+    url: config.url,
+    managementKey: config.managementKey,
+    enabled: ("enabled" in config ? config.enabled : undefined) ?? true,
+    ...("label" in config && config.label !== undefined ? { label: config.label } : {}),
+  };
+  return yield* resolveSettingsSecrets(secretResolver, UsageLimitSourceConfig, source).pipe(
+    Effect.map((resolved) => settingsSecretLiteral(resolved.managementKey).trim()),
+    Effect.orElseSucceed(() => ""),
+  );
+});
+
+function providerModelsRelativePath(provider: string): string | undefined {
+  const safeProvider = sanitizeCliproxyProvider(provider);
+  if (safeProvider === undefined) return undefined;
+  return `v8/management/routing/providers/${encodeURIComponent(safeProvider)}/models`;
+}
+
+export const fetchCliproxyProviderModels = Effect.fn("CliproxyApi.fetchProviderModels")(function* (
+  config: CliproxySourceLike,
+  provider: string,
+  options?: {
+    readonly secretResolver?: SecretResolver.SecretResolver["Service"] | undefined;
+    readonly fetchFn?: typeof fetch | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
+): Effect.fn.Return<CliproxyProviderModelsCatalog | null> {
+  if ("enabled" in config && config.enabled === false) return null;
+  if ("kind" in config && config.kind !== undefined && config.kind !== "cliproxy") return null;
+  const safeProvider = sanitizeCliproxyProvider(provider);
+  const relativePath =
+    safeProvider === undefined ? undefined : providerModelsRelativePath(safeProvider);
+  if (safeProvider === undefined || relativePath === undefined) return null;
+  const managementKey = yield* resolveCliproxyManagementKey(config, options?.secretResolver);
+  if (!managementKey) return null;
+  const url = cliproxyManagementEndpointUrl(config.url, relativePath);
+  if (url === undefined) return null;
+  const fetchImpl = options?.fetchFn ?? (yield* CliproxyProviderModelsFetch);
+  const timeoutMs = options?.timeoutMs ?? PROVIDER_MODELS_TIMEOUT_MS;
+  return yield* Effect.tryPromise({
+    try: async (signal) => {
+      const response = await fetchImpl(url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${managementKey}` },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+        redirect: "error",
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return null;
+      }
+      const body: unknown = await response.json().catch(() => undefined);
+      return normalizeCliproxyProviderModelsResponse(body, safeProvider);
+    },
+    catch: () => null,
+  }).pipe(Effect.orElseSucceed(() => null));
+});
+
+export const fetchCliproxyProviderModelsFromSettings = Effect.fn(
+  "CliproxyApi.fetchProviderModelsFromSettings",
+)(function* (options: {
+  readonly getSettings: Effect.Effect<Pick<ServerSettings, "usageLimitSources"> | undefined>;
+  readonly secretResolver?: SecretResolver.SecretResolver["Service"] | undefined;
+  readonly provider: string;
+  readonly endpointUrl?: string | undefined;
+  readonly fetchFn?: typeof fetch | undefined;
+}): Effect.fn.Return<CliproxyProviderModelsCatalog | null> {
+  const safeProvider = sanitizeCliproxyProvider(options.provider);
+  if (safeProvider === undefined) return null;
+  const override = yield* CliproxyProviderModelsLookup;
+  if (override !== undefined) {
+    return yield* override
+      .fetchProviderModels({
+        provider: safeProvider,
+        ...(options.endpointUrl === undefined ? {} : { endpointUrl: options.endpointUrl }),
+      })
+      .pipe(
+        Effect.map((catalog) =>
+          catalog !== null && sanitizeCliproxyProvider(catalog.provider) === safeProvider
+            ? catalog
+            : null,
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+  }
+  const settings = yield* options.getSettings;
+  const entries = Object.entries(settings?.usageLimitSources ?? {})
+    .filter(([, config]) => config.enabled && config.kind === "cliproxy")
+    .toSorted(([left], [right]) => left.localeCompare(right));
+  if (entries.length === 0) return null;
+
+  const matchingEntries =
+    options.endpointUrl === undefined
+      ? []
+      : entries.filter(([, config]) =>
+          cliproxyEndpointMatchesSource(options.endpointUrl!, config.url),
+        );
+  const targets = matchingEntries.length > 0 ? matchingEntries : entries;
+  const catalogs = yield* Effect.forEach(
+    targets,
+    ([, config]) =>
+      fetchCliproxyProviderModels(config, safeProvider, {
+        secretResolver: options.secretResolver,
+        fetchFn: options.fetchFn,
+      }),
+    { concurrency: 4 },
+  );
+  const valid = catalogs.filter(
+    (catalog): catalog is CliproxyProviderModelsCatalog => catalog !== null,
+  );
+  return mergeCliproxyProviderModelCatalogs(valid);
+});
 
 function extractCliproxySessionAffinityAccount(body: unknown): string | undefined {
   const decoded = Option.getOrUndefined(decodeSessionAffinityResponse(body));
@@ -259,20 +1103,8 @@ export const lookupCliproxySessionAffinityFromSettings = Effect.fn(
         ];
 
   for (const [, config] of ordered) {
-    const managementKey =
-      typeof config.managementKey === "string"
-        ? config.managementKey
-        : options.secretResolver === undefined
-          ? ""
-          : yield* resolveSettingsSecrets(
-              options.secretResolver,
-              UsageLimitSourceConfig,
-              config,
-            ).pipe(
-              Effect.map((resolved) => settingsSecretLiteral(resolved.managementKey)),
-              Effect.orElseSucceed(() => ""),
-            );
-    if (!managementKey.trim()) continue;
+    const managementKey = yield* resolveCliproxyManagementKey(config, options.secretResolver);
+    if (!managementKey) continue;
     const account = yield* lookupCliproxySessionAffinity(
       { url: config.url, managementKey },
       { sessionId: options.input.sessionId, provider: options.input.provider },
@@ -773,6 +1605,21 @@ export const makeCliproxyApi = Effect.gen(function* () {
     );
   });
 
+  const fetchProviderModels = Effect.fn("CliproxyApi.fetchProviderModels")(function* (
+    hub: CliproxyHub,
+    provider: string,
+  ): Effect.fn.Return<CliproxyProviderModelsCatalog | null> {
+    if (!hub.managementKey.trim()) return null;
+    const safeProvider = sanitizeCliproxyProvider(provider);
+    const path = safeProvider === undefined ? undefined : providerModelsRelativePath(safeProvider);
+    if (safeProvider === undefined || path === undefined) return null;
+    return yield* send(hub, path).pipe(
+      Effect.timeout(OPTIONAL_HUB_CALL_TIMEOUT),
+      Effect.map((body) => normalizeCliproxyProviderModelsResponse(body, safeProvider)),
+      Effect.orElseSucceed(() => null),
+    );
+  });
+
   const management = (hub: CliproxyHub, path: string, body?: unknown) =>
     send(hub, path, body).pipe(Effect.mapError(toSourceError));
 
@@ -1038,5 +1885,5 @@ export const makeCliproxyApi = Effect.gen(function* () {
       ),
     );
   });
-  return { readAccounts, consume, lookupSessionAffinity };
+  return { readAccounts, consume, lookupSessionAffinity, fetchProviderModels };
 });

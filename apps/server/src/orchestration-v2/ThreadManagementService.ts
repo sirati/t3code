@@ -731,6 +731,7 @@ export interface ThreadManagementServiceShape {
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
   readonly delegatedWaitState: Orchestrator.OrchestratorV2["Service"]["delegatedWaitState"];
   readonly recoveredQuestionPending: Orchestrator.OrchestratorV2["Service"]["recoveredQuestionPending"];
+  readonly delegatedTaskUsageLimit: Orchestrator.OrchestratorV2["Service"]["delegatedTaskUsageLimit"];
   readonly streamStoredEvents: Orchestrator.OrchestratorV2["Service"]["streamStoredEvents"];
   readonly streamStoredEventsFrom: Orchestrator.OrchestratorV2["Service"]["streamStoredEventsFrom"];
   readonly streamDomainEvents: Orchestrator.OrchestratorV2["Service"]["streamDomainEvents"];
@@ -3267,6 +3268,7 @@ const make = Effect.gen(function* () {
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
     delegatedWaitState: orchestrator.delegatedWaitState,
     recoveredQuestionPending: orchestrator.recoveredQuestionPending,
+    delegatedTaskUsageLimit: orchestrator.delegatedTaskUsageLimit,
     streamStoredEvents: orchestrator.streamStoredEvents,
     streamStoredEventsFrom: orchestrator.streamStoredEventsFrom,
     streamDomainEvents: orchestrator.streamDomainEvents,

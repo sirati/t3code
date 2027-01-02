@@ -10,7 +10,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
-import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerProvider, ServerProviderLocalModelInfo } from "@t3tools/contracts/server";
 import {
   type ServerSettings,
   type ClientSettings,
@@ -80,6 +80,7 @@ export interface AppModelOption {
   notice?: string;
   isUnavailable?: boolean;
   isHidden?: boolean;
+  localModel?: ServerProviderLocalModelInfo;
 }
 
 function appendUnavailableDynamicModelSelection(
@@ -118,6 +119,7 @@ function toAppModelOption(
   if (model.isDefault) option.isDefault = true;
   if (model.isLegacy) option.isLegacy = true;
   if (model.notice) option.notice = model.notice;
+  if (model.localModel) option.localModel = model.localModel;
   return option;
 }
 

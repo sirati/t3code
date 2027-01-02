@@ -36,6 +36,8 @@ import {
 import {
   formatSubagentDisplayTitle,
   subagentCardDetail,
+  subagentUsageLimitedStatusLabel,
+  usageLimitResumeAt,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { selectLatestSubagentsByChildThread } from "@t3tools/client-runtime/state/thread-relationships";
 import type { ThreadId, EnvironmentId, NodeId } from "@t3tools/contracts/baseSchemas";
@@ -48,6 +50,7 @@ import type {
   OrchestrationV2TurnItem,
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
+  OrchestrationV2UsageLimitInfo,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -60,6 +63,7 @@ import {
   ArrowRightLeftIcon,
   ArrowRightIcon,
   EraserIcon,
+  GaugeIcon,
   GitForkIcon,
   MessageSquareIcon,
 } from "lucide-react";
@@ -76,7 +80,8 @@ import {
   shouldShowInstanceBadge,
   type ProviderInstanceEntry,
 } from "../../providerInstances";
-import { formatShortTimestamp } from "../../timestampFormat";
+import { formatShortTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
+import { useClientSettings } from "../../hooks/useSettings";
 import { getTriggerDisplayModelName } from "./providerIconUtils";
 import { ProviderInstanceIcon, providerTextColor } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
@@ -246,6 +251,10 @@ const STATUS_VISUALS: Record<
   pending: { dotClass: "bg-info", label: msg({ context: "subagent status" })`Queued` },
   running: { dotClass: "bg-info", label: msg({ context: "subagent status" })`Running` },
   waiting: { dotClass: "bg-info", label: msg({ context: "subagent status" })`Waiting` },
+  usage_limited: {
+    dotClass: "bg-warning",
+    label: msg({ context: "subagent status" })`Usage limited`,
+  },
   idle: {
     dotClass: "bg-muted-foreground/50",
     label: msg({ context: "subagent status" })`Idle · resumable`,
@@ -480,6 +489,7 @@ export function SubagentNotificationLink(props: {
       title={formatSubagentDisplayTitle(agent.title ?? gt`Subagent`)}
       result={agent.result}
       progress={agent.progress}
+      usageLimit={agent.usageLimit}
       startedAt={agent.startedAt}
       completedAt={agent.completedAt}
       threadId={props.childThreadId}
@@ -525,6 +535,7 @@ export function SubagentTurnItemLink({
       title={formatSubagentDisplayTitle(item.title || background?.fallbackTitle || gt`Subagent`)}
       result={item.result}
       progress={item.progress}
+      usageLimit={item.usageLimit}
       startedAt={item.startedAt}
       completedAt={item.completedAt}
       threadId={background?.childThreadId ?? item.childThreadId}
@@ -553,6 +564,7 @@ function SubagentTimelineLink(props: {
   readonly title: string;
   readonly result: string | null;
   readonly progress: string | undefined;
+  readonly usageLimit?: OrchestrationV2UsageLimitInfo | null | undefined;
   readonly status: OrchestrationV2TurnItem["status"];
   readonly startedAt: DateTime.Utc | null;
   readonly completedAt: DateTime.Utc | null;
@@ -593,9 +605,21 @@ function SubagentTimelineLink(props: {
   const status = props.event ? props.event.status : liveStatus;
   const timeline = use(TimelineRowCtx);
   const hideActivity = timeline?.stale && !props.event && isOrchestrationV2WorkActive(liveStatus);
+  const limited = (status ?? liveStatus) === "usage_limited";
+  const usageLimit = agent?.usageLimit ?? props.usageLimit;
+  const timestampFormat = useClientSettings((s) => s.timestampFormat);
+  const resumeAt = limited ? usageLimitResumeAt(usageLimit) : null;
+  const formattedResumeAt = resumeAt
+    ? formatUpcomingTimestamp(resumeAt, timestampFormat, undefined, undefined, m)
+    : null;
   const request = !props.event && threadId ? timeline?.subagentRequests?.get(threadId) : undefined;
   const attention = request === "approval" ? gt`Needs approval` : request ? gt`Needs input` : null;
-  const statusLabel = props.event?.label ?? attention ?? m(subagentStatusVisual(liveStatus).label);
+  const statusLabel =
+    props.event?.label ??
+    attention ??
+    (limited
+      ? subagentUsageLimitedStatusLabel(formattedResumeAt, m)
+      : m(subagentStatusVisual(liveStatus).label));
   const result = (agent?.result ?? props.result)?.trim();
   const progress = (agent?.progress ?? props.progress)?.trim();
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
@@ -614,7 +638,7 @@ function SubagentTimelineLink(props: {
       threadId={threadId}
       remote={remote}
       elapsed={
-        agent ? (
+        agent && !limited ? (
           <AgentElapsed
             environmentId={props.parentRef.environmentId}
             agent={projectedSubagentsToRuntime([agent])[0]!}
@@ -624,6 +648,7 @@ function SubagentTimelineLink(props: {
       model={agent?.executedModel ?? agent?.model ?? null}
       modelSelection={agent?.modelSelection}
       status={liveStatus}
+      usageLimit={usageLimit}
       result={agent?.result ?? props.result}
       progress={agent?.progress ?? props.progress}
     />
@@ -675,11 +700,12 @@ function SubagentTimelineLink(props: {
             className={cn(
               "shrink-0 text-xs font-normal text-muted-foreground/70",
               failed && "text-destructive-foreground",
+              limited && "text-warning-foreground",
             )}
           >
             {open && action ? action : statusLabel}
           </span>
-          {timing.startedAt ? (
+          {timing.startedAt && !limited ? (
             <span className="min-w-8 shrink-0 text-end text-xs font-normal text-muted-foreground/70 tabular-nums">
               <AgentElapsed environmentId={props.parentRef.environmentId} agent={timing} compact />
             </span>
@@ -746,6 +772,11 @@ function SubagentTimelineLink(props: {
           <>
             <span className={cn(failed && "text-destructive-foreground")}>{statusLabel}</span>
             {props.event.timestamp}
+          </>
+        ) : limited ? (
+          <>
+            <span className="text-warning-foreground">{statusLabel}</span>
+            <GaugeIcon aria-hidden className="size-3.5 text-warning-foreground" />
           </>
         ) : (
           <>
@@ -828,6 +859,7 @@ function SubagentTimelineTooltip(
       driver={props.remote === undefined ? props.driver : undefined}
       elapsed={props.elapsed}
       status={props.status}
+      usageLimit={props.usageLimit}
       result={props.result}
       progress={props.progress}
       parentThread={parent}

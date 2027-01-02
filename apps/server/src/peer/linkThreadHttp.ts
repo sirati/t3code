@@ -23,6 +23,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as ProxyLimitRecoveryWire from "../orchestration-v2/ProxyLimitRecoveryWire.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { ThreadViewers } from "../orchestration-v2/ThreadViewers.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -116,6 +117,7 @@ const streamRoute = HttpRouter.add(
         : {}),
     }).pipe(Effect.option);
     if (items._tag === "None") return refusal(500, "thread_read_failed");
+    const request = yield* HttpServerRequest.HttpServerRequest;
     return withLinkExpiry(
       eventStreamResponse(
         Stream.unwrap(viewers.view(admitted.threadId).pipe(Effect.as(items.value))).pipe(
@@ -124,9 +126,14 @@ const streamRoute = HttpRouter.add(
           Stream.interruptWhen(admitted.revoked),
         ),
         (item) => {
-          if (!ifSnapshotMatches || item.kind !== "snapshot") return encodeStreamItem(item);
+          const encoded = ProxyLimitRecoveryWire.declaresProxyLimitRecovery(request.url)
+            ? encodeStreamItem(item)
+            : encodeStreamItem(item).pipe(
+                Effect.map(ProxyLimitRecoveryWire.withoutProxyLimitRecoveriesInJson),
+              );
+          if (!ifSnapshotMatches || item.kind !== "snapshot") return encoded;
           // Compare after the owner's normal projection, compaction and delta seeding.
-          return encodeStreamItem(item).pipe(
+          return encoded.pipe(
             Effect.filterOrElse(
               (json) => linkedSnapshotHash(json) !== ifSnapshotMatches,
               () => encodeStreamItem({ kind: "synchronized" }),

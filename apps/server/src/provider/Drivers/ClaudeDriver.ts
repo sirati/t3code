@@ -10,6 +10,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -83,6 +84,8 @@ import {
 } from "./ClaudeHome.ts";
 import { makeClaudeAuth } from "../ClaudeAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
+import { mergeLocalModelsIntoProviderModels } from "../../usage/cliproxyApi.ts";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 import {
   claudeLaunchArgSettingsScope,
@@ -145,6 +148,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
     const catalogService = yield* ModelCatalog.ModelCatalog;
+    const cliproxyLocalModels = Option.getOrUndefined(
+      yield* Effect.serviceOption(CliproxyLocalModels.CliproxyLocalModels),
+    );
     const modelCatalog = catalogService
       .current(DRIVER_KIND)
       .pipe(Effect.map(resolveClaudeModelCatalog));
@@ -442,6 +448,22 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.map((result) => result.capabilities),
     );
 
+    const mergeClaudeLocalModels = Effect.fn("ClaudeDriver.mergeLocalModels")(function* (
+      provider: ServerProvider,
+    ): Effect.fn.Return<ServerProvider> {
+      const endpoint = provider.auth.endpoint ?? processEnv.ANTHROPIC_BASE_URL?.trim();
+      if (!effectiveConfig.enabled || !provider.installed || !endpoint || !cliproxyLocalModels) {
+        return provider;
+      }
+      const localModels = yield* cliproxyLocalModels.getModelsForHarness("claude-code", endpoint);
+      const mergedModels = mergeLocalModelsIntoProviderModels(
+        "claude-code",
+        provider.models,
+        localModels,
+      );
+      return { ...provider, models: mergedModels };
+    });
+
     const checkProvider = readProbeCredential.pipe(
       Effect.tap(
         Effect.fnUntraced(function* (next) {
@@ -484,6 +506,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           ),
           Effect.map(stampIdentity),
           Effect.map(stampCredential),
+          Effect.flatMap(mergeClaudeLocalModels),
         ),
       ),
       // Disabled checks never reach the probe; failed version checks and interruption stop it early.
@@ -584,20 +607,38 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       awaitEnrichmentOnRefresh: true,
       // Counted from creation, the first check would land before the startup usage reading expires.
       delayFirstInterval: true,
-      enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
-        resolveMaintenance().pipe(
+      enrichSnapshot: Effect.fn("ClaudeDriver.enrichSnapshot")(function* ({
+        settings,
+        snapshot,
+        getSnapshot,
+        publishSnapshot,
+        signalEnriched,
+      }) {
+        const enrichedSnapshot = yield* resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>
             enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenanceCapabilities, {
               enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
             }),
           ),
-          Effect.zipWith(modelCatalog, (enrichedSnapshot, catalog) =>
-            scopeClaudeUpgradeMessageToChannel(catalog, enrichedSnapshot),
+          Effect.zipWith(modelCatalog, (enriched, catalog) =>
+            scopeClaudeUpgradeMessageToChannel(catalog, enriched),
           ),
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
-          Effect.flatMap((enrichedSnapshot) => publishSnapshot(enrichedSnapshot)),
-        ),
+          Effect.flatMap(mergeClaudeLocalModels),
+        );
+        yield* publishSnapshot(enrichedSnapshot);
+        yield* signalEnriched;
+        if (!effectiveConfig.enabled || cliproxyLocalModels === undefined) return;
+        yield* cliproxyLocalModels.streamChanges.pipe(
+          Stream.runForEach(() =>
+            getSnapshot.pipe(
+              Effect.flatMap(mergeClaudeLocalModels),
+              Effect.flatMap(publishSnapshot),
+            ),
+          ),
+        );
+      }),
     }).pipe(
       Effect.mapError(
         (cause) =>

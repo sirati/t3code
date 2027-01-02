@@ -28,6 +28,7 @@ type RecoveryProps = {
   runId: RunId;
   errorCode: string | null;
   resetAt: string | null;
+  proxyRecoveryId?: string | null;
   isRetry: boolean;
   stoppedAt: string;
   settled: boolean;
@@ -49,15 +50,25 @@ function parseEpochMs(isoDate: string | null): number | null {
 function limitRecoveryScheduleState(
   props: Pick<
     RecoveryProps,
-    "runId" | "resetAt" | "stoppedAt" | "settled" | "requestPending" | "recovery" | "snoozedUntil"
+    | "runId"
+    | "resetAt"
+    | "proxyRecoveryId"
+    | "stoppedAt"
+    | "settled"
+    | "requestPending"
+    | "recovery"
+    | "snoozedUntil"
   >,
 ) {
   // The server refuses recovery changes while a request is pending.
+  const hasProxyRecovery =
+    Boolean(props.proxyRecoveryId) ||
+    (props.recovery?.runId === props.runId && props.recovery.source === "cliproxy");
   const canSchedule =
     !props.settled &&
     !props.requestPending &&
-    props.resetAt !== null &&
-    Date.parse(props.resetAt) > Date.parse(props.stoppedAt);
+    (hasProxyRecovery ||
+      (props.resetAt !== null && Date.parse(props.resetAt) > Date.parse(props.stoppedAt)));
   const resumes =
     canSchedule &&
     props.recovery?.runId === props.runId &&
@@ -115,7 +126,10 @@ function usageLimitRecoveryBannerItem(
           : resetPassed
             ? resolve(msg`Reset ${{ time: formattedTime }}`)
             : resolve(msg`Resets ${{ time: formattedTime }}`)
-        : resolve(msg("Reset time unavailable; retry manually"));
+        : props.proxyRecoveryId ||
+            (props.recovery?.runId === runId && props.recovery.source === "cliproxy")
+          ? resolve(msg("Waiting for provider availability"))
+          : resolve(msg("Reset time unavailable; retry manually"));
   if (!chatGptLimit) {
     return {
       id: `usage-limit-recovery:${runId}`,
@@ -157,7 +171,14 @@ function usageLimitRecoveryBannerItem(
   };
 }
 
-function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: RecoveryProps) {
+function RecoveryActions({
+  runId,
+  resetAt,
+  proxyRecoveryId,
+  recovery,
+  snoozedUntil,
+  onChange,
+}: RecoveryProps) {
   const m = useMessages();
   const gt = useGT();
   const [pendingAction, setPendingAction] = useState<"resume" | "snooze" | null>(null);
@@ -170,9 +191,12 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
   const resetPassed = useDeadlinePassed(resetAt === null ? null : Date.parse(resetAt));
   const snoozed =
     limitRecoveryOwnsSnooze({ runId, resetAt, recovery, snoozedUntil }) && !resetPassed;
+  const hasProxyRecovery =
+    Boolean(proxyRecoveryId) || (recovery?.runId === runId && recovery.source === "cliproxy");
+  const matchedRecovery = recovery?.runId === runId ? recovery : null;
   async function toggle(action: "resume" | "snooze") {
-    if (resetAt === null) return;
-    if (action === "snooze" && !snoozed && Date.parse(resetAt) <= Date.now()) {
+    if (resetAt === null && (!hasProxyRecovery || action === "snooze")) return;
+    if (action === "snooze" && resetAt !== null && !snoozed && Date.parse(resetAt) <= Date.now()) {
       toastManager.add({
         type: "error",
         title: m(msg("Could not snooze thread")),
@@ -187,6 +211,11 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
       await onChange({
         runId,
         resetAt,
+        ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
+        ...(matchedRecovery?.source !== undefined ? { source: matchedRecovery.source } : {}),
+        ...(matchedRecovery?.budgetBucket !== undefined
+          ? { budgetBucket: matchedRecovery.budgetBucket }
+          : {}),
         ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
       });
     } catch (cause) {
@@ -211,11 +240,13 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
             ? gt`Cancel auto-resume`
             : resetPassed
               ? gt`Resume now`
-              : gt`Resume at reset`}
+              : hasProxyRecovery
+                ? gt`Resume when available`
+                : gt`Resume at reset`}
       </InlineButton>
       <InlineButton
         touchTarget="padded"
-        disabled={pending || (!snoozed && resetPassed)}
+        disabled={pending || resetAt === null || (!snoozed && resetPassed)}
         onClick={() => void toggle("snooze")}
       >
         {pendingAction === "snooze"

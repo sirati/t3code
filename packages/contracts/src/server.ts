@@ -104,6 +104,28 @@ export const ServerProviderAuth = Schema.Struct({
 });
 export type ServerProviderAuth = typeof ServerProviderAuth.Type;
 
+export const LocalModelServingState = Schema.Literals(["serving", "queued", "inactive"]);
+export type LocalModelServingState = typeof LocalModelServingState.Type;
+
+export const LocalModelServingDetail = Schema.Struct({
+  phase: Schema.optional(Schema.NullOr(Schema.String)),
+  reason: Schema.optional(Schema.NullOr(Schema.String)),
+  queuePosition: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  inFlightRequests: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  heldRequests: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  estimatedStartAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+});
+export type LocalModelServingDetail = typeof LocalModelServingDetail.Type;
+
+export const ServerProviderLocalModelInfo = Schema.Struct({
+  provider: TrimmedNonEmptyString,
+  servingState: LocalModelServingState,
+  servingDetail: Schema.optional(LocalModelServingDetail),
+  contextLength: Schema.optional(PositiveInt),
+  maxOutputTokens: Schema.optional(PositiveInt),
+});
+export type ServerProviderLocalModelInfo = typeof ServerProviderLocalModelInfo.Type;
+
 export const ServerProviderModel = Schema.Struct({
   slug: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
@@ -121,6 +143,7 @@ export const ServerProviderModel = Schema.Struct({
   supportsTextGeneration: Schema.optional(Schema.Boolean),
   supportsAudioInput: Schema.optional(Schema.Boolean),
   capabilities: Schema.NullOr(ModelCapabilities),
+  localModel: Schema.optional(ServerProviderLocalModelInfo),
 });
 export type ServerProviderModel = typeof ServerProviderModel.Type;
 

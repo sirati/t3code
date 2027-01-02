@@ -54,6 +54,7 @@ import {
 } from "../../state/entities";
 import { MissingWorkspaceCard } from "./ThreadWorkspaceSheet";
 import type { useMissingWorkspace } from "./useThreadWorkspace";
+import { LocalModelQueueCard } from "./LocalModelQueueCard";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
 import { ThreadHandoffCard } from "./ThreadHandoffCard";
@@ -2399,6 +2400,14 @@ function ThreadDetailBody(
                       key={props.selectedThread.latestRun?.runId}
                       thread={props.selectedThread}
                       environmentId={props.environmentId}
+                    />
+                    <LocalModelQueueCard
+                      providers={props.serverConfig?.providers}
+                      modelSelection={props.selectedThread.modelSelection}
+                      isRunning={
+                        !props.draftMode &&
+                        (props.activeThreadBusy || props.dispatchingMessageId !== null)
+                      }
                     />
                     {!isCaptain ? (
                       <ChildThreadApprovals

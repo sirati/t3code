@@ -50,6 +50,7 @@ import {
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItemStatus,
   type OrchestrationV2ThreadHandoff,
+  OrchestrationV2UsageLimitInfo,
   isProviderNativeSubagentThread,
 } from "./orchestrationV2.ts";
 import {
@@ -183,6 +184,7 @@ export const OrchestratorMcpDelegatedTaskStatus = Schema.Literals([
   "starting",
   "running",
   "waiting",
+  "usage_limited",
   "completed",
   "failed",
   "cancelled",
@@ -291,6 +293,8 @@ export const orchestratorMcpThreadMovedTo = ({
 // Set only on results for still-running tasks whose completion will wake the parent.
 export const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT =
   "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left.";
+export const ORCHESTRATOR_MCP_USAGE_LIMITED_TASK_NEXT =
+  "Child hit a usage limit and auto-resume is armed; completion wakes this thread after it resumes. Do not retry or poll it.";
 // A string, not a literal: linked environments on other versions send their own wording.
 const OrchestratorMcpRunningTaskNext = Schema.String;
 
@@ -315,7 +319,13 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
     description:
       "starting means the child's provider has not started its turn yet, so no work has begun.",
   }),
-  workState: Schema.Literals(["working", "waiting_for_children", "result_available"]),
+  workState: Schema.Literals([
+    "working",
+    "waiting_for_children",
+    "usage_limited",
+    "result_available",
+  ]),
+  usageLimit: Schema.optional(OrchestrationV2UsageLimitInfo),
   hasPendingChildRuns: Schema.Boolean,
   latestTerminalRunId: Schema.NullOr(RunId),
   latestTerminalStatus: Schema.NullOr(OrchestratorMcpTerminalDelegatedTaskStatus),
@@ -438,6 +448,7 @@ export type OrchestratorMcpCreateThreadsResult = typeof OrchestratorMcpCreateThr
 
 export const OrchestratorMcpThreadStatus = Schema.Union([
   Schema.Literal("idle"),
+  Schema.Literal("usage_limited"),
   OrchestrationV2RunStatus,
 ]);
 export type OrchestratorMcpThreadStatus = typeof OrchestratorMcpThreadStatus.Type;
@@ -480,7 +491,7 @@ export const OrchestratorMcpThreadListInput = Schema.Struct({
   allProjects: Schema.optional(Schema.Boolean),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
   statuses: Schema.optional(
-    Schema.Array(OrchestratorMcpThreadStatus).check(Schema.isMaxLength(10)),
+    Schema.Array(OrchestratorMcpThreadStatus).check(Schema.isMaxLength(12)),
   ),
   titleContains: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
   settled: Schema.optional(Schema.Boolean),
@@ -530,6 +541,7 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
   status: OrchestratorMcpThreadStatus,
+  usageLimit: Schema.optional(OrchestrationV2UsageLimitInfo),
   latestRunId: Schema.NullOr(RunId),
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
@@ -626,6 +638,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
   status: OrchestratorMcpThreadStatus,
+  usageLimit: Schema.optional(OrchestrationV2UsageLimitInfo),
   latestRunId: Schema.NullOr(RunId),
   lastErrorClass: OrchestrationV2ThreadShell.fields.lastErrorClass,
   /** The latest run's failure code. Only for clients outside a thread, and missing from older peers. */
@@ -676,7 +689,8 @@ export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Typ
 export const OrchestratorMcpThreadRun = Schema.Struct({
   runId: RunId,
   ordinal: PositiveInt,
-  status: OrchestrationV2RunStatus,
+  status: Schema.Union([OrchestrationV2RunStatus, Schema.Literal("usage_limited")]),
+  usageLimit: Schema.optional(OrchestrationV2UsageLimitInfo),
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
@@ -841,6 +855,7 @@ export const OrchestratorMcpThreadWaitResult = Schema.Struct({
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpThreadStatus,
+  usageLimit: Schema.optional(OrchestrationV2UsageLimitInfo),
   timedOut: Schema.Boolean,
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
   /** With untilDelegatedWorkSettled, once settled: the run whose reply is the thread's result. */

@@ -4,6 +4,7 @@ import type { EnvironmentScopeRequiredError } from "@t3tools/contracts/environme
 import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   WORKSPACE_PROFILES_CAPABILITY,
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
 } from "@t3tools/contracts/environment";
 import {
   EnvironmentHttpApi,
@@ -143,7 +144,10 @@ const remoteApiBaseUrl = (httpBaseUrl: string): string => {
 // outside the CORS allowlist fails the preflight to other servers.
 const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration/");
 
-const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [WORKSPACE_PROFILES_CAPABILITY] as const;
+const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
+  WORKSPACE_PROFILES_CAPABILITY,
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
+] as const;
 
 /** The URL an orchestration request sends, for signing; other URLs are returned as is. */
 export const withProxyLimitRecoveryCapability = (url: string): string => {

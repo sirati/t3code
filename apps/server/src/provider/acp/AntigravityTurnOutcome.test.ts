@@ -177,8 +177,10 @@ const QUOTED_NOTICE = Buffer.from(
 );
 const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
-const failureOf = <A>(outcome: A | "completed") =>
-  outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
+const failureOf = <A>(outcome: A | "completed" | "in_progress") =>
+  outcome === "completed" || outcome === "in_progress"
+    ? assert.fail(`expected no ${outcome} outcome`)
+    : outcome;
 
 describe("watchAntigravityPromptOutcome", () => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>
@@ -703,21 +705,32 @@ describe("watchAntigravityPromptOutcome", () => {
           ]),
           "completed",
         );
-        assert.isUndefined(
+        assert.equal(
           yield* runRetired([
             [USER_INPUT, 3, 0, Buffer.from("Run command")],
             [PLANNER_RESPONSE, 3, 0, toolCallPlannerPayload],
           ]),
+          "in_progress",
           "a DONE planner response that issued tool calls has not finished the turn",
         );
-        assert.isUndefined(
+        assert.equal(
           yield* runRetired([
             [USER_INPUT, 3, 0, Buffer.from("Still thinking")],
             [PLANNER_RESPONSE, 2, 0, finalPlannerPayload],
           ]),
+          "in_progress",
         );
-        assert.isUndefined(
+        assert.equal(
+          yield* runRetired([
+            [USER_INPUT, 3, 0, Buffer.from("Compacting")],
+            [TOOL, 3, 0, Buffer.from("checkpoint")],
+          ]),
+          "in_progress",
+        );
+        assert.isUndefined(yield* runRetired([]));
+        assert.equal(
           yield* runRetired([[PLANNER_RESPONSE, 3, 0, finalPlannerPayload]], true),
+          "in_progress",
           "a steered prompt's final reply counts only after agy reads the steer",
         );
         assert.equal(
@@ -731,12 +744,22 @@ describe("watchAntigravityPromptOutcome", () => {
           "completed",
         );
 
-        assert.isUndefined(
+        assert.equal(
           yield* runRetired([
             [USER_INPUT, 3, 0, protoField(19, protoField(2, Buffer.from("Explain /compact")))],
             [CHECKPOINT, 3, 0, Buffer.alloc(0)],
           ]),
+          "in_progress",
           "the model still replies after an automatic compaction",
+        );
+        assert.equal(
+          yield* runRetired([
+            [USER_INPUT, 3, 0, Buffer.from("Continue")],
+            [PLANNER_RESPONSE, 3, 0, finalPlannerPayload],
+            [CHECKPOINT, 3, 0, Buffer.alloc(0)],
+          ]),
+          "in_progress",
+          "an automatic compaction after a planner response has not finished the turn",
         );
 
         // agy writes the reply to field 1. Only whitespace there is blank; a missing field is not.

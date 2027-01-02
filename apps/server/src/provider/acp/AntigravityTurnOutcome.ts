@@ -552,7 +552,9 @@ type PromptOutcomeCheck = (
     readonly retired?: boolean;
     readonly hasBackgroundWork?: Effect.Effect<boolean>;
   },
-) => Effect.Effect<ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed">;
+) => Effect.Effect<
+  ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed" | "in_progress"
+>;
 
 interface PromptBaseline {
   readonly root: string;
@@ -805,8 +807,15 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     const failure = turnFailure(result.stopReason, step, now, sessionStuck);
     if (failure !== undefined) return failure;
     if (step?.blankReply === true && result.stopReason === "end_turn") return BLANK_REPLY;
-    // The prompt finished but session/prompt never answered.
-    return retired && step?.promptFinished === true ? ("completed" as const) : undefined;
+    if (retired) {
+      if (step !== undefined && step.status !== null) {
+        // The prompt finished without session/prompt answering, or the trajectory still shows an
+        // open or non-final step (tool call, automatic compaction checkpoint, or pending steer).
+        return step.promptFinished ? ("completed" as const) : ("in_progress" as const);
+      }
+      return undefined;
+    }
+    return undefined;
   });
   promptBaselines.set(check, {
     root: before.root,

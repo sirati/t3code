@@ -2,6 +2,7 @@ import type { McpStdioTransport } from "@t3tools/contracts/agentTools";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
@@ -48,13 +49,83 @@ const parseCatalog = Schema.decodeUnknownOption(Catalog);
 type Catalog = typeof Catalog.Type;
 const pageKey = (message: Message) => JSON.stringify([message.method, message.params?.cursor]);
 
+export interface StdioKeeperHandle {
+  readonly socket: string;
+  readonly unit: string | null;
+  readonly onExit?: (detached: boolean) => void;
+}
+
+export interface KeptStdioSnapshot {
+  readonly server: {
+    readonly name: string;
+    readonly fromClaude?: boolean;
+  };
+  readonly socket: string | null;
+  readonly unit: string | null;
+  readonly sessionId: string;
+  readonly initialized: boolean;
+  readonly catalog?: Catalog | undefined;
+  readonly handshake?: Record<string, unknown> | undefined;
+  readonly stateless: boolean;
+  readonly pages: Record<string, Record<string, unknown>>;
+  readonly pending: ReadonlyArray<string>;
+}
+
+export interface KeptSharedStdioSnapshot {
+  readonly server: {
+    readonly name: string;
+  };
+  readonly cwd?: string | undefined;
+  readonly newestSessionId?: string | undefined;
+  readonly clients: ReadonlyArray<KeptStdioSnapshot>;
+}
+
+export interface DetachedStdioRoutes {
+  readonly stdio: Array<{ readonly id: string; readonly snapshot: KeptStdioSnapshot }>;
+  readonly sharedStdio: Array<{ readonly id: string; readonly snapshot: KeptSharedStdioSnapshot }>;
+}
+
+export interface SharedStdioRouteOptions {
+  readonly cwd?: string | undefined;
+  readonly newestSessionId?: string | undefined;
+  readonly restored?:
+    | ReadonlyArray<{
+        readonly sessionId: string;
+        readonly route: StdioRoute;
+      }>
+    | undefined;
+}
+
+export interface RestoredStdioRoute {
+  readonly sessionId: string;
+  readonly initialized: boolean;
+  readonly stateless: boolean;
+  readonly fromClaude?: boolean | undefined;
+  readonly handshake?: Record<string, unknown> | undefined;
+  readonly pages?: Record<string, Record<string, unknown>> | undefined;
+  readonly pending?: ReadonlyArray<string> | undefined;
+  readonly attach?:
+    | ((push: (message: Message) => void) => ReturnType<typeof connectStdio>)
+    | undefined;
+}
+
 export function connectStdio(
   child: ReturnType<LaunchedChild.Spawn | typeof SpawnWorker.spawnPiped>,
   push: (message: Message) => void,
+  keeper?: StdioKeeperHandle,
 ) {
   const pending = new Map<Message["id"], ReturnType<typeof Promise.withResolvers<Message>>>();
   let closed = false;
+  let detached = false;
   let job: WindowsKillJob | undefined;
+  const exited = Promise.withResolvers<boolean>();
+  let exitSettled = false;
+  const markExited = (wasDetached: boolean) => {
+    if (exitSettled) return;
+    exitSettled = true;
+    keeper?.onExit?.(wasDetached);
+    exited.resolve(wasDetached);
+  };
   if ("killsTree" in child) {
     child.once("spawn", () => {
       if (child.pid) job = windowsKillJob(child.pid);
@@ -91,11 +162,61 @@ export function connectStdio(
         ),
       );
   };
+  const detach = async (): Promise<boolean> => {
+    if (keeper === undefined) return false;
+    if (detached) return true;
+    if (closed) return false;
+    if (child.pid === undefined) {
+      closed = true;
+      for (const request of pending.values()) request.reject(new Error("MCP server detached"));
+      pending.clear();
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      markExited(false);
+      return false;
+    }
+    detached = true;
+    closed = true;
+    for (const request of pending.values()) request.reject(new Error("MCP server detached"));
+    pending.clear();
+    try {
+      process.kill(child.pid, "SIGUSR1");
+    } catch {
+      detached = false;
+      markExited(false);
+      return false;
+    }
+    return await Effect.runPromise(
+      Effect.promise(() => exited.promise).pipe(
+        Effect.timeoutOption("5 seconds"),
+        Effect.map(Option.getOrElse(() => false)),
+      ),
+    );
+  };
   // Allow a buffered final reply to drain, but a helper may keep stdout open after a crash.
-  child.once("exit", () => {
+  child.once("exit", (code, signal) => {
+    const wasDetached = detached || code === 75 || signal === "SIGUSR1";
+    if (wasDetached) {
+      detached = true;
+      closed = true;
+      for (const request of pending.values()) request.reject(new Error("MCP server detached"));
+      pending.clear();
+      markExited(true);
+      return;
+    }
+    markExited(false);
     if (!closed) Effect.runFork(Effect.delay(Effect.sync(close), "2 seconds"));
   });
-  child.once("error", close).once("close", close);
+  child
+    .once("error", () => {
+      markExited(detached);
+      close();
+    })
+    .once("close", () => {
+      markExited(detached);
+      close();
+    });
   child.stdin!.on("error", close);
   // Only LF frames MCP messages. JSON strings can contain literal U+2028 and U+2029.
   let partial = "";
@@ -158,18 +279,32 @@ export function connectStdio(
     ask,
     initialize,
     close,
+    detach,
+    keeper: keeper === undefined ? undefined : { socket: keeper.socket, unit: keeper.unit },
     get closed() {
       return closed;
     },
   };
 }
 
-type Connection = ReturnType<typeof connectStdio>;
-export type Connect = (push: (message: Message) => void) => Connection | Promise<Connection>;
+export interface StdioConnection {
+  readonly send: (message: Message) => void;
+  readonly ask: (message: Message, signal?: AbortSignal) => Promise<Message>;
+  readonly initialize: (message: Message) => Promise<NonNullable<Message["result"]>>;
+  readonly close: () => void;
+  readonly detach?: (() => Promise<boolean>) | undefined;
+  readonly keeper?: { readonly socket: string; readonly unit: string | null } | undefined;
+  readonly closed: boolean;
+}
+
+export type Connect = (
+  push: (message: Message) => void,
+) => StdioConnection | Promise<StdioConnection>;
 
 export interface StdioServer {
   name: string;
   transport: McpStdioTransport;
+  readonly fromClaude?: boolean | undefined;
 }
 
 export class StdioRoutes extends Map<string, StdioRoute | SharedStdioRoute> {
@@ -179,6 +314,26 @@ export class StdioRoutes extends Map<string, StdioRoute | SharedStdioRoute> {
       route.close();
       this.delete(id);
     }
+  }
+
+  async detachAllForReload(): Promise<DetachedStdioRoutes> {
+    const entries = [...this.entries()];
+    this.clear();
+    const stdio: Array<{ readonly id: string; readonly snapshot: KeptStdioSnapshot }> = [];
+    const sharedStdio: Array<{ readonly id: string; readonly snapshot: KeptSharedStdioSnapshot }> =
+      [];
+    await Promise.all(
+      entries.map(async ([id, route]) => {
+        if (route.shared) {
+          const snapshot = await route.detachForReload();
+          if (snapshot !== undefined) sharedStdio.push({ id, snapshot });
+          return;
+        }
+        const snapshot = await route.detachForReload();
+        if (snapshot !== undefined) stdio.push({ id, snapshot });
+      }),
+    );
+    return { stdio, sharedStdio };
   }
 }
 
@@ -211,13 +366,18 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
   startupMs = 30_000,
   save?: (catalog: Catalog, complete: boolean) => Effect.Effect<void, E>,
   refresh = true,
+  restored?: RestoredStdioRoute,
 ) {
   const expired = HttpServerResponse.empty({ status: 404 });
   let disposed = false;
   let latest = initial;
+  const fromClaude = restored?.fromClaude === true;
+  let initialRestored = restored;
   const open = Effect.gen(function* () {
+    const restoredState = initialRestored;
+    initialRestored = undefined;
     const catalog = latest;
-    const session = nextSession();
+    const session = restoredState?.sessionId ?? nextSession();
     const events = yield* Queue.dropping<Uint8Array, Cause.Done>(256);
     const notices = new Map<string, Uint8Array>();
     const listen = Stream.fromQueue(events).pipe(
@@ -232,18 +392,31 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
     const progress = new Map<unknown, typeof events>();
     const encode = (message: object) =>
       new TextEncoder().encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`);
-    let hello: Message | undefined;
+    let hello: Message | undefined = restoredState?.initialized
+      ? {
+          jsonrpc: "2.0",
+          id: 1,
+          method: restoredState.stateless ? "server/discover" : "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "t3-code", version: "1.0.0" },
+          },
+        }
+      : undefined;
     let attempted: "server/discover" | "initialize" | undefined;
-    let dropped: Connection | undefined;
-    let stateless = catalog?.stateless ?? false;
-    let handshake: Message["result"];
-    let lastHandshake: Message["result"] = catalog?.handshake;
-    const pages: Record<string, unknown> = { ...catalog?.pages };
+    let dropped: StdioConnection | undefined;
+    let stateless = restoredState?.stateless ?? catalog?.stateless ?? false;
+    let handshake: Message["result"] = restoredState?.handshake;
+    let lastHandshake: Message["result"] = restoredState?.handshake ?? catalog?.handshake;
+    const pages: Record<string, unknown> = { ...catalog?.pages, ...restoredState?.pages };
     // Partial updates must not extend the lifetime of the untouched lists.
     let unrefreshed = new Set(Object.keys(pages));
     // Publish a refresh only after every requested list has a replacement.
     // A change notification invalidates the previous request until Claude asks again.
-    const pending = new Map<string, Message | undefined>();
+    const pending = new Map<string, Message | undefined>(
+      (restoredState?.pending ?? []).map((method) => [method, undefined] as const),
+    );
     let calls = 0;
     let closed = false;
     const writes = yield* Semaphore.make(1);
@@ -296,7 +469,7 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       writes.withPermits(1),
     );
     let subscription: Message | undefined;
-    let live: ReturnType<typeof connectStdio> | undefined;
+    let live: StdioConnection | undefined;
     let ready: Promise<typeof live> | undefined;
     let listeners = 0;
     let listened = false;
@@ -305,13 +478,57 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       if (closed || disposed) throw new Error("MCP session ended");
       const seen = rests;
       const child = await connect(push);
-      if (closed || disposed || signal.aborted || seen !== rests) child.close();
+      if (closed || disposed || signal.aborted || seen !== rests) {
+        child.close();
+        throw new Error("MCP session ended");
+      }
       return child;
     };
     const close = () => {
       closed = true;
       live?.close();
       Queue.endUnsafe(events);
+    };
+    const detachForReload = async (): Promise<KeptStdioSnapshot | undefined> => {
+      if (closed) return undefined;
+      closed = true;
+      Queue.endUnsafe(events);
+      let socket: string | null = null;
+      let unit: string | null = null;
+      if (live !== undefined && !live.closed) {
+        if (live.keeper !== undefined && live.detach !== undefined) {
+          const ok = await live.detach();
+          if (ok) {
+            socket = live.keeper.socket;
+            unit = live.keeper.unit;
+          } else {
+            live.close();
+          }
+        } else {
+          live.close();
+        }
+      }
+      if (socket === null && !hello) return undefined;
+      const currentCatalog = Option.getOrUndefined(
+        parseCatalog({ handshake: handshake ?? lastHandshake, stateless, pages }),
+      );
+      return {
+        server: {
+          name: server.name,
+          fromClaude,
+        },
+        socket,
+        unit,
+        sessionId: session,
+        initialized: !!hello,
+        ...(currentCatalog === undefined ? {} : { catalog: currentCatalog }),
+        ...(handshake === undefined ? {} : { handshake }),
+        stateless,
+        pages: Object.fromEntries(
+          Object.entries(pages).filter(([, value]) => Predicate.isReadonlyObject(value)),
+        ) as Record<string, Record<string, unknown>>,
+        pending: [...pending.keys()],
+      };
     };
     const push = (event: Message) => {
       if (closed) return;
@@ -341,9 +558,13 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
           error: { code: -32000, message: "MCP client event stream unavailable." },
         });
     };
+    if (restoredState?.attach !== undefined) {
+      live = restoredState.attach(push);
+      ready = Promise.resolve(live);
+    }
     // All concurrent requests share one bounded handshake. The caller owns the tool deadline.
     const start = (init: Message) => {
-      let connection: Connection | undefined;
+      let connection: StdioConnection | undefined;
       const seen = rests;
       return Effect.tryPromise({
         try: async (signal) => {
@@ -627,6 +848,7 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       session,
       post,
       close,
+      detachForReload,
       initialized: () => !!hello,
       failed: () => ready !== undefined && live === undefined,
       busy: () => calls > 0,
@@ -671,7 +893,8 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
   });
   return {
     ...server,
-    shared: false,
+    ...(fromClaude ? { fromClaude: true } : {}),
+    shared: false as const,
     handle,
     failed: () => current.failed(),
     busy: () => current.busy(),
@@ -688,6 +911,11 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
     close: () => {
       disposed = true;
       current.close();
+    },
+    detachForReload: async () => {
+      if (disposed) return undefined;
+      disposed = true;
+      return await current.detachForReload();
     },
   };
 });
@@ -706,10 +934,14 @@ const CLIENT_IDLE_CHECKS = 20;
 export const makeSharedStdioRoute = Effect.fn("McpGateway.makeSharedStdioRoute")(function* (
   server: StdioServer,
   open: Effect.Effect<StdioRoute>,
+  options?: SharedStdioRouteOptions,
 ) {
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const expired = HttpServerResponse.empty({ status: 404 });
   const clients = new Map<string, { readonly route: StdioRoute; uses: number }>();
+  const idleFibers = new Map<string, Fiber.Fiber<void, never>>();
+  let currentOpen = open;
+  let currentCwd = options?.cwd;
   let disposed = false;
   let newest: string | undefined;
   // Without a saved list the first request starts the server, before its client has a session.
@@ -718,6 +950,12 @@ export const makeSharedStdioRoute = Effect.fn("McpGateway.makeSharedStdioRoute")
   const stopOpening = () => {
     stops++;
     for (const route of opening) route.close();
+  };
+  const stopIdleFibers = () => {
+    for (const fiber of idleFibers.values()) {
+      runFork(Fiber.interrupt(fiber));
+    }
+    idleFibers.clear();
   };
   // Clients keep their sessions: many never open another after losing one.
   const rest = Effect.sync(() => {
@@ -738,6 +976,31 @@ export const makeSharedStdioRoute = Effect.fn("McpGateway.makeSharedStdioRoute")
         route.rest();
     }
   });
+  const startIdleFiber = (sessionId: string) => {
+    let fiber: Fiber.Fiber<void, never> | undefined;
+    fiber = runFork(
+      restWhenAbandoned(sessionId).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (fiber !== undefined && idleFibers.get(sessionId) === fiber) {
+              idleFibers.delete(sessionId);
+            }
+          }),
+        ),
+      ),
+    );
+    idleFibers.set(sessionId, fiber);
+  };
+  if (options?.restored !== undefined) {
+    for (const { sessionId, route } of options.restored) {
+      clients.set(sessionId, { route, uses: 0 });
+      startIdleFiber(sessionId);
+    }
+    newest =
+      options.newestSessionId !== undefined && clients.has(options.newestSessionId)
+        ? options.newestSessionId
+        : options.restored.at(-1)?.sessionId;
+  }
   const handle = Effect.fn("McpGateway.sharedStdioRequest")(function* (
     method: string,
     id: string | undefined,
@@ -750,6 +1013,11 @@ export const makeSharedStdioRoute = Effect.fn("McpGateway.makeSharedStdioRoute")
       client.uses++;
       if (method !== "DELETE") return yield* client.route.handle(method, id, body);
       clients.delete(id);
+      const idleFiber = idleFibers.get(id);
+      if (idleFiber !== undefined) {
+        idleFibers.delete(id);
+        runFork(Fiber.interrupt(idleFiber));
+      }
       client.route.close();
       return HttpServerResponse.empty({ status: 204 });
     }
@@ -764,7 +1032,7 @@ export const makeSharedStdioRoute = Effect.fn("McpGateway.makeSharedStdioRoute")
       });
     if (message.method !== "initialize") return expired;
     const seen = stops;
-    const route = yield* open;
+    const route = yield* currentOpen;
     if (seen !== stops) {
       route.close();
       return expired;
@@ -781,21 +1049,49 @@ export const makeSharedStdioRoute = Effect.fn("McpGateway.makeSharedStdioRoute")
     }
     clients.set(session, { route, uses: 0 });
     newest = session;
-    runFork(restWhenAbandoned(session));
+    startIdleFiber(session);
     return response;
   });
   return {
     ...server,
-    shared: true,
+    shared: true as const,
     handle,
     failed: () => Array.from(clients.values()).some(({ route }) => route.failed()),
     reset: rest,
     reconnect: rest,
+    rebindOpen: (nextOpen: Effect.Effect<StdioRoute>, nextCwd?: string) => {
+      currentOpen = nextOpen;
+      if (nextCwd !== undefined) {
+        currentCwd = nextCwd;
+      }
+    },
     close: () => {
       disposed = true;
       stopOpening();
+      stopIdleFibers();
       for (const { route } of clients.values()) route.close();
       clients.clear();
+    },
+    detachForReload: async (): Promise<KeptSharedStdioSnapshot | undefined> => {
+      if (disposed) return undefined;
+      disposed = true;
+      stopOpening();
+      const entries = [...clients.entries()];
+      clients.clear();
+      stopIdleFibers();
+      const snapshots = (
+        await Promise.all(entries.map(([, { route }]) => route.detachForReload()))
+      ).filter((snapshot): snapshot is KeptStdioSnapshot => snapshot !== undefined);
+      return {
+        server: {
+          name: server.name,
+        },
+        ...(currentCwd === undefined ? {} : { cwd: currentCwd }),
+        ...(newest !== undefined && snapshots.some((snapshot) => snapshot.sessionId === newest)
+          ? { newestSessionId: newest }
+          : {}),
+        clients: snapshots,
+      };
     },
   };
 });

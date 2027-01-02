@@ -110,6 +110,13 @@ const aptOffered = Effect.fn("browserSetup.aptOffered")(function* (names: Readon
 
 const installedBrowser = Effect.fn("browserSetup.installedBrowser")(function* (baseDir: string) {
   const fs = yield* FileSystem.FileSystem;
+  const env = yield* HostProcess.Environment;
+  const configured = env[PreviewBrowser.PREVIEW_BROWSER_PATH_ENV]?.trim();
+  if (configured) {
+    return (yield* fs.exists(configured).pipe(Effect.orElseSucceed(() => false)))
+      ? Option.some(configured)
+      : Option.none<string>();
+  }
   const path = yield* Path.Path;
   const root = path.join(baseDir, "tools", "chrome-headless-shell");
   // Shared homes can retain an older release. Check the one the server launches first.

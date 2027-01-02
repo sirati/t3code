@@ -10,6 +10,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   resolveProviderInstanceEnabled,
 } from "@t3tools/contracts/settings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { replaceHiddenModel } from "@t3tools/shared/listedModels";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
@@ -37,6 +38,7 @@ import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { flushCompileCache } from "./compileCache.ts";
 import * as Keybindings from "./keybindings.ts";
+import * as McpGateway from "./mcp/McpGateway.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
@@ -44,6 +46,8 @@ import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1Threa
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
+import * as ProviderTurnStartService from "./orchestration-v2/ProviderTurnStartService.ts";
+import * as SessionKeeper from "./provider/SessionKeeper.ts";
 import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
@@ -550,6 +554,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const milestones = yield* OrchestrationMilestones.OrchestrationMilestones;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const providerTurnStart = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderTurnStartService.ProviderTurnStartServiceV2),
+  );
   const devices = yield* DeviceService.DeviceService;
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
   const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
@@ -558,10 +565,21 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const random = yield* SecureRandom.SecureRandom;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
   const healthTelemetry = yield* Effect.serviceOption(HealthTelemetry.HealthTelemetry);
+  const sessionKeeper = Option.getOrUndefined(
+    yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
+  );
+  const mcpGateway = Option.getOrUndefined(yield* Effect.serviceOption(McpGateway.McpGateway));
+  const projectionStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+  );
+  const hostEnv = yield* HostProcess.Environment;
 
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
   const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+  const reattachKeptFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+  const handoverCleanupFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+  let mcpGatewayHydrated = false;
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
@@ -573,6 +591,34 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           cause: "Server runtime is shutting down.",
         }),
       );
+      const reattachFiber = yield* Ref.getAndSet(reattachKeptFiber, null);
+      if (reattachFiber !== null) {
+        yield* Fiber.interrupt(reattachFiber).pipe(Effect.ignore);
+      }
+      const cleanupFiber = yield* Ref.getAndSet(handoverCleanupFiber, null);
+      if (cleanupFiber !== null) {
+        yield* Fiber.interrupt(cleanupFiber).pipe(Effect.ignore);
+      }
+      // Before anything stops or interrupts turns: busy and live idle sessions keep running in their keepers.
+      if (sessionKeeper !== undefined) {
+        const keptThreads = yield* sessionKeeper.detachBusy;
+        if (
+          mcpGateway?.detachForReload !== undefined &&
+          (mcpGatewayHydrated || mcpGateway.hasPendingKept?.() !== true)
+        ) {
+          const keptMcpThreads = new Set<ThreadId>([
+            ...keptThreads,
+            ...(sessionKeeper.keptMcpThreadIds?.() ?? []),
+          ]);
+          yield* mcpGateway.detachForReload(keptMcpThreads).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to detach kept MCP gateway bindings for reload", {
+                cause: Cause.pretty(cause),
+              }),
+            ),
+          );
+        }
+      }
       const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
@@ -646,6 +692,201 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         },
       });
     }
+    const reattachSingleKeptSession = Effect.fn("ServerRuntimeStartup.reattachKeptSession")(
+      function* (
+        keeper: SessionKeeper.SessionKeeperShape,
+        reattach: NonNullable<
+          ProviderTurnStartService.ProviderTurnStartServiceV2Shape["reattachKept"]
+        >,
+        keptSession: SessionKeeper.KeptSession,
+      ) {
+        const consumers: ReadonlyArray<SessionKeeper.KeptConsumer> =
+          keptSession.consumers !== undefined && keptSession.consumers.length > 0
+            ? keptSession.consumers
+            : [
+                {
+                  threadId: keptSession.threadId,
+                  providerThreadId: keptSession.providerThreadId,
+                  nativeTurnIds: keptSession.nativeTurnIds,
+                },
+              ];
+        const allSessionThreads = [...new Set(consumers.map((consumer) => consumer.threadId))];
+        const settledAdoptedThreads = new Set<ThreadId>();
+        const settledIdleThreads = new Set<ThreadId>();
+        const settledLegacyThreads = new Set<ThreadId>();
+        // Each consumer has its own 30s timeout inside reattachKept; scale the outer ceiling so
+        // multi-consumer shared sessions never discard already-adopted consumers on a flat 30s cap.
+        const outerTimeout = Duration.seconds(Math.min(300, Math.max(35, consumers.length * 35)));
+        const result = yield* reattach(keptSession, {
+          onConsumerSettled: ({ threadId, outcome }) => {
+            if (outcome === "adopted") settledAdoptedThreads.add(threadId);
+            else if (outcome === "idle") settledIdleThreads.add(threadId);
+            else if (outcome === "legacy") settledLegacyThreads.add(threadId);
+          },
+        }).pipe(Effect.timeoutOption(outerTimeout));
+        const adoptedThreadIds = Option.isSome(result)
+          ? result.value.adoptedThreadIds
+          : [...settledAdoptedThreads];
+        const reattachedIdleThreadIds = Option.isSome(result)
+          ? result.value.reattachedIdleThreadIds
+          : [...settledIdleThreads];
+        const legacyConsumers = Option.isSome(result)
+          ? result.value.legacyFallbackConsumers
+          : consumers
+              .filter((consumer) => settledLegacyThreads.has(consumer.threadId))
+              .map((consumer) => ({
+                threadId: consumer.threadId,
+                providerThreadId: consumer.providerThreadId,
+                providerSessionId: keptSession.providerSessionId,
+                driver: keptSession.driver,
+              }));
+        const fallbackFailedThreads = Option.isSome(result)
+          ? result.value.failedThreadIds
+          : allSessionThreads.filter(
+              (threadId) =>
+                !settledAdoptedThreads.has(threadId) &&
+                !settledIdleThreads.has(threadId) &&
+                !settledLegacyThreads.has(threadId),
+            );
+        if (Option.isNone(result)) {
+          yield* Effect.logWarning("Timed out reattaching kept provider session", {
+            providerSessionId: keptSession.providerSessionId,
+            adoptedThreadIds,
+            reattachedIdleThreadIds,
+            threadIds: fallbackFailedThreads,
+          });
+          const failedSet = new Set(fallbackFailedThreads);
+          for (const consumer of consumers) {
+            if (!failedSet.has(consumer.threadId)) continue;
+            const orphan = keeper.reattachedTurns(
+              keptSession.providerSessionId,
+              consumer.providerThreadId,
+            );
+            if (orphan !== undefined) yield* orphan.release;
+            const orphanIdle = keeper.reattachedIdleConsumer?.(
+              keptSession.providerSessionId,
+              consumer.providerThreadId,
+            );
+            if (orphanIdle !== undefined) yield* orphanIdle.release;
+          }
+          if (
+            !keptSession.continueRun ||
+            consumers.some((consumer) => consumer.continueRun === false)
+          ) {
+            keeper.releaseIdleReattach?.(keptSession.providerSessionId);
+          }
+        } else if (adoptedThreadIds.length > 0 || reattachedIdleThreadIds.length > 0) {
+          yield* Effect.logInfo("Reattached kept provider session in place", {
+            providerSessionId: keptSession.providerSessionId,
+            adoptedThreadIds,
+            reattachedIdleThreadIds,
+          });
+        }
+        if (fallbackFailedThreads.length > 0) {
+          for (const threadId of fallbackFailedThreads) {
+            keeper.forgetKeptThread?.(threadId, keptSession.providerSessionId);
+          }
+          const hasLiveThreads =
+            adoptedThreadIds.length > 0 ||
+            reattachedIdleThreadIds.length > 0 ||
+            legacyConsumers.length > 0;
+          if (!hasLiveThreads) {
+            keeper.markSessionReattached?.(keptSession.providerSessionId, fallbackFailedThreads);
+          }
+          if (providerRuntimeRecovery.reconcileThreads !== undefined) {
+            yield* providerRuntimeRecovery
+              .reconcileThreads(fallbackFailedThreads, "startup")
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "Failed fallback recovery after kept session reattach failure",
+                    { threadIds: fallbackFailedThreads, cause: Cause.pretty(cause) },
+                  ),
+                ),
+              );
+          } else if (providerRuntimeRecovery.reconcileThread !== undefined) {
+            for (const threadId of fallbackFailedThreads) {
+              yield* providerRuntimeRecovery
+                .reconcileThread(threadId, "startup")
+                .pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning(
+                      "Failed fallback recovery after kept session reattach failure",
+                      { threadId, cause: Cause.pretty(cause) },
+                    ),
+                  ),
+                );
+            }
+          }
+        }
+        for (const legacy of legacyConsumers) {
+          if (keeper.offerLegacyContinuation !== undefined) {
+            yield* keeper.offerLegacyContinuation(legacy);
+          }
+        }
+        // Release per-session startup kept protection and unblock waiters for this session's threads.
+        keeper.markSessionReattached?.(keptSession.providerSessionId, allSessionThreads);
+      },
+    );
+
+    const scheduleKeptSessionReattach = Effect.gen(function* () {
+      if (sessionKeeper === undefined) return;
+      const reapOrphans = (sessionKeeper.reapOrphanKeepers ?? Effect.void).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to reap orphan session keepers after startup", {
+            cause: Cause.pretty(cause),
+          }),
+        ),
+      );
+      const reattach = providerTurnStart?.reattachKept;
+      if (reattach === undefined) {
+        const fiber = yield* runStartupPhase(
+          "orchestration-v2.kept-sessions.resume",
+          sessionKeeper.resumeKept.pipe(
+            Effect.andThen(Effect.sync(() => sessionKeeper.clearStartupKept?.())),
+            Effect.andThen(reapOrphans),
+            Effect.onInterrupt(() =>
+              Effect.sync(() => sessionKeeper.releasePendingReattachWaiters?.()),
+            ),
+            Effect.ensuring(Ref.set(reattachKeptFiber, null)),
+          ),
+        ).pipe(forkParkedFiber);
+        yield* Ref.set(reattachKeptFiber, fiber);
+        return;
+      }
+      // Claim pending sessions synchronously before activation/command readiness so per-thread
+      // reattach gates are armed before any client command or effect worker runs, while HTTP/WS
+      // and Tailscale Serve activate immediately without waiting for slow provider reattaches.
+      const keptSessions = sessionKeeper.takePendingResumeSessions?.() ?? [];
+      if (keptSessions.length === 0) {
+        sessionKeeper.clearStartupKept?.();
+        if (sessionKeeper.reapOrphanKeepers !== undefined) {
+          const fiber = yield* runStartupPhase(
+            "orchestration-v2.kept-sessions.reap-orphans",
+            reapOrphans.pipe(Effect.ensuring(Ref.set(reattachKeptFiber, null))),
+          ).pipe(forkParkedFiber);
+          yield* Ref.set(reattachKeptFiber, fiber);
+        }
+        return;
+      }
+      const fiber = yield* runStartupPhase(
+        "orchestration-v2.kept-sessions.reattach",
+        Effect.forEach(
+          keptSessions,
+          (keptSession) => reattachSingleKeptSession(sessionKeeper, reattach, keptSession),
+          { concurrency: 8, discard: true },
+        ).pipe(
+          Effect.andThen(Effect.sync(() => sessionKeeper.clearStartupKept?.())),
+          Effect.andThen(reapOrphans),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => sessionKeeper.releasePendingReattachWaiters?.()),
+          ),
+          Effect.ensuring(Ref.set(reattachKeptFiber, null)),
+        ),
+      ).pipe(forkParkedFiber);
+      yield* Ref.set(reattachKeptFiber, fiber);
+    });
+
     const { recovery, bootstrap: bootstrapTargets } = yield* runOrderedV2StartupPhases({
       importLegacyShells: runStartupPhase(
         "orchestration-v2.legacy-v1.import-shells",
@@ -657,7 +898,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           ),
         ),
       ),
-      recover: runStartupPhase("orchestration-v2.recovery", providerRuntimeRecovery.recover),
+      recover: runStartupPhase(
+        "orchestration-v2.recovery",
+        providerRuntimeRecovery.recover.pipe(Effect.tap(() => scheduleKeptSessionReattach)),
+      ),
       recoverDelegatedTasks: runStartupPhase(
         "orchestration-v2.delegated-tasks.recover",
         orchestrator.recoverDelegatedTasks,
@@ -785,6 +1029,30 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       yield* healthTelemetry.value.updateSettled(updateOutcome);
     }
 
+    if (mcpGateway?.hydrateKept !== undefined && mcpGateway.hasPendingKept?.() === true) {
+      yield* runStartupPhase(
+        "mcp-gateway.hydrate-kept",
+        Effect.gen(function* () {
+          const currentSettings = yield* serverSettings.getSettings;
+          yield* mcpGateway.hydrateKept!({
+            settings: currentSettings,
+            getThreadShell: (threadId) =>
+              projectionStore !== undefined
+                ? projectionStore.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null))
+                : Effect.succeed(null),
+            env: hostEnv,
+          });
+          mcpGatewayHydrated = true;
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to hydrate kept MCP gateway bindings", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+      );
+    }
+
     yield* Effect.logDebug("startup phase: publishing welcome event", {
       environmentId: environment.environmentId,
       cwd: welcomeBase.cwd,
@@ -823,6 +1091,24 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       }),
     );
     yield* Effect.logDebug("startup phase: complete");
+    const postStartupCleanup = Effect.all(
+      [
+        (mcpGateway?.reapOrphanKeepers ?? Effect.void).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to reap orphan MCP stdio keepers after startup", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+      ],
+      { concurrency: "unbounded", discard: true },
+    );
+    const cleanupFiber = yield* Effect.forkScoped(
+      runStartupPhase("handover.finalize-and-reap", postStartupCleanup).pipe(
+        Effect.ensuring(Ref.set(handoverCleanupFiber, null)),
+      ),
+    );
+    yield* Ref.set(handoverCleanupFiber, cleanupFiber);
     yield* flushCompileCache;
   }).pipe(
     Effect.withSpan("server.startup", {

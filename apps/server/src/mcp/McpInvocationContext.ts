@@ -19,7 +19,7 @@ import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
-const ALL_MCP_CAPABILITIES = [
+export const ALL_MCP_CAPABILITIES = [
   "preview",
   "orchestration",
   "worktree",
@@ -37,6 +37,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** Restored from a previous server for a kept subprocess still holding its original bearer token. */
+  readonly keptAcrossRestart?: boolean;
 }
 
 /** The MCP client name the `t3` CLI connects with. */

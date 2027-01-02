@@ -17,6 +17,7 @@ import {
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderMaintenanceManagedAction } from "@t3tools/provider-core/server/maintenance";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   NodeRuntimeUnavailableError,
@@ -94,6 +95,8 @@ import type {
   AntigravityAdapterRuntimeInput,
 } from "../../orchestration-v2/Adapters/AntigravityAdapter.ts";
 import { ProviderDriverError } from "../Errors.ts";
+import { makeAcpKeeperSpawner, unscopedAgentScope } from "../acpKeeper.ts";
+import { SessionKeeper } from "../SessionKeeper.ts";
 import {
   AntigravityProbeIncompatibility,
   makeAntigravityProvider,
@@ -451,6 +454,9 @@ export const AntigravityDriver: ProviderDriver<
     const credentialsPath = environment?.findLast(
       (entry) => entry.name.toUpperCase() === "GOOGLE_APPLICATION_CREDENTIALS",
     )?.value;
+    // With the session keeper on, agents outlive a server restart while they work.
+    const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
+    const keeperPath = sessionKeeper?.keeperPath;
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const auth: AntigravityAuthConfig = {
       authMethod: settings.authMethod,
@@ -852,6 +858,7 @@ export const AntigravityDriver: ProviderDriver<
         profileMcpCsrfToken,
         targetModel,
         initialModelSelection,
+        session,
         ...runtimeInput
       } = input;
       const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
@@ -867,14 +874,30 @@ export const AntigravityDriver: ProviderDriver<
         profileMcpCsrfToken === undefined
           ? {}
           : { ANTIGRAVITY_SERVER_CSRF_TOKEN: profileMcpCsrfToken };
+      const agentScope = yield* AgentScope;
+      const kept =
+        sessionKeeper === undefined || keeperPath === undefined || session === undefined
+          ? undefined
+          : makeAcpKeeperSpawner({
+              spawner,
+              keeper: sessionKeeper,
+              keeperPath,
+              agentScope,
+              threadId: yield* AgentScopeThreadId,
+              providerSessionId: session.providerSessionId,
+              driver: DRIVER,
+              activity: session.activity,
+              ...(session.onDetach === undefined ? {} : { onDetach: session.onDetach }),
+            });
       const { makeAntigravityAcpRuntime, spawnAcpAgent } = yield* loadAcpSupport;
       let sharedLogFile: string | undefined;
       let sharedCsrfToken: string | undefined;
       const mcpServers = (runtimeInput.httpMcpServers ?? []).filter(
         (server) => !profileMcpNames.includes(String(server.name)),
       );
+      const canShareProcess = options?.shareProcess === true && kept === undefined;
       const shared =
-        options?.shareProcess === true &&
+        canShareProcess &&
         antigravitySharesProcess({
           platform: hostPlatform,
           authMethod: auth.authMethod,
@@ -887,7 +910,7 @@ export const AntigravityDriver: ProviderDriver<
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
-        childProcessSpawner: spawner,
+        childProcessSpawner: kept ?? spawner,
         spawn: { ...spawn, env: { ...spawn.env, ...csrfEnvironment } },
         profileMcpNames,
         ...(shared === undefined
@@ -925,7 +948,13 @@ export const AntigravityDriver: ProviderDriver<
                   }),
                 ),
             }),
-      });
+      }).pipe(
+        // The keeper spawner scoped the agent already, in a scope that outlives the server.
+        Effect.provideService(
+          AgentScope,
+          kept === undefined ? agentScope : unscopedAgentScope(agentScope),
+        ),
+      );
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         // A launcher can select a different runtime based on the thread's environment.
         const observeVersion = executable.version === null && threadEnvironment === undefined;
@@ -1404,6 +1433,38 @@ export const AntigravityDriver: ProviderDriver<
               : Effect.void;
           },
           continuationRequests,
+          ...(sessionKeeper === undefined || keeperPath === undefined
+            ? {}
+            : {
+                keptTurn: ({ providerSessionId, providerThreadId }) =>
+                  Effect.sync(() => {
+                    const turns = sessionKeeper.reattachedTurns(
+                      providerSessionId,
+                      providerThreadId,
+                    );
+                    return turns === undefined
+                      ? undefined
+                      : {
+                          promptInFlight: turns.nativeTurnIds.length > 0,
+                          release: turns.release,
+                          isAlive: sessionKeeper.isSessionAlive(providerSessionId),
+                          ...(turns.consumer?.acpTurn === undefined
+                            ? {}
+                            : { acpTurn: turns.consumer.acpTurn }),
+                          ...(turns.acpBackground === undefined
+                            ? {}
+                            : { acpBackground: turns.acpBackground }),
+                        };
+                  }),
+                isDetaching: (providerSessionId) =>
+                  sessionKeeper.isDetaching?.(providerSessionId) === true,
+                releaseIdleKeptSession: (providerSessionId) =>
+                  sessionKeeper.takeIdleReattach?.(providerSessionId) ??
+                  sessionKeeper.releaseIdleReattach?.(providerSessionId),
+                isReattaching: (providerSessionId) =>
+                  sessionKeeper.peekReattach?.(providerSessionId) !== undefined ||
+                  sessionKeeper.whenReattached(providerSessionId) !== undefined,
+              }),
           nativeLogging: (threadId) =>
             makeNativeLogger({
               nativeEventLogger: loggers.native,

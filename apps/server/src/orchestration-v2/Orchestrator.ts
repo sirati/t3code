@@ -149,6 +149,7 @@ import {
   userFacingDispatchErrorMessage,
 } from "./UserFacingErrors.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import { ServerActivation, withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -2309,6 +2310,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
+  const sessionKeeper = Option.getOrUndefined(
+    yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
+  );
   const backgroundCompactions = yield* BackgroundCompactions;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -23478,6 +23482,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchCommandWithReceipt owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
+    if (sessionKeeper?.awaitThreadReattached !== undefined) {
+      if (
+        (command.type === "thread.fork" || command.type === "thread.merge_back") &&
+        command.sourceThreadId !== commandThreadId(command)
+      ) {
+        yield* sessionKeeper.awaitThreadReattached(command.sourceThreadId);
+      }
+      yield* sessionKeeper.awaitThreadReattached(commandThreadId(command));
+    }
     yield* eventSink.flushProviderEvents(commandReadThreadIds(command));
     // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
     // outside the locks its commit takes, so a fork right after a turn starts from that turn.
@@ -23624,6 +23637,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const interruptRunFollowingRestart: OrchestratorV2Shape["interruptRunFollowingRestart"] =
     Effect.fn("Orchestrator.interruptRunFollowingRestart")(function* (command) {
+      if (sessionKeeper?.awaitThreadReattached !== undefined) {
+        yield* sessionKeeper.awaitThreadReattached(command.threadId);
+      }
       return yield* threadDispatch.withLock(
         command.threadId,
         Effect.gen(function* () {

@@ -210,6 +210,7 @@ export function recoveryMatchesLatestRun(
 ): boolean {
   const recovery = thread.limitRecovery;
   if (!thread.latestRunId || recovery?.runId !== thread.latestRunId) return false;
+  if (recovery.source === "provider_error") return true;
   if ((recovery.proxyRecoveryId ?? null) !== (thread.proxyRecoveryId ?? null)) return false;
   if (recovery.source === "cliproxy") return true;
   return recovery.resetAt === (thread.usageLimitResetAt ?? null);
@@ -226,6 +227,7 @@ export function limitRecoveryCommand(
   if (
     thread.status !== "failed" ||
     thread.lastErrorClass !== "usage_limit" ||
+    thread.limitRecovery?.source === "provider_error" ||
     !thread.latestRunId ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||

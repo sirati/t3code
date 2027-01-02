@@ -180,6 +180,8 @@ const normalizeServerSettings = (
 export interface SettingsClient {
   readonly secretReferences: boolean;
   readonly httpUsageLimitSources?: boolean;
+  /** Client renders transient provider-error auto-retry natively instead of vanilla fallback. */
+  readonly providerErrorRecovery?: boolean;
 }
 
 export function redactServerSettingsForClient(

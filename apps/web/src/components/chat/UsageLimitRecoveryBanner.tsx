@@ -7,14 +7,18 @@ import type {
   OrchestrationV2LimitRecoveryUpdate,
 } from "@t3tools/contracts/orchestrationV2";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
-import { deadlineStore } from "@t3tools/client-runtime/clock";
-import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
+import { countdownSecondsStore, deadlineStore } from "@t3tools/client-runtime/clock";
+import {
+  formatProviderErrorRetryStatus,
+  isProviderErrorRecovery,
+  limitRecoveryOwnsSnooze,
+} from "@t3tools/client-runtime/state/thread-execution";
 import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@t3tools/shared/usageLimits";
-import { GaugeIcon } from "lucide-react";
-import { useState } from "react";
+import { GaugeIcon, RotateCcwIcon } from "lucide-react";
+import { useState, useSyncExternalStore } from "react";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { OpenAI } from "../Icons";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
@@ -90,11 +94,95 @@ export function useUsageLimitRecoveryBannerItem(
 ): ComposerBannerStackItem | null {
   const currentMessages = useMessages();
   const resolve = providedResolve ?? currentMessages;
+  const providerErrorActive =
+    props !== null &&
+    !props.settled &&
+    !props.requestPending &&
+    isProviderErrorRecovery(props.recovery) &&
+    props.recovery?.runId === props.runId &&
+    props.recovery.autoResume &&
+    props.resetAt !== null;
+  const countdownStore = countdownSecondsStore(
+    providerErrorActive && props !== null ? parseEpochMs(props.resetAt) : null,
+  );
+  const remainingSeconds = useSyncExternalStore(
+    countdownStore.subscribe,
+    countdownStore.getSnapshot,
+    countdownStore.getSnapshot,
+  );
   const displayAt = props === null ? null : limitRecoveryScheduleState(props).displayAt;
-  const resetPassed = useDeadlinePassed(props === null ? null : parseEpochMs(props.resetAt));
-  const displayPassed = useDeadlinePassed(parseEpochMs(displayAt));
+  const resetPassed = useDeadlinePassed(
+    props === null || providerErrorActive ? null : parseEpochMs(props.resetAt),
+  );
+  const displayPassed = useDeadlinePassed(providerErrorActive ? null : parseEpochMs(displayAt));
   if (props === null) return null;
+  if (providerErrorActive && props.resetAt !== null) {
+    return {
+      id: `provider-error-recovery:${props.runId}`,
+      variant: "warning",
+      group: "environment",
+      icon: <RotateCcwIcon />,
+      title: formatProviderErrorRetryStatus(remainingSeconds, resolve),
+      actions: (
+        <ProviderErrorRecoveryActions
+          key={`${props.runId}:${props.resetAt}`}
+          runId={props.runId}
+          resetAt={props.resetAt}
+          onChange={props.onChange}
+        />
+      ),
+    };
+  }
   return usageLimitRecoveryBannerItem({ ...props, resetPassed, displayPassed }, resolve);
+}
+
+function ProviderErrorRecoveryActions({
+  runId,
+  resetAt,
+  onChange,
+}: {
+  readonly runId: RunId;
+  readonly resetAt: string;
+  readonly onChange: (recovery: OrchestrationV2LimitRecoveryUpdate) => Promise<void>;
+}) {
+  const m = useMessages();
+  const gt = useGT();
+  const [pendingAction, setPendingAction] = useState<"retry_now" | "cancel" | null>(null);
+  const pending = pendingAction !== null;
+
+  async function act(action: "retry_now" | "cancel") {
+    setPendingAction(action);
+    try {
+      await onChange({
+        runId,
+        resetAt: action === "retry_now" ? new Date().toISOString() : resetAt,
+        source: "provider_error",
+        autoResume: action === "retry_now",
+        snooze: false,
+      });
+    } catch (cause) {
+      toastManager.add({
+        type: "error",
+        title:
+          action === "retry_now"
+            ? m(msg("Could not retry now"))
+            : m(msg("Could not cancel automatic retry")),
+        description: thrownErrorMessage(cause, m) ?? m(msg("An error occurred.")),
+      });
+    }
+    setPendingAction(null);
+  }
+
+  return (
+    <span className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1">
+      <InlineButton touchTarget="padded" disabled={pending} onClick={() => void act("retry_now")}>
+        {pendingAction === "retry_now" ? gt`Saving...` : gt`Retry now`}
+      </InlineButton>
+      <InlineButton touchTarget="padded" disabled={pending} onClick={() => void act("cancel")}>
+        {pendingAction === "cancel" ? gt`Saving...` : gt`Cancel`}
+      </InlineButton>
+    </span>
+  );
 }
 
 function usageLimitRecoveryBannerItem(

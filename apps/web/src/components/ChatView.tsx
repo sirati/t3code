@@ -147,6 +147,7 @@ import {
   presentProviderStarting,
   pendingProviderStartup,
   shellPendingBackgroundTasks,
+  isActiveProviderErrorRecovery,
   limitRecoveryOwnsSnooze,
   threadLimitNoticeResetAt,
 } from "@t3tools/client-runtime/state/thread-execution";
@@ -1310,10 +1311,22 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadShell === null
       ? NO_CAPTAIN_COUNTS
       : captainCounts(activeThreadShell, captainRequestThreads);
-  const limitRecoveryRun =
+  const usageLimitRecoveryRun =
     serverRuntime?.status === "failed" && serverRuntime.lastErrorClass === "usage_limit"
       ? (activeThreadShell?.latestRun ?? null)
       : null;
+  const providerErrorRecoveryRun =
+    usageLimitRecoveryRun === null &&
+    activeThreadShell !== null &&
+    isActiveProviderErrorRecovery({
+      status: serverRuntime?.status,
+      runId: activeThreadShell.latestRun?.runId,
+      settled: activeThreadShell.settledOverride === "settled",
+      recovery: activeThreadShell.limitRecovery,
+    })
+      ? (activeThreadShell.latestRun ?? null)
+      : null;
+  const limitRecoveryRun = usageLimitRecoveryRun ?? providerErrorRecoveryRun;
   const snoozedUntilMs = activeThreadShell?.snoozedUntil
     ? Date.parse(activeThreadShell.snoozedUntil)
     : null;
@@ -1330,7 +1343,7 @@ export default function ChatView(props: ChatViewProps) {
     snoozedUntil: activeThreadShell?.snoozedUntil,
   });
   const timelineThreadError =
-    limitRecoveryRun !== null && visibleThreadError === serverRuntime?.lastError
+    usageLimitRecoveryRun !== null && visibleThreadError === serverRuntime?.lastError
       ? null
       : visibleThreadError;
 

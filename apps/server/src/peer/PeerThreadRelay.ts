@@ -1,5 +1,6 @@
 import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
   PROXY_LIMIT_RECOVERY_CAPABILITY,
 } from "@t3tools/contracts/environment";
 import {
@@ -244,7 +245,10 @@ const make = Effect.gen(function* () {
         ...(input.acceptTextDeltas === true ? { textDeltas: "1" } : {}),
         ...(input.acceptCompactItemBodies === true ? { compactItemBodies: "1" } : {}),
         compactIds: "1",
-        [CLIENT_CAPABILITIES_QUERY_PARAM]: PROXY_LIMIT_RECOVERY_CAPABILITY,
+        [CLIENT_CAPABILITIES_QUERY_PARAM]: [
+          PROXY_LIMIT_RECOVERY_CAPABILITY,
+          PROVIDER_ERROR_RECOVERY_CAPABILITY,
+        ].join(","),
       }).pipe(
         Effect.map(({ label, response }) =>
           response.stream.pipe(

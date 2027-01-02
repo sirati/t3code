@@ -3,7 +3,7 @@ import {
   collectHttpQuotaSources,
   collectLimitAccounts,
   collectLimitPools,
-  limitPageWindows,
+  limitPagePools,
   type LimitAccount,
   type LimitPool,
   type LimitPoolMember,
@@ -60,6 +60,7 @@ import {
   cursorUsageWindowDetails,
   formatDuration,
   formatResetsIn,
+  limitPoolHeading,
   resetCreditChoices,
 } from "@t3tools/shared/usageLimitsCopy";
 
@@ -313,8 +314,8 @@ function ActiveSegmentPopover({
   readonly presentations: LimitPresentations;
   readonly now: number;
 }) {
-  const available = pools.some((pool) =>
-    limitPageWindows(pool, showOtherModels).windows.some((window) =>
+  const available = limitPagePools(pools, showOtherModels).some(({ windows }) =>
+    windows.some((window) =>
       window.members.some(
         (member) =>
           member.account.key === payload.account.key &&
@@ -813,20 +814,24 @@ function ExternalUsageInfo({ link }: { readonly link: ExternalUsageLink }) {
 
 function PoolSection({
   pool,
+  windows,
+  hasOtherModels,
   now,
   links,
   showOtherModels,
   onShowOtherModelsChange,
 }: {
   readonly pool: LimitPool;
+  readonly windows: readonly LimitPoolWindow[];
+  readonly hasOtherModels: boolean;
   readonly now: number;
   readonly showOtherModels: boolean;
   readonly onShowOtherModelsChange: (show: boolean) => void;
   readonly links: readonly ExternalUsageLink[];
 }) {
   const color = barColor(pool.driver);
-  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
-  const { windows, hasOtherModels } = limitPageWindows(pool, showOtherModels);
+  const providerLabel = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  const label = limitPoolHeading(pool, providerLabel);
   const gt = useGT();
   const m = useMessages();
   return (
@@ -911,7 +916,7 @@ export function UsageLimitsPooled({
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
-  const quotaSources = collectHttpQuotaSources(presentations);
+  const quotaSources = collectHttpQuotaSources(presentations, now);
   const notices = collectLimitNotices(presentations, m);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const unplacedLinks = externalLinks.filter(
@@ -928,17 +933,30 @@ export function UsageLimitsPooled({
         </p>
       ) : null}
       <SegmentPopoverContext value={segmentPopover}>
-        {pools.map((pool) => (
-          <Fragment key={pool.driver}>
-            <PoolSection
-              pool={pool}
-              now={now}
-              showOtherModels={showOtherModels}
-              onShowOtherModelsChange={saveShowOtherModels}
-              links={externalLinks.filter((link) => link.driver === pool.driver)}
-            />
-          </Fragment>
-        ))}
+        {limitPagePools(pools, showOtherModels).map(
+          ({ pool, windows, hasOtherModels }, index, visiblePools) => {
+            const isFirstPoolForDriver =
+              visiblePools.findIndex((candidate) => candidate.pool.driver === pool.driver) ===
+              index;
+            return (
+              <Fragment key={pool.id}>
+                <PoolSection
+                  pool={pool}
+                  windows={windows}
+                  hasOtherModels={hasOtherModels}
+                  now={now}
+                  showOtherModels={showOtherModels}
+                  onShowOtherModelsChange={saveShowOtherModels}
+                  links={
+                    isFirstPoolForDriver
+                      ? externalLinks.filter((link) => link.driver === pool.driver)
+                      : []
+                  }
+                />
+              </Fragment>
+            );
+          },
+        )}
       </SegmentPopoverContext>
       <Popover handle={segmentPopover} actionsRef={segmentPopoverActions}>
         {({ payload }) =>

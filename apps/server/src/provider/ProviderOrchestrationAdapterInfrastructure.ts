@@ -79,7 +79,4 @@ export const layer = Layer.mergeAll(
   layerIdAllocator,
   ProviderContinuationRequests.layer,
   // The Claude runner and Codex factory spawn through the keeper and start agents in their project's dev shell.
-).pipe(
-  Layer.provideMerge(SessionKeeper.layer),
-  Layer.provideMerge(DevShellEnvironment.layer),
-);
+).pipe(Layer.provideMerge(SessionKeeper.layer), Layer.provideMerge(DevShellEnvironment.layer));

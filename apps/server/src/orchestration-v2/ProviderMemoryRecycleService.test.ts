@@ -254,6 +254,7 @@ const makeRecycleHarness = (options: {
       releaseUnlessBusy: () => Effect.succeed(false),
       otherWorkingThreads: () => Effect.succeed([]),
       forgetLoadedProviderThread: () => Effect.void,
+      migrateSessionWorkspace: () => Effect.void,
       subscribePromptSuggestion: () => Stream.empty,
     } satisfies ProviderSessionManager.ProviderSessionManagerV2Shape;
 

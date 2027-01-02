@@ -400,6 +400,7 @@ describe("reconciledForkMigrationHistory & checkMigrationHistory", () => {
       "unexpected migrations after 192_ThreadWorkspaceState",
     );
 
+    const futureId = BUILD_MIGRATION_HEAD + 1;
     const beyond197 = [
       ...UPSTREAM_1_TO_191,
       ...LEGACY_FORK_ROUND2_ENTRIES.map(([id, name]) => ({ id, name })),
@@ -410,17 +411,28 @@ describe("reconciledForkMigrationHistory & checkMigrationHistory", () => {
       checkMigrationHistory(beyond197).reason ?? "",
       "unexpected migrations after 192_ThreadWorkspaceState",
     );
-    assert.include(checkMigrationHistory(beyond197, 191).reason ?? "", "198_UnknownFuture");
+    const beyondHead = [
+      ...UPSTREAM_1_TO_191,
+      ...LEGACY_FORK_ROUND2_ENTRIES.map(([id, name]) => ({ id, name })),
+      { id: futureId, name: "UnknownFuture" },
+    ];
+    assert.include(
+      checkMigrationHistory(beyondHead, 191).reason ?? "",
+      `${futureId}_UnknownFuture`,
+    );
 
     const unknownAfterCanonical = [
       ...migrationManifest.map(([id, name]) => ({ id, name })),
-      { id: 194, name: "UnknownFuture" },
+      { id: futureId, name: "UnknownFuture" },
     ];
     assert.strictEqual(
       reconciledForkMigrationHistory(unknownAfterCanonical),
       unknownAfterCanonical,
     );
-    assert.include(checkMigrationHistory(unknownAfterCanonical).reason ?? "", "194_UnknownFuture");
+    assert.include(
+      checkMigrationHistory(unknownAfterCanonical).reason ?? "",
+      `${futureId}_UnknownFuture`,
+    );
 
     const mismatched192 = [...UPSTREAM_1_TO_191, { id: 192, name: "DifferentMigration" }];
     assert.strictEqual(reconciledForkMigrationHistory(mismatched192), mismatched192);
@@ -456,6 +468,15 @@ describe("reconcileForkMigrations", () => {
             yield* runMigrations({ toMigrationInclusive: 176 });
             yield* applyForkSchemaAndHistory([177, 178, 179, 180, 181, 182, 183, 184, 185]);
 
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_threads (
+                thread_id, project_id, title, default_provider, runtime_mode,
+                interaction_mode, created_at, updated_at, payload_json
+              ) VALUES (
+                'thread-ws-1', 'proj-1', 'Workspace thread', 'claudeAgent', 'auto',
+                'default', '2026-12-01T00:00:00.000Z', '2026-12-01T01:00:00.000Z', '{}'
+              )
+            `;
             yield* sql`
               INSERT INTO thread_workspace_state (
                 thread_id, workspace_id, seen_at, last_sent_at, settled_at,
@@ -518,7 +539,10 @@ describe("reconcileForkMigrations", () => {
             assert.notInclude(executedIds, 185);
             assert.includeMembers(
               executedIds,
-              [177, 178, 179, 181, 182, 183, 184, 186, 187, 188, 189, 190, 191, 192, 193],
+              [
+                177, 178, 179, 181, 182, 183, 184, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195,
+                196, 197, 198,
+              ],
             );
 
             assert.deepStrictEqual(yield* readHistory, migrationManifest);
@@ -749,6 +773,15 @@ describe("reconcileForkMigrations", () => {
                 yield* applyRound2ForkSchemaAndHistory(round2Ids);
 
                 yield* sql`
+                  INSERT INTO orchestration_v2_projection_threads (
+                    thread_id, project_id, title, default_provider, runtime_mode,
+                    interaction_mode, created_at, updated_at, payload_json
+                  ) VALUES (
+                    'thread-r2-1', 'proj-1', 'Round 2 workspace thread', 'claudeAgent', 'auto',
+                    'default', '2026-12-30T00:00:00.000Z', '2026-12-30T01:00:00.000Z', '{}'
+                  )
+                `;
+                yield* sql`
                   INSERT INTO thread_workspace_state (
                     thread_id, workspace_id, seen_at, last_sent_at, settled_at,
                     archived_at, pinned_at, group_json, sent_from_workspace_id
@@ -793,6 +826,11 @@ describe("reconcileForkMigrations", () => {
                 assert.deepStrictEqual(executed, [
                   [192, "RunInstanceExecutionOrder"],
                   [193, "FewerTurnItemIndexes"],
+                  [194, "ThreadWorkspaceState"],
+                  [195, "AuthSessionWorkspaceProfile"],
+                  [196, "ThreadWorkspaceSentFrom"],
+                  [197, "PruneSubthreadWorkspaceStates"],
+                  [198, "ReconcileWorkspaceStateWithGlobalThreads"],
                 ]);
 
                 assert.deepStrictEqual(yield* readHistory, migrationManifest);
@@ -860,6 +898,11 @@ describe("reconcileForkMigrations", () => {
       assert.deepStrictEqual(executed, [
         [192, "RunInstanceExecutionOrder"],
         [193, "FewerTurnItemIndexes"],
+        [194, "ThreadWorkspaceState"],
+        [195, "AuthSessionWorkspaceProfile"],
+        [196, "ThreadWorkspaceSentFrom"],
+        [197, "PruneSubthreadWorkspaceStates"],
+        [198, "ReconcileWorkspaceStateWithGlobalThreads"],
       ]);
       assert.deepStrictEqual(yield* readHistory, migrationManifest);
       yield* assertUpstream192To193Schema;

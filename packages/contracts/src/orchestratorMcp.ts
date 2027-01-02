@@ -398,7 +398,12 @@ export const OrchestratorMcpTaskReparentResult = Schema.Struct({
   targetParentThreadId: Schema.NullOr(ThreadId),
   targetParentLink: Schema.optional(Schema.String),
   status: OrchestratorMcpDelegatedTaskStatus,
-  workState: Schema.Literals(["working", "waiting_for_children", "result_available"]),
+  workState: Schema.Literals([
+    "working",
+    "waiting_for_children",
+    "usage_limited",
+    "result_available",
+  ]),
 });
 export type OrchestratorMcpTaskReparentResult = typeof OrchestratorMcpTaskReparentResult.Type;
 

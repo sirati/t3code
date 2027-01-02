@@ -193,6 +193,7 @@ export function startThreadNotifications(
   void getMessages().then((resolved) => {
     if (!disposed) {
       messagesResolver = resolved;
+      syncApprovalNotifications();
     }
   });
   const inSidebarScope = (
@@ -231,24 +232,6 @@ export function startThreadNotifications(
     if (active.environmentId !== environmentId || active.threadId === undefined) return false;
     if (active.threadId === thread.id) return true;
     return thread.lineage.sideChat === true && activePanelThreadId() === thread.id;
-  };
-
-  let messagesResolver: MessageResolver = mSource;
-  let disposed = false;
-  void getMessages().then((resolved) => {
-    if (!disposed) {
-      messagesResolver = resolved;
-      syncApprovalNotifications();
-    }
-  });
-
-  const openThread = (environmentId: EnvironmentId, threadId: ThreadId) => {
-    const threadRef = { environmentId, threadId };
-    if (revealThreadPopout(threadRef)) return;
-    void router.navigate({
-      to: "/$environmentId/$threadId",
-      params: { environmentId, threadId },
-    });
   };
 
   const respondToPendingApproval = async (input: {

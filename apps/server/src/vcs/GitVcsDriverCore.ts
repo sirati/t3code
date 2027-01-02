@@ -3665,12 +3665,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       readonly detail: string;
     }
   >();
-  // Remember repositories whose untracked directory roots already exceed REVIEW_UNTRACKED_MAX_FILES
-  // so repeated review previews do not re-expand massive untracked trees every few seconds.
-  const untrackedTooManyCache = new Map<
-    string,
-    { readonly dirSignature: string; readonly expiresAt: number }
-  >();
   const statusRemoteRefreshFailureKey = (cacheKey: StatusRemoteRefreshCacheKey) =>
     `${cacheKey.gitCommonDir}\0${cacheKey.remoteName}`;
   const recordStatusRemoteRefreshFailure = Effect.fn(

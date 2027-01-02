@@ -875,6 +875,57 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
   }
   const insetSettling = insetShrink.rows === rows;
+  const firstHistoryRow = rows[0];
+  const firstRowId = firstHistoryRow?.id ?? null;
+  const historyLeadingItemId =
+    firstHistoryRow === undefined
+      ? null
+      : firstHistoryRow.kind === "work" || firstHistoryRow.kind === "work-live"
+        ? (firstHistoryRow.groupedEntries[0]?.id ?? firstHistoryRow.id)
+        : firstHistoryRow.id;
+  const historyGapsSignature =
+    historyControls?.gaps?.map((gap) => `${gap.seamItemId}:${gap.ordinal}`).join(",") ?? "";
+  const historyLoading = historyControls?.loading ?? false;
+  // Prepending history or filling a gap can shift or reveal unmeasured earlier rows;
+  // keep end-following instant until new rows land rather than animating across the prepend.
+  const [historySettle, setHistorySettle] = useState({
+    identity: listIdentityKey,
+    firstRowId,
+    leadingItemId: historyLeadingItemId,
+    gapsSignature: historyGapsSignature,
+    loading: historyLoading,
+    rows: null as ReadonlyArray<MessagesTimelineRow> | null,
+  });
+  if (
+    historySettle.identity !== listIdentityKey ||
+    historySettle.firstRowId !== firstRowId ||
+    historySettle.leadingItemId !== historyLeadingItemId ||
+    historySettle.gapsSignature !== historyGapsSignature ||
+    historySettle.loading !== historyLoading
+  ) {
+    const sameThread = historySettle.identity === listIdentityKey;
+    const prepended =
+      sameThread &&
+      historySettle.leadingItemId !== null &&
+      historyLeadingItemId !== historySettle.leadingItemId &&
+      (firstRowId === historySettle.firstRowId ||
+        (historySettle.firstRowId !== null &&
+          rows.some((row) => row.id === historySettle.firstRowId)));
+    const historyUpdated =
+      sameThread &&
+      (prepended ||
+        (historySettle.loading && !historyLoading) ||
+        historySettle.gapsSignature !== historyGapsSignature);
+    setHistorySettle({
+      identity: listIdentityKey,
+      firstRowId,
+      leadingItemId: historyLeadingItemId,
+      gapsSignature: historyGapsSignature,
+      loading: historyLoading,
+      rows: historyUpdated ? rows : sameThread ? historySettle.rows : null,
+    });
+  }
+  const historySettling = historyLoading || historySettle.rows === rows;
   const readAloudSettings = useClientSettings((settings) => settings.readAloud);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Lends the read-aloud player a way back to a reply that virtualization unmounted.
   useEffect(
@@ -1398,10 +1449,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const listState = listRef.current?.getState?.();
     const scrollNode = listRef.current?.getScrollableNode();
     if (!listState || !scrollNode || listState.data !== rows) return;
+    const contentSize =
+      Number.isFinite(listState.contentLength) && listState.contentLength > 0
+        ? listState.contentLength
+        : scrollNode.scrollHeight;
     const viewport: ThreadHistoryAutoLoadViewport = {
       scrollOffset: scrollNode.scrollTop,
       viewportSize: scrollNode.clientHeight,
-      contentSize: scrollNode.scrollHeight,
+      contentSize,
       timestampMs: performance.now(),
       suppressed: historyAutoLoadSuppressed,
     };
@@ -1412,7 +1467,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
         const rowPosition = rowId === null ? undefined : listState.positionByKey(rowId);
         const offset =
           rowId === null
-            ? scrollNode.scrollHeight
+            ? contentSize
             : rowPosition !== undefined && Number.isFinite(rowPosition)
               ? headerSize + rowPosition
               : Number.NaN;
@@ -1469,17 +1524,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   };
   const handleScrollStable = useStableCallback(handleScroll);
   const historyHasMore = historyControls?.hasMoreHistory ?? false;
-  const historyLoading = historyControls?.loading ?? false;
   const historyError = historyControls?.error ?? null;
-  const firstHistoryRow = rows[0];
-  const historyLeadingItemId =
-    firstHistoryRow === undefined
-      ? null
-      : firstHistoryRow.kind === "work" || firstHistoryRow.kind === "work-live"
-        ? (firstHistoryRow.groupedEntries[0]?.id ?? firstHistoryRow.id)
-        : firstHistoryRow.id;
-  const historyGapsSignature =
-    historyControls?.gaps?.map((gap) => `${gap.seamItemId}:${gap.ordinal}`).join(",") ?? "";
   const syncHistoryAutoLoadStable = useStableCallback(
     (snapshot: {
       readonly threadKey: string;
@@ -1597,7 +1642,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
           !prefersReducedMotion &&
           settlingListIdentity === null &&
           !insetSettling &&
-          !catchingUp
+          !catchingUp &&
+          !historySettling
         ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
         : TIMELINE_MAINTAIN_SCROLL_AT_END;
   // Legend animates every end pin of an animated list and queues resize pins behind a running

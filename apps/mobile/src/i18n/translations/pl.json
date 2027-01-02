@@ -4525,7 +4525,6 @@
   "abc04b5094bd38d5": "Pokaż uruchomionych agentów i oczekujące zatwierdzenia na ekranie blokady i Dynamic Island",
   "1d8d992f311ad550": "Aktywność agenta",
   "4bc673fc6e560b1e": "Powiadomienia urządzenia",
-  "cf478ef4da4e52df": "Zatwierdzenia, pytania i ukończona praca ze wszystkich środowisk na Twoim koncie",
   "e23d70029f516309": "Wyłącz preferencję Live Activity",
   "3282ec1a1be28f04": "Ustawienia aktualizacji na żywo",
   "e9d767f444ae7a87": "Nie udało się otworzyć Ustawień",
@@ -19906,122 +19905,6 @@
     ],
     " d."
   ],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Subagent wymaga zatwierdzenia",
-              "input": "Subagent wymaga wkładu",
-              "other": "Subagent potrzebuje Ciebie"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Czat boczny wymaga zatwierdzenia",
-              "input": "Czat boczny wymaga wkładu",
-              "other": "Czat boczny potrzebuje Ciebie"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " wątków wymaga zatwierdzenia"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " wątków wymaga wkładu"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " wątków potrzebuje Ciebie"
-              ]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " czatów bocznych wymaga zatwierdzenia"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " czatów bocznych wymaga wkładu"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " czatów bocznych potrzebuje Ciebie"
-              ]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " subagentów wymaga zatwierdzenia"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " subagentów wymaga wkładu"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " subagentów potrzebuje Ciebie"
-              ]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "45fefda8ed839d5d": "Nie udało się zsynchronizować wątku.",
   "da591440b6b0d949": "Nie udało się wczytać wcześniejszej aktywności.",
   "716d2957c562c136": "Historia pracy uległa zmianie. Spróbuj wczytać ją ponownie.",
@@ -27641,7 +27524,13 @@
   "3f4ff0cbfbaa6f2b": "Wznów cel",
   "38333eaa6421616f": "Wyczyść cel",
   "3560278265d72352": "Zarchiwizować wątek?",
-  "39ba8cb81b4a00c4": ["“", ["title"], "” zostanie przeniesiony do Archiwum."],
+  "39ba8cb81b4a00c4": [
+    "“",
+    [
+      "title"
+    ],
+    "” zostanie przeniesiony do Archiwum."
+  ],
   "e2c3be5cb5b1e90f": "Zarchiwizuj",
   "b502327429c3d723": "Feedback zatwierdzenia",
   "95954cda3130bded": "Wyślij feedback zatwierdzenia bez załączników ani dodanego kontekstu.",
@@ -30922,7 +30811,6 @@
   ],
   "8b02d3cdb4d6ac64": "Uruchom tam T3 Code, a następnie połącz się ponownie, aby połączyć bez kodu parowania.",
   "652e3e4292197762": "Tylko gdy wątek Cię potrzebuje",
-  "c484a6192b725afd": "Zatwierdzenia, pytania i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
   "733b1f24386eec96": "Nie udało się zaktualizować powiadomień",
   "4c4d9a8e710982ea": [
     "Twój wybór został zapisany, ale to urządzenie nie mogło połączyć się z ",
@@ -35109,7 +34997,6 @@
   ],
   "3b1154554b8212b4": "Collapses threads from other workspaces.",
   "d3e075a2ece07833": "Expands threads from other workspaces.",
-  "58a7bd2e654ce08f": "Archive everywhere",
   "ddf8d04593735d6e": [
     "Archive ",
     [
@@ -35295,5 +35182,161 @@
   "9cb3c6b2f88ad71f": "Nie skonfigurowano workerów awaryjnych",
   "408f67dc626d3590": "Dodaj zdalne modele zapasowe dla eskalacji poziomu 2 lub lokalny fallback NInfer dla poziomu 3.",
   "10149a481ef1e94e": "Poziom 3 · Lokalny fallback NInfer",
-  "fbc4ac9615c82a8d": "Poziom 2 · Zdalny"
+  "fbc4ac9615c82a8d": "Poziom 2 · Zdalny",
+  "412d9915cc66759e": "Sekret",
+  "24a977787dd3ae37": "Sekret",
+  "0b63797c4e206ea0": "Zatwierdzenia, sekrety i zakończona praca ze wszystkich środowisk na Twoim koncie",
+  "3bb3c3d5825fa17a": "Wymaga sekretu",
+  "c48b9620cac2f1b7": "Wymagany sekret",
+  "a6be6438300524a5": "Otwórz sekret",
+  "752cc590300999e5": [
+    "Otwórz sekret od ",
+    [
+      "title"
+    ]
+  ],
+  "485f36675aac6af5": [
+    "Otwórz czat boczny ",
+    [
+      "title"
+    ],
+    ", wymaga sekretu"
+  ],
+  "c9528d65ccbcd973": "Zatwierdzenia, sekrety i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Subagent wymaga zatwierdzenia",
+              "input": "Subagent wymaga wkładu",
+              "other": "Subagent potrzebuje Ciebie",
+              "secret": "Subagent wymaga sekretu"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Czat boczny wymaga zatwierdzenia",
+              "input": "Czat boczny wymaga wkładu",
+              "other": "Czat boczny potrzebuje Ciebie",
+              "secret": "Czat boczny wymaga sekretu"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " wątków wymaga zatwierdzenia"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " wątków wymaga wkładu"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " wątków potrzebuje Ciebie"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " wątki wymagają sekretu"
+              ]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " czatów bocznych wymaga zatwierdzenia"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " czatów bocznych wymaga wkładu"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " czatów bocznych potrzebuje Ciebie"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " czaty boczne wymagają sekretu"
+              ]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " subagentów wymaga zatwierdzenia"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " subagentów wymaga wkładu"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " subagentów potrzebuje Ciebie"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " subagenty wymagają sekretu"
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  ]
 }

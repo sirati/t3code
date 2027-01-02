@@ -3982,7 +3982,6 @@
   "abc04b5094bd38d5": "Mostrar agentes en ejecución y aprobaciones pendientes en la pantalla de bloqueo y Dynamic Island",
   "1d8d992f311ad550": "Actividad de agentes",
   "4bc673fc6e560b1e": "Notificaciones del dispositivo",
-  "cf478ef4da4e52df": "Aprobaciones, preguntas y trabajo terminado de todos los entornos de tu cuenta",
   "e23d70029f516309": "Desactivar la preferencia de Actividad en directo",
   "3282ec1a1be28f04": "Ajustes de actualizaciones en directo",
   "e9d767f444ae7a87": "No se pudo abrir Ajustes",
@@ -15566,122 +15565,6 @@
     ],
     " d"
   ],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "El subagente necesita aprobación",
-              "input": "El subagente necesita una respuesta",
-              "other": "El subagente te necesita"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "El chat lateral necesita aprobación",
-              "input": "El chat lateral necesita una respuesta",
-              "other": "El chat lateral te necesita"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " hilos necesitan aprobación"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " hilos necesitan una respuesta"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " hilos te necesitan"
-              ]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " chats laterales necesitan aprobación"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " chats laterales necesitan una respuesta"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " chats laterales te necesitan"
-              ]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " subagentes necesitan aprobación"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " subagentes necesitan una respuesta"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " subagentes te necesitan"
-              ]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "45fefda8ed839d5d": "No se pudo sincronizar el hilo.",
   "da591440b6b0d949": "No se pudo cargar la actividad anterior.",
   "716d2957c562c136": "El historial de trabajo cambió. Vuelve a cargarlo.",
@@ -22595,7 +22478,13 @@
   "3f4ff0cbfbaa6f2b": "Reanudar objetivo",
   "38333eaa6421616f": "Borrar objetivo",
   "3560278265d72352": "¿Archivar el hilo?",
-  "39ba8cb81b4a00c4": ["«", ["title"], "» se moverá a Archivados."],
+  "39ba8cb81b4a00c4": [
+    "«",
+    [
+      "title"
+    ],
+    "» se moverá a Archivados."
+  ],
   "e2c3be5cb5b1e90f": "Archivar",
   "b502327429c3d723": "Comentarios de la aprobación",
   "95954cda3130bded": "Envía los comentarios de aprobación sin adjuntos ni contexto añadido.",
@@ -25449,7 +25338,6 @@
   ],
   "8b02d3cdb4d6ac64": "Inicia T3 Code allí y vuelve a conectar para vincular sin un código de emparejamiento.",
   "652e3e4292197762": "Solo cuando un hilo te necesita",
-  "c484a6192b725afd": "Aprobaciones, preguntas y fallos. Los turnos terminados no avisan.",
   "733b1f24386eec96": "No se pudieron actualizar las notificaciones",
   "4c4d9a8e710982ea": [
     "Tu elección está guardada, pero este dispositivo no pudo conectar con ",
@@ -29113,7 +29001,6 @@
   ],
   "3b1154554b8212b4": "Collapses threads from other workspaces.",
   "d3e075a2ece07833": "Expands threads from other workspaces.",
-  "58a7bd2e654ce08f": "Archive everywhere",
   "ddf8d04593735d6e": [
     "Archive ",
     [
@@ -29285,5 +29172,161 @@
   "9cb3c6b2f88ad71f": "No hay trabajadores de emergencia configurados",
   "408f67dc626d3590": "Añade modelos remotos de respaldo para la escalada de nivel 2 o un respaldo local de NInfer para el nivel 3.",
   "10149a481ef1e94e": "Nivel 3 · Respaldo local de NInfer",
-  "fbc4ac9615c82a8d": "Nivel 2 · Remoto"
+  "fbc4ac9615c82a8d": "Nivel 2 · Remoto",
+  "412d9915cc66759e": "Secreto",
+  "24a977787dd3ae37": "Secreto",
+  "0b63797c4e206ea0": "Aprobaciones, secretos y trabajo terminado de todos los entornos de tu cuenta",
+  "3bb3c3d5825fa17a": "Necesita secreto",
+  "c48b9620cac2f1b7": "Se necesita un secreto",
+  "a6be6438300524a5": "Abrir secreto",
+  "752cc590300999e5": [
+    "Abrir el secreto de ",
+    [
+      "title"
+    ]
+  ],
+  "485f36675aac6af5": [
+    "Abrir el chat lateral ",
+    [
+      "title"
+    ],
+    ", necesita un secreto"
+  ],
+  "c9528d65ccbcd973": "Aprobaciones, secretos y fallos. Los turnos terminados no avisan.",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "El subagente necesita aprobación",
+              "input": "El subagente necesita una respuesta",
+              "other": "El subagente te necesita",
+              "secret": "El subagente necesita un secreto"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "El chat lateral necesita aprobación",
+              "input": "El chat lateral necesita una respuesta",
+              "other": "El chat lateral te necesita",
+              "secret": "El chat lateral necesita un secreto"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " hilos necesitan aprobación"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " hilos necesitan una respuesta"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " hilos te necesitan"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " hilos necesitan un secreto"
+              ]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " chats laterales necesitan aprobación"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " chats laterales necesitan una respuesta"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " chats laterales te necesitan"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " chats laterales necesitan un secreto"
+              ]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " subagentes necesitan aprobación"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " subagentes necesitan una respuesta"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " subagentes te necesitan"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " subagentes necesitan un secreto"
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  ]
 }

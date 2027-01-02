@@ -8047,122 +8047,6 @@
     ],
     "d"
   ],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Subagent needs approval",
-              "input": "Subagent needs input",
-              "other": "Subagent needs you"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Side chat needs approval",
-              "input": "Side chat needs input",
-              "other": "Side chat needs you"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " threads need approval"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " threads need input"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " threads need you"
-              ]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " side chats need approval"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " side chats need input"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " side chats need you"
-              ]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " subagents need approval"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " subagents need input"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " subagents need you"
-              ]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "7ac271fd763812bc": "Queued message",
   "45fefda8ed839d5d": "Could not synchronize the thread.",
   "da591440b6b0d949": "Could not load earlier activity.",
@@ -30393,7 +30277,6 @@
     " link"
   ],
   "cdcdc54a444a3636": "Scan with your phone camera.",
-  "b98758fde5f1896b": "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.",
   "8f3543ce0f2efc8f": "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.",
   "ef17f1556922239b": "Notifications are unavailable in this browser. Sound only is still available.",
   "9ee6f063bf6f5ed6": "Allow notifications in your browser or system settings, then choose this option again. Sound only is still available.",
@@ -32550,8 +32433,6 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Latest",
-  "80a5a5cada75eaa6": "Approvals, questions and failures. Finished turns stay quiet.",
-  "cbf6a6bbc17e75e1": "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.",
   "83ca942c7163904f": "Combine matching repositories across environments.",
   "609da998ca13521e": "Order of projects in the sidebar project picker and command palette.",
   "6bf140af465efa9f": "Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you. The boring sidebar has no Working section.",
@@ -44020,5 +43901,152 @@
   "b9947e139b9eb51c": "Send failed",
   "d417a555712fbcd8": "Retry sending queued message",
   "a526b46a7936ac88": "Drag to reorder queued message",
-  "532be2b293453f94": "Drag to reorder"
+  "532be2b293453f94": "Drag to reorder",
+  "3bb3c3d5825fa17a": "Needs secret",
+  "79b6844df5fa8ef0": "needs secret",
+  "a60ffc8b207cd701": "Awaiting Secret",
+  "c48b9620cac2f1b7": "Secret needed",
+  "edf39dbbbbdea018": "Open secret",
+  "66ddde73c98f8b5b": "Approvals, secrets and failures. Finished turns stay quiet.",
+  "0c75cfc80c3a6f31": "Show a toast when another thread finishes, fails, or needs a secret or approval while this app has focus.",
+  "a1ab537100fd5734": "Secret",
+  "35060ccd7fbb0494": "Needs secret",
+  "9a9d7c945e7e2c30": "needs secret",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Subagent needs approval",
+              "input": "Subagent needs input",
+              "other": "Subagent needs you",
+              "secret": "Subagent needs secret"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Side chat needs approval",
+              "input": "Side chat needs input",
+              "other": "Side chat needs you",
+              "secret": "Side chat needs secret"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " threads need approval"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " threads need input"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " threads need you"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " threads need secret"
+              ]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " side chats need approval"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " side chats need input"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " side chats need you"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " side chats need secret"
+              ]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " subagents need approval"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " subagents need input"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " subagents need you"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " subagents need secret"
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "82b017dc68eb9865": "System alerts when a thread finishes, fails, or needs a secret or approval. Applies to this device while T3 Code is open."
 }

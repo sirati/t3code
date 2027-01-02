@@ -90,6 +90,11 @@ function formatValue(
       : resolve(msg({ context: "setting value" })`Off`);
   }
   if (typeof value === "number") {
+    if (key === "antigravityMemoryRecycleLimitMb") {
+      return value === 0
+        ? resolve(msg({ context: "setting value" })`Off`)
+        : resolve(msg`${{ limitMb: value }} MB`);
+    }
     return key === "sidebarAutoSettleAfterDays"
       ? resolve(
           msg`${plural(

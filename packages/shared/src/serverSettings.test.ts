@@ -18,10 +18,12 @@ import {
 import { createModelSelection } from "./model.ts";
 import { resolveProjectScripts } from "./projectScripts.ts";
 import {
+  ANTIGRAVITY_MEMORY_LIMIT_MB_ENV,
   applyServerSettingsPatch,
   fallbackTextGenerationModelSelection,
   modelFavoriteChanges,
   modelPreferencesMigrationPatch,
+  resolveAntigravityMemoryRecycleLimitMb,
   resolveModelFavoriteSlug,
   resolveModelPreferences,
   isModelSelectionProviderEnabled,
@@ -865,5 +867,32 @@ describe("applyServerSettingsPatch workspaces convergence", () => {
     });
     expect(staleAttempt.workspaces.map((ws) => ws.id)).toEqual(["personal", "work", "everything"]);
     expect(staleAttempt.workspacesUpdatedAt).toBe("2026-04-15T12:05:00.000Z");
+  });
+});
+describe("resolveAntigravityMemoryRecycleLimitMb", () => {
+  it("uses setting value by default and honors valid T3CODE_ANTIGRAVITY_MEMORY_LIMIT_MB overrides", () => {
+    const custom = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      antigravityMemoryRecycleLimitMb: 2048,
+    });
+    expect(custom.antigravityMemoryRecycleLimitMb).toBe(2048);
+    expect(resolveAntigravityMemoryRecycleLimitMb(custom, {})).toBe(2048);
+    expect(
+      resolveAntigravityMemoryRecycleLimitMb(custom, {
+        [ANTIGRAVITY_MEMORY_LIMIT_MB_ENV]: "1024",
+      }),
+    ).toBe(1024);
+    expect(
+      resolveAntigravityMemoryRecycleLimitMb(custom, {
+        [ANTIGRAVITY_MEMORY_LIMIT_MB_ENV]: " 0 ",
+      }),
+    ).toBe(0);
+    // Invalid env strings fall back to the saved setting cleanly.
+    for (const invalid of ["", "-10", "1536mb", "1.5", "NaN"]) {
+      expect(
+        resolveAntigravityMemoryRecycleLimitMb(custom, {
+          [ANTIGRAVITY_MEMORY_LIMIT_MB_ENV]: invalid,
+        }),
+      ).toBe(2048);
+    }
   });
 });

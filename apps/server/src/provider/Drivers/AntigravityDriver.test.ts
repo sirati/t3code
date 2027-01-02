@@ -1920,6 +1920,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
                     modelSelection: nonRelayModel,
                     runtimePolicy: policy1,
                   });
+                  expect(s1.isSharedProcess).toBe(true);
                   yield* s1.ensureThread({
                     threadId: nonRelayThread1,
                     modelSelection: nonRelayModel,
@@ -1931,6 +1932,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
                     modelSelection: nonRelayModel,
                     runtimePolicy: policy2,
                   });
+                  expect(s2.isSharedProcess).toBe(true);
                   yield* s2.ensureThread({
                     threadId: nonRelayThread2,
                     modelSelection: nonRelayModel,
@@ -1991,6 +1993,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
                     modelSelection: relayModel,
                     runtimePolicy: policy1,
                   });
+                  expect(s1.isSharedProcess).toBe(false);
                   yield* s1.ensureThread({
                     threadId: relayThread1,
                     modelSelection: relayModel,
@@ -2002,6 +2005,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
                     modelSelection: relayModel,
                     runtimePolicy: policy2,
                   });
+                  expect(s2.isSharedProcess).toBe(false);
                   yield* s2.ensureThread({
                     threadId: relayThread2,
                     modelSelection: relayModel,

@@ -324,7 +324,12 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
         );
         const title =
           isForkDisruption && presentation.forkDisruption
-            ? m(forkDisruptionQueuedLabelKey(presentation.forkDisruption.kind))
+            ? m(
+                forkDisruptionQueuedLabelKey(
+                  presentation.forkDisruption.kind,
+                  presentation.forkDisruption.reason,
+                ),
+              )
             : displayText ||
               (attachments.length > 0 ? m(msg("Attachments")) : m(msg("Queued message")));
         return (
@@ -346,7 +351,15 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
               >
                 {isForkDisruption ? (
                   <View layout={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <Icon name="arrow.triangle.branch" size={13} color={theme.iconSubtle} />
+                    <Icon
+                      name={
+                        presentation.forkDisruption?.reason === "memory-recycle"
+                          ? "arrow.clockwise"
+                          : "arrow.triangle.branch"
+                      }
+                      size={13}
+                      color={theme.iconSubtle}
+                    />
                     <Text
                       fontSize={14}
                       color={theme.muted}

@@ -221,6 +221,9 @@ export interface TimelineRow {
   readonly compactionActive: boolean;
   readonly forkDisruption?: {
     readonly kind: "yield" | "continue";
+    readonly reason?:
+      | import("@t3tools/client-runtime/user-message").ForkDisruptionReason
+      | undefined;
     readonly continued: boolean;
     readonly active: boolean;
   };
@@ -879,10 +882,12 @@ const ForkDisruptionMessage = memo(function ForkDisruptionMessage(props: {
     message.projectedItem?.item.type === "user_message"
       ? message.projectedItem.item.modelSwitch
       : undefined;
+  const forkDisruptionIcon =
+    props.forkDisruption.reason === "memory-recycle" ? "arrow.clockwise" : "arrow.triangle.branch";
   return (
     <View>
       <ThreadContextDivider
-        icon="arrow.triangle.branch"
+        icon={forkDisruptionIcon}
         label={m(forkDisruptionTimelineLabelKey(props.forkDisruption))}
         active={props.forkDisruption.active}
       />
@@ -2363,8 +2368,10 @@ function TimelineEntryContent(props: { readonly row: TimelineRow }) {
       }
       if (isForkDisruptionMessage(entry.message)) {
         const presentation = resolveUserMessagePresentation(entry.message);
+        const reason = presentation.forkDisruption?.reason;
         const forkDisruption = props.row.forkDisruption ?? {
           kind: presentation.forkDisruption?.kind ?? "yield",
+          ...(reason === undefined ? {} : { reason }),
           continued: false,
           active: false,
         };

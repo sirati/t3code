@@ -383,7 +383,12 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         });
         const title =
           isForkDisruption && presentation.forkDisruption
-            ? m(forkDisruptionQueuedLabelKey(presentation.forkDisruption.kind))
+            ? m(
+                forkDisruptionQueuedLabelKey(
+                  presentation.forkDisruption.kind,
+                  presentation.forkDisruption.reason,
+                ),
+              )
             : composerModelMentionsToPlainText(
                 controls.displayText,
                 (source) => mentionedModels.find((model) => model.source === source)?.label,
@@ -461,7 +466,11 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                     {isForkDisruption ? (
                       <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
                         <SymbolView
-                          name="arrow.triangle.branch"
+                          name={
+                            presentation.forkDisruption?.reason === "memory-recycle"
+                              ? "arrow.clockwise"
+                              : "arrow.triangle.branch"
+                          }
                           size={13}
                           weight="medium"
                           tintColorClassName="accent-foreground-muted"
